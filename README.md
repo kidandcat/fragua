@@ -1,5 +1,12 @@
 # fragua
 
+> [!WARNING]
+> **Unmaintained — this repository is archived (2026-11-30).** Fragua is no longer developed; issues and pull requests are closed.
+> For agent-driven PCB design, consider instead:
+> - [Quilter](https://www.quilter.ai) — AI placement and routing.
+> - [EasyEDA](https://easyeda.com) + [JLCPCB](https://jlcpcb.com) driven by an agent.
+> - A KiCad MCP server (e.g. [kicad-mcp](https://github.com/lamaalrajih/kicad-mcp)) with [KiCad](https://www.kicad.org).
+
 [![CI](https://github.com/kidandcat/fragua/actions/workflows/ci.yml/badge.svg)](https://github.com/kidandcat/fragua/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-d6905b.svg)](LICENSE)
 [![Landing](https://img.shields.io/badge/landing-fragua.cloud-d6905b)](https://fragua.cloud)
