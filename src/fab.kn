@@ -1,9 +1,12 @@
-; Fragua fab-ready manufacturing exporter:
-;   - Gerber RS-274X / X2 (F.Cu, B.Cu, F.Mask, B.Mask, F.SilkS, B.SilkS, F.Paste, B.Paste, Edge.Cuts)
+; Fragua 2.0 fab-ready multilayer manufacturing exporter (100% Pure Kernite):
+;   - Dynamic N-layer Gerber RS-274X / X2 (F.Cu, In1.Cu, In2.Cu, ..., B.Cu)
+;     with real G36*/G37* copper planes, %LPC*% clearance cutouts, keepout voids,
+;     and 4-spoke thermal reliefs (%LPD*%)
+;   - F.Mask, B.Mask, F.SilkS, B.SilkS, F.Paste, B.Paste, Edge.Cuts
 ;   - Excellon PTH & NPTH drill files (METRIC, LZ, 000.000)
-;   - JLCPCB-compatible BOM CSV & CPL/Pick-and-Place CSV
-;   - Netlist & README.txt
-;   - Standard PKZIP archive writer using std/deflate.kn (100% pure Kernite, 0 external deps)
+;   - JLCPCB BOM CSV, CPL/Pick-and-Place CSV, Netlist, IPC-D-356, Mechanical DXF R12
+;   - Inline Board SVG (for MCP fragua_screenshot)
+;   - Standard PKZIP archive writer using std/deflate.kn + IEEE CRC-32
 
 (import "github.com/kidandcat/kernite/std/deflate.kn")
 (import "model.kn")
@@ -49,16 +52,8 @@
 
 (fn zip_writer_new (params) (ret ZipWriter)
   (body
-    (return (ZipWriter (dbuf_new U8 4096) (dbuf_new U8 512) (dbuf_new ZipEntryMeta 16)))))
+    (return (ZipWriter (dbuf_new U8 4096) (dbuf_new U8 512) (dbuf_new ZipEntryMeta 24)))))
 
-(fn zip_writer_free (params (1 zw ZipWriter)) (ret Unit)
-  (body
-    (unpack zw (:out out :names names :entries entries))
-    (dbuf_free out)
-    (dbuf_free names)
-    (dbuf_free entries)))
-
-; Appends one file compressed with raw DEFLATE (method 8) to the ZIP archive.
 (fn zip_writer_add (params (inout zw ZipWriter) (read filename (DynBuf U8)) (read content (DynBuf U8))) (ret Unit)
   (body
     (let (w local_off) (dbuf_len (field zw out)))
@@ -72,24 +67,22 @@
     (let (w noff) (dbuf_len (field zw names)))
     (buf_push_buf (inout (field zw names)) (read filename))
 
-    ; Local file header (PK\x03\x04)
     (zip_push_le32 (inout (field zw out)) 0x04034B50)
-    (zip_push_le16 (inout (field zw out)) 20) ; version needed 2.0
-    (zip_push_le16 (inout (field zw out)) 0) ; flags
-    (zip_push_le16 (inout (field zw out)) 8) ; method = DEFLATE
-    (zip_push_le16 (inout (field zw out)) 0) ; mod time
-    (zip_push_le16 (inout (field zw out)) 0x598C) ; mod date
+    (zip_push_le16 (inout (field zw out)) 20)
+    (zip_push_le16 (inout (field zw out)) 0)
+    (zip_push_le16 (inout (field zw out)) 8)
+    (zip_push_le16 (inout (field zw out)) 0)
+    (zip_push_le16 (inout (field zw out)) 0x598C)
     (zip_push_le32 (inout (field zw out)) crc)
     (zip_push_le32 (inout (field zw out)) comp_len)
     (zip_push_le32 (inout (field zw out)) raw_len)
     (zip_push_le16 (inout (field zw out)) nlen)
-    (zip_push_le16 (inout (field zw out)) 0) ; extra len
+    (zip_push_le16 (inout (field zw out)) 0)
     (buf_push_buf (inout (field zw out)) (read filename))
     (buf_push_buf (inout (field zw out)) (read comp))
 
     (dbuf_push (field zw entries) (ZipEntryMeta noff nlen crc comp_len raw_len local_off))))
 
-; Writes central directory & EOCD and returns the finalized ZIP byte buffer.
 (fn zip_writer_finish (params (1 zw ZipWriter)) (ret (DynBuf U8))
   (body
     (unpack zw (:out out :names names :entries entries))
@@ -97,7 +90,6 @@
     (let (w nent) (dbuf_len entries))
     (for (i 0..nent)
       (let (w e) (dbuf_get entries i))
-      ; Central directory file header (PK\x01\x02)
       (zip_push_le32 (inout out) 0x02014B50)
       (zip_push_le16 (inout out) 20)
       (zip_push_le16 (inout out) 20)
@@ -118,7 +110,6 @@
       (for (k 0.. (get e name_len))
         (dbuf_push out (dbuf_get names (add32 (get e name_off) k)))))
     (let (w cd_size) (sub32 (dbuf_len out) cd_off))
-    ; End of central directory record (PK\x05\x06)
     (zip_push_le32 (inout out) 0x06054B50)
     (zip_push_le16 (inout out) 0)
     (zip_push_le16 (inout out) 0)
@@ -131,7 +122,7 @@
     (dbuf_free entries)
     (return out)))
 
-; ---- Gerber RS-274X / X2 aperture table & writer ----------------------------
+; ---- Gerber RS-274X / X2 aperture table & multilayer writer -----------------
 
 (struct GerberAp
   (is_rect Bool)
@@ -143,20 +134,28 @@
     (let (w n) (dbuf_len aps))
     (for (i 0..n)
       (let (w a) (dbuf_get aps i))
-      (if (andb (orb (andb (get a is_rect) is_rect) (andb (notb (get a is_rect)) (notb is_rect))) (andb (eqi64 (get a w_nm) w_nm) (eqi64 (get a h_nm) h_nm)))
+      (let (w same_r) (orb (andb (get a is_rect) is_rect) (andb (notb (get a is_rect)) (notb is_rect))))
+      (if (andb same_r (andb (eqi64 (get a w_nm) w_nm) (eqi64 (get a h_nm) h_nm)))
         (then (return (add32 10 i)))))
     (dbuf_push aps (GerberAp is_rect w_nm h_nm))
     (return (add32 10 n))))
 
-(fn gerber_push_header (params (inout out (DynBuf U8)) (w label Str) (w file_fn Str)) (ret Unit)
+(fn gerber_push_header_buf (params (inout out (DynBuf U8)) (read label (DynBuf U8)) (read file_fn (DynBuf U8))) (ret Unit)
   (body
     (buf_push_str (inout out) "G04 Fragua ")
-    (buf_push_str (inout out) label)
+    (buf_push_buf (inout out) (read label))
     (buf_push_str (inout out) "*\n%TF.GenerationSoftware,Fragua,")
     (buf_push_str (inout out) FRAGUA_VERSION)
     (buf_push_str (inout out) "*%\n%TF.Part,Single*%\n%TF.FileFunction,")
-    (buf_push_str (inout out) file_fn)
+    (buf_push_buf (inout out) (read file_fn))
     (buf_push_str (inout out) "*%\n%TF.FilePolarity,Positive*%\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n")))
+
+(fn gerber_push_header (params (inout out (DynBuf U8)) (w label Str) (w file_fn Str)) (ret Unit)
+  (body
+    (let (1 lb) (buf_from_str label))
+    (let (1 fb) (buf_from_str file_fn))
+    (defer (dbuf_free fb) (dbuf_free lb))
+    (gerber_push_header_buf (inout out) (read lb) (read fb))))
 
 (fn gerber_push_apertures (params (read aps (DynBuf GerberAp)) (inout out (DynBuf U8))) (ret Unit)
   (body
@@ -191,15 +190,142 @@
     (buf_push_str (inout out) op)
     (buf_push_str (inout out) "*\n")))
 
-; Emits copper Gerber layer (F.Cu or B.Cu).
+(fn gerber_push_region_rect (params (inout out (DynBuf U8)) (w x0 I64) (w y0 I64) (w x1 I64) (w y1 I64)) (ret Unit)
+  (body
+    (buf_push_str (inout out) "G36*\n")
+    (gerber_push_xy (inout out) x0 y0 "D02")
+    (gerber_push_xy (inout out) x1 y0 "D01")
+    (gerber_push_xy (inout out) x1 y1 "D01")
+    (gerber_push_xy (inout out) x0 y1 "D01")
+    (gerber_push_xy (inout out) x0 y0 "D01")
+    (buf_push_str (inout out) "G37*\n")))
+
+; Emits any copper Gerber layer `layer` (0..N-1) including:
+;   - G36*/G37* copper planes / pours
+;   - %LPC*% clearance cutouts around foreign pads, traces, vias, NPTH holes, keepouts & thermal moats
+;   - %LPD*% 4-spoke thermal relief bridges + traces, pads, and plated vias.
 (fn fab_write_copper_gerber (params (read p Project) (w layer U32) (inout out (DynBuf U8))) (ret Unit)
   (body
-    (let (1 aps) (dbuf_new GerberAp 32))
+    (let (1 aps) (dbuf_new GerberAp 48))
+    (let (1 pour_buf) (dbuf_new U8 2048))
     (let (1 body_buf) (dbuf_new U8 2048))
-    (defer (dbuf_free body_buf) (dbuf_free aps))
+    (defer (dbuf_free body_buf) (dbuf_free pour_buf) (dbuf_free aps))
 
-    ; 1. Traces on this layer
+    (let (w cl) (get (get p rules) min_clearance_nm))
+    (let (w edge_cl) (get (get p rules) edge_clearance_nm))
+    (let (w npo) (dbuf_len (field p pours)))
+    (let (w npads) (dbuf_len (field p pads)))
     (let (w ntr) (dbuf_len (field p traces)))
+    (let (w nvi) (dbuf_len (field p vias)))
+    (let (w nho) (dbuf_len (field p holes)))
+    (let (w nko) (dbuf_len (field p keepouts)))
+
+    ; Check if this copper layer has one or more pours/planes
+    (var has_pour Bool false)
+    (var pour_idx U32 FRAGUA_NONE)
+    (for (pi 0..npo)
+      (let (w po) (dbuf_get (field p pours) pi))
+      (if (eq32 (get po layer) layer)
+        (then
+          (assign has_pour true)
+          (assign pour_idx pi))))
+
+    (if has_pour
+      (then
+        (let (w po) (dbuf_get (field p pours) pour_idx))
+        (let (w pnet) (get po net))
+        (let (w gap) (i64_max (get po gap_nm) 200000))
+        (let (w sw) (i64_max (get po spoke_w_nm) 250000))
+
+        ; 1. Dark-polarity full-board copper pour polygon (inset by edge clearance)
+        (buf_push_str (inout pour_buf) "G04 Copper Pour / Plane Region*\n")
+        (gerber_push_region_rect (inout pour_buf) edge_cl edge_cl (subi64 (get p outline_w_nm) edge_cl) (subi64 (get p outline_h_nm) edge_cl))
+
+        ; 2. Clear-polarity (%LPC*%) clearance cutouts around foreign copper, NPTH holes, keepouts & thermal moats
+        (buf_push_str (inout pour_buf) "%LPC*%\n")
+        ; Keepouts (no_copper)
+        (for (ki 0..nko)
+          (let (w ko) (dbuf_get (field p keepouts) ki))
+          (if (get ko no_copper)
+            (then (gerber_push_region_rect (inout pour_buf) (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))))
+
+        ; NPTH mounting holes
+        (for (hi 0..nho)
+          (let (w h) (dbuf_get (field p holes) hi))
+          (let (w clear_d) (addi64 (get h diam_nm) (muli64 (get h keepout_nm) 2)))
+          (let (w dc) (gerber_intern_ap (inout aps) false clear_d 0))
+          (gerber_push_dcode (inout pour_buf) dc)
+          (gerber_push_xy (inout pour_buf) (get h x_nm) (get h y_nm) "D03"))
+
+        ; Pads: foreign pads get +2*cl cutout; same-net spokes4 pads get +2*gap thermal moat
+        (for (i 0..npads)
+          (let (w pd) (dbuf_get (field p pads) i))
+          (if (pad_occupies_layer (read p) pd layer)
+            (then
+              (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+              (let (w r) (pad_world_rect fp pd))
+              (let (w c) (pad_world_center fp pd))
+              (let (w pw) (subi64 (get r max_x) (get r min_x)))
+              (let (w ph) (subi64 (get r max_y) (get r min_y)))
+              (let (w same_n) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) pnet)))
+              (if same_n
+                (then
+                  (if (eq32 (get po relief_kind) RELIEF_SPOKES4)
+                    (then
+                      (var dc U32 10)
+                      (if (gti64 (get pd drill_nm) 0)
+                        (then (assign dc (gerber_intern_ap (inout aps) false (addi64 pw (muli64 gap 2)) 0)))
+                        (else (assign dc (gerber_intern_ap (inout aps) true (addi64 pw (muli64 gap 2)) (addi64 ph (muli64 gap 2))))))
+                      (gerber_push_dcode (inout pour_buf) dc)
+                      (gerber_push_xy (inout pour_buf) (get c x) (get c y) "D03"))))
+                (else
+                  (var dc U32 10)
+                  (if (gti64 (get pd drill_nm) 0)
+                    (then (assign dc (gerber_intern_ap (inout aps) false (addi64 pw (muli64 cl 2)) 0)))
+                    (else (assign dc (gerber_intern_ap (inout aps) true (addi64 pw (muli64 cl 2)) (addi64 ph (muli64 cl 2))))))
+                  (gerber_push_dcode (inout pour_buf) dc)
+                  (gerber_push_xy (inout pour_buf) (get c x) (get c y) "D03"))))))
+
+        ; Foreign traces on this layer
+        (for (i 0..ntr)
+          (let (w tr) (dbuf_get (field p traces) i))
+          (if (andb (eq32 (get tr layer) layer) (notb (proj_span_eq (read p) (get tr net) pnet)))
+            (then
+              (let (w dc) (gerber_intern_ap (inout aps) false (addi64 (get tr width_nm) (muli64 cl 2)) 0))
+              (gerber_push_dcode (inout pour_buf) dc)
+              (gerber_push_xy (inout pour_buf) (get tr x1_nm) (get tr y1_nm) "D02")
+              (gerber_push_xy (inout pour_buf) (get tr x2_nm) (get tr y2_nm) "D01"))))
+
+        ; Foreign vias (anti-pads on plane)
+        (for (i 0..nvi)
+          (let (w v) (dbuf_get (field p vias) i))
+          (if (notb (proj_span_eq (read p) (get v net) pnet))
+            (then
+              (let (w dc) (gerber_intern_ap (inout aps) false (addi64 (get v diam_nm) (muli64 cl 2)) 0))
+              (gerber_push_dcode (inout pour_buf) dc)
+              (gerber_push_xy (inout pour_buf) (get v x_nm) (get v y_nm) "D03"))))
+
+        ; 3. Switch back to Dark Polarity (%LPD*%) and emit 4-spoke thermal relief bridges!
+        (buf_push_str (inout pour_buf) "%LPD*%\n")
+        (if (eq32 (get po relief_kind) RELIEF_SPOKES4)
+          (then
+            (let (w sp_dc) (gerber_intern_ap (inout aps) false sw 0))
+            (for (i 0..npads)
+              (let (w pd) (dbuf_get (field p pads) i))
+              (if (andb (pad_occupies_layer (read p) pd layer) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) pnet)))
+                (then
+                  (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+                  (let (w r) (pad_world_rect fp pd))
+                  (let (w c) (pad_world_center fp pd))
+                  (let (w rx) (addi64 (divi64 (subi64 (get r max_x) (get r min_x)) 2) (addi64 gap 100000)))
+                  (let (w ry) (addi64 (divi64 (subi64 (get r max_y) (get r min_y)) 2) (addi64 gap 100000)))
+                  (gerber_push_dcode (inout pour_buf) sp_dc)
+                  (gerber_push_xy (inout pour_buf) (subi64 (get c x) rx) (get c y) "D02")
+                  (gerber_push_xy (inout pour_buf) (addi64 (get c x) rx) (get c y) "D01")
+                  (gerber_push_xy (inout pour_buf) (get c x) (subi64 (get c y) ry) "D02")
+                  (gerber_push_xy (inout pour_buf) (get c x) (addi64 (get c y) ry) "D01"))))))))
+
+    ; Positive copper features on this layer: traces, pads, plated vias
     (for (i 0..ntr)
       (let (w tr) (dbuf_get (field p traces) i))
       (if (eq32 (get tr layer) layer)
@@ -209,11 +335,9 @@
           (gerber_push_xy (inout body_buf) (get tr x1_nm) (get tr y1_nm) "D02")
           (gerber_push_xy (inout body_buf) (get tr x2_nm) (get tr y2_nm) "D01"))))
 
-    ; 2. Pads occupying this layer
-    (let (w npads) (dbuf_len (field p pads)))
     (for (i 0..npads)
       (let (w pd) (dbuf_get (field p pads) i))
-      (if (pad_occupies_layer pd layer)
+      (if (pad_occupies_layer (read p) pd layer)
         (then
           (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
           (let (w r) (pad_world_rect fp pd))
@@ -227,32 +351,46 @@
           (gerber_push_dcode (inout body_buf) dc)
           (gerber_push_xy (inout body_buf) (get c x) (get c y) "D03"))))
 
-    ; 3. Plated through-hole vias (present on all copper layers)
-    (let (w nvi) (dbuf_len (field p vias)))
     (for (i 0..nvi)
       (let (w v) (dbuf_get (field p vias) i))
       (let (w dc) (gerber_intern_ap (inout aps) false (get v diam_nm) 0))
       (gerber_push_dcode (inout body_buf) dc)
       (gerber_push_xy (inout body_buf) (get v x_nm) (get v y_nm) "D03"))
 
-    (if (eq32 layer LAYER_FCU)
-      (then (gerber_push_header (inout out) "F.Cu" "Copper,L1,Top"))
-      (else (gerber_push_header (inout out) "B.Cu" "Copper,L2,Bot")))
+    ; Build Gerber X2 label & FileFunction
+    (let (1 lbl) (dbuf_new U8 32))
+    (let (1 ffn) (dbuf_new U8 48))
+    (defer (dbuf_free ffn) (dbuf_free lbl))
+    (proj_layer_name_push (read p) layer (inout lbl))
+    (let (w ncu) (proj_copper_count (read p)))
+    (buf_push_str (inout ffn) "Copper,L")
+    (buf_push_u32 (inout ffn) (add32 layer 1))
+    (if (eq32 layer 0)
+      (then (buf_push_str (inout ffn) ",Top"))
+      (else
+        (if (eq32 (add32 layer 1) ncu)
+          (then (buf_push_str (inout ffn) ",Bot"))
+          (else
+            (buf_push_str (inout ffn) ",Inr")
+            (if (proj_layer_is_plane (read p) layer)
+              (then (buf_push_str (inout ffn) ",Plane")))))))
+
+    (gerber_push_header_buf (inout out) (read lbl) (read ffn))
     (gerber_push_apertures (read aps) (inout out))
+    (buf_push_buf (inout out) (read pour_buf))
     (buf_push_buf (inout out) (read body_buf))
     (buf_push_str (inout out) "M02*\n")))
 
-; Emits soldermask (expand_nm = 100000 = 0.05mm per side) or paste (smd_only = true, expand = 0).
 (fn fab_write_pad_layer_gerber (params (read p Project) (w layer U32) (w label Str) (w file_fn Str) (w expand_nm I64) (w smd_only Bool) (inout out (DynBuf U8))) (ret Unit)
   (body
     (let (1 aps) (dbuf_new GerberAp 32))
     (let (1 body_buf) (dbuf_new U8 1024))
     (defer (dbuf_free body_buf) (dbuf_free aps))
-
+    (let (w rl) (proj_resolve_layer (read p) layer))
     (let (w npads) (dbuf_len (field p pads)))
     (for (i 0..npads)
       (let (w pd) (dbuf_get (field p pads) i))
-      (if (andb (pad_occupies_layer pd layer) (orb (notb smd_only) (eqi64 (get pd drill_nm) 0)))
+      (if (andb (pad_occupies_layer (read p) pd rl) (orb (notb smd_only) (eqi64 (get pd drill_nm) 0)))
         (then
           (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
           (let (w r) (pad_world_rect fp pd))
@@ -271,19 +409,18 @@
     (buf_push_buf (inout out) (read body_buf))
     (buf_push_str (inout out) "M02*\n")))
 
-; Emits silkscreen (Legend) Gerber layer with component courtyard outlines and pin-1 dots.
 (fn fab_write_silk_gerber (params (read p Project) (w layer U32) (inout out (DynBuf U8))) (ret Unit)
   (body
     (let (1 aps) (dbuf_new GerberAp 8))
     (let (1 body_buf) (dbuf_new U8 1024))
     (defer (dbuf_free body_buf) (dbuf_free aps))
-
+    (let (w rl) (proj_resolve_layer (read p) layer))
     (let (w line_dc) (gerber_intern_ap (inout aps) false 150000 0))
     (let (w dot_dc) (gerber_intern_ap (inout aps) false 350000 0))
     (let (w nfp) (dbuf_len (field p footprints)))
     (for (i 0..nfp)
       (let (w fp) (dbuf_get (field p footprints) i))
-      (if (eq32 (get fp layer) layer)
+      (if (eq32 (proj_resolve_layer (read p) (get fp layer)) rl)
         (then
           (let (w r) (fp_world_body_rect fp))
           (gerber_push_dcode (inout body_buf) line_dc)
@@ -294,15 +431,24 @@
           (gerber_push_xy (inout body_buf) (get r min_x) (get r min_y) "D01")
           (gerber_push_dcode (inout body_buf) dot_dc)
           (gerber_push_xy (inout body_buf) (addi64 (get r min_x) 400000) (subi64 (get r max_y) 400000) "D03"))))
+    ; Custom board silk lines
+    (let (w nsl) (dbuf_len (field p silk_lines)))
+    (for (i 0..nsl)
+      (let (w sl) (dbuf_get (field p silk_lines) i))
+      (if (eq32 (get sl layer) rl)
+        (then
+          (let (w dc) (gerber_intern_ap (inout aps) false (get sl width_nm) 0))
+          (gerber_push_dcode (inout body_buf) dc)
+          (gerber_push_xy (inout body_buf) (get sl x1_nm) (get sl y1_nm) "D02")
+          (gerber_push_xy (inout body_buf) (get sl x2_nm) (get sl y2_nm) "D01"))))
 
-    (if (eq32 layer LAYER_FCU)
+    (if (eq32 rl 0)
       (then (gerber_push_header (inout out) "F.SilkS" "Legend,Top"))
       (else (gerber_push_header (inout out) "B.SilkS" "Legend,Bot")))
     (gerber_push_apertures (read aps) (inout out))
     (buf_push_buf (inout out) (read body_buf))
     (buf_push_str (inout out) "M02*\n")))
 
-; Emits Edge.Cuts Gerber outline.
 (fn fab_write_edge_cuts_gerber (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
   (body
     (gerber_push_header (inout out) "Edge.Cuts" "Profile,NP")
@@ -356,7 +502,6 @@
           (let (w h) (dbuf_get (field p holes) i))
           (dbuf_push pts (DrillPt (get h diam_nm) (get h x_nm) (get h y_nm))))))
 
-    ; Collect unique sorted drill diameters
     (let (w npts) (dbuf_len pts))
     (for (i 0..npts)
       (let (w d) (get (dbuf_get pts i) diam_nm))
@@ -379,7 +524,6 @@
             (assign j (sub32 j 1)))
           (else (break)))))
 
-    ; Tool definitions
     (for (ti 0..nt)
       (dbuf_push out 'T')
       (buf_push_u32 (inout out) (add32 ti 1))
@@ -388,7 +532,6 @@
       (dbuf_push out '\n'))
     (buf_push_str (inout out) "%\nG90\n")
 
-    ; Drill hits grouped by tool
     (for (ti 0..nt)
       (let (w td) (dbuf_get tools ti))
       (dbuf_push out 'T')
@@ -405,7 +548,108 @@
             (dbuf_push out '\n')))))
     (buf_push_str (inout out) "M30\n")))
 
-; ---- BOM CSV, CPL/Pick-and-Place CSV, Netlist, README -----------------------
+; ---- Mechanical DXF R12 (outline, holes, keepouts, component bodies) --------
+
+(fn dxf_push_line (params (inout out (DynBuf U8)) (w layer Str) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64)) (ret Unit)
+  (body
+    (buf_push_str (inout out) "0\nLINE\n8\n")
+    (buf_push_str (inout out) layer)
+    (buf_push_str (inout out) "\n10\n")
+    (buf_push_nm_mm (inout out) x1 4)
+    (buf_push_str (inout out) "\n20\n")
+    (buf_push_nm_mm (inout out) y1 4)
+    (buf_push_str (inout out) "\n11\n")
+    (buf_push_nm_mm (inout out) x2 4)
+    (buf_push_str (inout out) "\n21\n")
+    (buf_push_nm_mm (inout out) y2 4)
+    (dbuf_push out '\n')))
+
+(fn dxf_push_circle (params (inout out (DynBuf U8)) (w layer Str) (w cx I64) (w cy I64) (w r I64)) (ret Unit)
+  (body
+    (buf_push_str (inout out) "0\nCIRCLE\n8\n")
+    (buf_push_str (inout out) layer)
+    (buf_push_str (inout out) "\n10\n")
+    (buf_push_nm_mm (inout out) cx 4)
+    (buf_push_str (inout out) "\n20\n")
+    (buf_push_nm_mm (inout out) cy 4)
+    (buf_push_str (inout out) "\n40\n")
+    (buf_push_nm_mm (inout out) r 4)
+    (dbuf_push out '\n')))
+
+(fn fab_write_dxf (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+    (let (w ow) (get p outline_w_nm))
+    (let (w oh) (get p outline_h_nm))
+    (dxf_push_line (inout out) "OUTLINE" 0 0 ow 0)
+    (dxf_push_line (inout out) "OUTLINE" ow 0 ow oh)
+    (dxf_push_line (inout out) "OUTLINE" ow oh 0 oh)
+    (dxf_push_line (inout out) "OUTLINE" 0 oh 0 0)
+    (let (w nho) (dbuf_len (field p holes)))
+    (for (i 0..nho)
+      (let (w h) (dbuf_get (field p holes) i))
+      (dxf_push_circle (inout out) "HOLES_NPTH" (get h x_nm) (get h y_nm) (divi64 (get h diam_nm) 2)))
+    (let (w nfp) (dbuf_len (field p footprints)))
+    (for (i 0..nfp)
+      (let (w fp) (dbuf_get (field p footprints) i))
+      (let (w r) (fp_world_body_rect fp))
+      (var cl Str "COMP_TOP")
+      (if (ne32 (proj_resolve_layer (read p) (get fp layer)) 0) (then (assign cl "COMP_BOTTOM")))
+      (dxf_push_line (inout out) cl (get r min_x) (get r min_y) (get r max_x) (get r min_y))
+      (dxf_push_line (inout out) cl (get r max_x) (get r min_y) (get r max_x) (get r max_y))
+      (dxf_push_line (inout out) cl (get r max_x) (get r max_y) (get r min_x) (get r max_y))
+      (dxf_push_line (inout out) cl (get r min_x) (get r max_y) (get r min_x) (get r min_y)))
+    (buf_push_str (inout out) "0\nENDSEC\n0\nEOF\n")))
+
+; ---- Inline Board SVG (for MCP fragua_screenshot) ---------------------------
+
+(fn fab_write_svg (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w ow) (get p outline_w_nm))
+    (let (w oh) (get p outline_h_nm))
+    (buf_push_str (inout out) "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-2 -2 ")
+    (buf_push_nm_mm (inout out) (addi64 ow 4000000) 2)
+    (dbuf_push out ' ')
+    (buf_push_nm_mm (inout out) (addi64 oh 4000000) 2)
+    (buf_push_str (inout out) "\" style=\"background:#0b0f17\">\n")
+    (buf_push_str (inout out) "<rect x=\"0\" y=\"0\" width=\"")
+    (buf_push_nm_mm (inout out) ow 2)
+    (buf_push_str (inout out) "\" height=\"")
+    (buf_push_nm_mm (inout out) oh 2)
+    (buf_push_str (inout out) "\" fill=\"#121720\" stroke=\"#d99b4e\" stroke-width=\"0.25\"/>\n")
+    ; Traces
+    (let (w ntr) (dbuf_len (field p traces)))
+    (for (i 0..ntr)
+      (let (w tr) (dbuf_get (field p traces) i))
+      (var col Str "#f59e0b")
+      (if (ne32 (get tr layer) 0) (then (assign col "#38bdf8")))
+      (buf_push_str (inout out) "<line x1=\"")
+      (buf_push_nm_mm (inout out) (get tr x1_nm) 3)
+      (buf_push_str (inout out) "\" y1=\"")
+      (buf_push_nm_mm (inout out) (subi64 oh (get tr y1_nm)) 3)
+      (buf_push_str (inout out) "\" x2=\"")
+      (buf_push_nm_mm (inout out) (get tr x2_nm) 3)
+      (buf_push_str (inout out) "\" y2=\"")
+      (buf_push_nm_mm (inout out) (subi64 oh (get tr y2_nm)) 3)
+      (buf_push_str (inout out) "\" stroke=\"")
+      (buf_push_str (inout out) col)
+      (buf_push_str (inout out) "\" stroke-width=\"")
+      (buf_push_nm_mm (inout out) (get tr width_nm) 3)
+      (buf_push_str (inout out) "\" stroke-linecap=\"round\"/>\n"))
+    ; Vias
+    (let (w nvi) (dbuf_len (field p vias)))
+    (for (i 0..nvi)
+      (let (w v) (dbuf_get (field p vias) i))
+      (buf_push_str (inout out) "<circle cx=\"")
+      (buf_push_nm_mm (inout out) (get v x_nm) 3)
+      (buf_push_str (inout out) "\" cy=\"")
+      (buf_push_nm_mm (inout out) (subi64 oh (get v y_nm)) 3)
+      (buf_push_str (inout out) "\" r=\"")
+      (buf_push_nm_mm (inout out) (divi64 (get v diam_nm) 2) 3)
+      (buf_push_str (inout out) "\" fill=\"#cbd5e1\"/>\n"))
+    (buf_push_str (inout out) "</svg>\n")))
+
+; ---- BOM CSV, CPL/Pick-and-Place CSV, Netlist, IPC-D-356, README ------------
 
 (fn csv_push_span (params (read p Project) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
   (body
@@ -484,7 +728,7 @@
       (dbuf_push out ',')
       (var rot I32 (norm_rot_deg (get fp rot_deg)))
       (var lstr Str "top")
-      (if (eq32 (get fp layer) LAYER_BCU)
+      (if (ne32 (proj_resolve_layer (read p) (get fp layer)) 0)
         (then
           (assign lstr "bottom")
           (assign rot (norm_rot_deg (subi32 180 rot)))))
@@ -515,9 +759,36 @@
             (proj_span_push (read p) (get pd num) (inout out)))))
       (dbuf_push out '\n'))))
 
+(fn fab_write_ipc356 (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "C  IPC-D-356 Netlist generated by Fragua ")
+    (buf_push_str (inout out) FRAGUA_VERSION)
+    (buf_push_str (inout out) "\nP  UNITS CUST 1\n")
+    (let (w npads) (dbuf_len (field p pads)))
+    (for (i 0..npads)
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (gt32 (get (get pd net) len) 0)
+        (then
+          (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+          (let (w c) (pad_world_center fp pd))
+          (if (gti64 (get pd drill_nm) 0)
+            (then (buf_push_str (inout out) "317"))
+            (else (buf_push_str (inout out) "327")))
+          (proj_span_push (read p) (get pd net) (inout out))
+          (buf_push_str (inout out) " ")
+          (proj_span_push (read p) (get fp ref) (inout out))
+          (dbuf_push out '-')
+          (proj_span_push (read p) (get pd num) (inout out))
+          (buf_push_str (inout out) " X")
+          (buf_push_nm_mm (inout out) (get c x) 3)
+          (buf_push_str (inout out) " Y")
+          (buf_push_nm_mm (inout out) (get c y) 3)
+          (dbuf_push out '\n'))))
+    (buf_push_str (inout out) "999\n")))
+
 (fn fab_write_readme (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
   (body
-    (buf_push_str (inout out) "Fragua Manufacturing Pack (100% Pure Kernite)\nSoftware: Fragua ")
+    (buf_push_str (inout out) "Fragua 2.0 Manufacturing Pack (100% Pure Kernite)\nSoftware: Fragua ")
     (buf_push_str (inout out) FRAGUA_VERSION)
     (buf_push_str (inout out) "\nProject: ")
     (proj_span_push (read p) (get p name) (inout out))
@@ -525,7 +796,27 @@
     (buf_push_nm_mm (inout out) (get p outline_w_nm) 2)
     (buf_push_str (inout out) " x ")
     (buf_push_nm_mm (inout out) (get p outline_h_nm) 2)
-    (buf_push_str (inout out) " mm (2-layer FR-4)\nUnits: millimetres (Gerber RS-274X/X2 FSLAX46Y46, Excellon METRIC LZ 000.000)\nOrigin: lower-left (X right, Y up)\nFiles:\n  *-F_Cu.gbr, *-B_Cu.gbr       Top/Bottom copper\n  *-F_Mask.gbr, *-B_Mask.gbr   Top/Bottom soldermask\n  *-F_SilkS.gbr, *-B_SilkS.gbr Top/Bottom silkscreen\n  *-F_Paste.gbr, *-B_Paste.gbr Top/Bottom solder paste\n  *-Edge_Cuts.gbr              Board outline\n  *-PTH.drl, *-NPTH.drl        Plated & non-plated drill files\n  *-bom.csv, *-pos.csv         JLCPCB BOM & Pick-and-Place CPL\n  *-netlist.txt                Net connectivity table\n")))
+    (buf_push_str (inout out) " mm (")
+    (buf_push_u32 (inout out) (proj_copper_count (read p)))
+    (buf_push_str (inout out) "-layer FR-4)\nStackup:\n")
+    (let (w ncu) (proj_copper_count (read p)))
+    (for (l 0..ncu)
+      (buf_push_str (inout out) "  L")
+      (buf_push_u32 (inout out) (add32 l 1))
+      (buf_push_str (inout out) ": ")
+      (proj_layer_name_push (read p) l (inout out))
+      (if (lt32 l (dbuf_len (field p stackup)))
+        (then
+          (let (w ls) (dbuf_get (field p stackup) l))
+          (buf_push_str (inout out) " (")
+          (buf_push_str (inout out) (layer_kind_str (get ls kind)))
+          (if (gt32 (get (get ls assigned_net) len) 0)
+            (then
+              (buf_push_str (inout out) " net=")
+              (proj_span_push (read p) (get ls assigned_net) (inout out))))
+          (dbuf_push out ')')))
+      (dbuf_push out '\n'))
+    (buf_push_str (inout out) "Units: millimetres (Gerber RS-274X/X2 FSLAX46Y46 + G36/G37 planes + LPC/LPD thermal reliefs, Excellon METRIC LZ 000.000)\n")))
 
 (fn fab_zip_entry_name (params (read p Project) (w suffix Str) (inout out (DynBuf U8))) (ret Unit)
   (body
@@ -543,7 +834,19 @@
             (else (dbuf_push out '_'))))))
     (buf_push_str (inout out) suffix)))
 
-; Builds the complete fab-ready ZIP archive in memory (15 manufacturing files).
+(fn fab_zip_copper_name (params (read p Project) (w layer U32) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (fab_zip_entry_name (read p) "-" (inout out))
+    (let (1 ln) (dbuf_new U8 32))
+    (defer (dbuf_free ln))
+    (proj_layer_name_push (read p) layer (inout ln))
+    (let (w n) (dbuf_len ln))
+    (for (i 0..n)
+      (let (w ch) (dbuf_get ln i))
+      (if (eq8 ch '.') (then (dbuf_push out '_')) (else (dbuf_push out ch))))
+    (buf_push_str (inout out) ".gbr")))
+
+; Builds the complete multilayer fab-ready ZIP archive in memory.
 (fn fab_build_zip (params (read p Project)) (ret (DynBuf U8))
   (body
     (let (1 zw) (zip_writer_new))
@@ -551,91 +854,87 @@
     (let (1 content) (dbuf_new U8 4096))
     (defer (dbuf_free content) (dbuf_free fname))
 
-    ; 1. F.Cu
-    (fab_zip_entry_name (read p) "-F_Cu.gbr" (inout fname))
-    (dbuf_clear content)
-    (fab_write_copper_gerber (read p) LAYER_FCU (inout content))
-    (zip_writer_add (inout zw) (read fname) (read content))
+    ; Dynamic copper layers (F_Cu, In1_Cu, In2_Cu, ..., B_Cu)
+    (let (w ncu) (proj_copper_count (read p)))
+    (for (l 0..ncu)
+      (fab_zip_copper_name (read p) l (inout fname))
+      (dbuf_clear content)
+      (fab_write_copper_gerber (read p) l (inout content))
+      (zip_writer_add (inout zw) (read fname) (read content)))
 
-    ; 2. B.Cu
-    (fab_zip_entry_name (read p) "-B_Cu.gbr" (inout fname))
-    (dbuf_clear content)
-    (fab_write_copper_gerber (read p) LAYER_BCU (inout content))
-    (zip_writer_add (inout zw) (read fname) (read content))
-
-    ; 3. F.Mask
+    ; Mask, Silk, Paste, Edge.Cuts
     (fab_zip_entry_name (read p) "-F_Mask.gbr" (inout fname))
     (dbuf_clear content)
-    (fab_write_pad_layer_gerber (read p) LAYER_FCU "F.Mask" "Soldermask,Top" 100000 false (inout content))
+    (fab_write_pad_layer_gerber (read p) 0 "F.Mask" "Soldermask,Top" 100000 false (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 4. B.Mask
     (fab_zip_entry_name (read p) "-B_Mask.gbr" (inout fname))
     (dbuf_clear content)
-    (fab_write_pad_layer_gerber (read p) LAYER_BCU "B.Mask" "Soldermask,Bot" 100000 false (inout content))
+    (fab_write_pad_layer_gerber (read p) LAYER_BOTTOM_SIDE "B.Mask" "Soldermask,Bot" 100000 false (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 5. F.SilkS
     (fab_zip_entry_name (read p) "-F_SilkS.gbr" (inout fname))
     (dbuf_clear content)
-    (fab_write_silk_gerber (read p) LAYER_FCU (inout content))
+    (fab_write_silk_gerber (read p) 0 (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 6. B.SilkS
     (fab_zip_entry_name (read p) "-B_SilkS.gbr" (inout fname))
     (dbuf_clear content)
-    (fab_write_silk_gerber (read p) LAYER_BCU (inout content))
+    (fab_write_silk_gerber (read p) LAYER_BOTTOM_SIDE (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 7. F.Paste
     (fab_zip_entry_name (read p) "-F_Paste.gbr" (inout fname))
     (dbuf_clear content)
-    (fab_write_pad_layer_gerber (read p) LAYER_FCU "F.Paste" "Paste,Top" 0 true (inout content))
+    (fab_write_pad_layer_gerber (read p) 0 "F.Paste" "Paste,Top" 0 true (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 8. B.Paste
     (fab_zip_entry_name (read p) "-B_Paste.gbr" (inout fname))
     (dbuf_clear content)
-    (fab_write_pad_layer_gerber (read p) LAYER_BCU "B.Paste" "Paste,Bot" 0 true (inout content))
+    (fab_write_pad_layer_gerber (read p) LAYER_BOTTOM_SIDE "B.Paste" "Paste,Bot" 0 true (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 9. Edge.Cuts
     (fab_zip_entry_name (read p) "-Edge_Cuts.gbr" (inout fname))
     (dbuf_clear content)
     (fab_write_edge_cuts_gerber (read p) (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 10. PTH.drl
+    ; Excellon PTH & NPTH
     (fab_zip_entry_name (read p) "-PTH.drl" (inout fname))
     (dbuf_clear content)
     (fab_write_excellon (read p) true (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 11. NPTH.drl
     (fab_zip_entry_name (read p) "-NPTH.drl" (inout fname))
     (dbuf_clear content)
     (fab_write_excellon (read p) false (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 12. BOM CSV
+    ; BOM, CPL, Netlist, IPC-D-356, Mechanical DXF, README
     (fab_zip_entry_name (read p) "-bom.csv" (inout fname))
     (dbuf_clear content)
     (fab_write_bom_csv (read p) (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 13. CPL / POS CSV
     (fab_zip_entry_name (read p) "-pos.csv" (inout fname))
     (dbuf_clear content)
     (fab_write_cpl_csv (read p) (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 14. Netlist
     (fab_zip_entry_name (read p) "-netlist.txt" (inout fname))
     (dbuf_clear content)
     (fab_write_netlist (read p) (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; 15. README.txt
+    (fab_zip_entry_name (read p) "-ipc-d-356.ipc" (inout fname))
+    (dbuf_clear content)
+    (fab_write_ipc356 (read p) (inout content))
+    (zip_writer_add (inout zw) (read fname) (read content))
+
+    (fab_zip_entry_name (read p) "-mechanical.dxf" (inout fname))
+    (dbuf_clear content)
+    (fab_write_dxf (read p) (inout content))
+    (zip_writer_add (inout zw) (read fname) (read content))
+
     (dbuf_clear fname)
     (buf_push_str (inout fname) "README.txt")
     (dbuf_clear content)

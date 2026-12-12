@@ -1,5 +1,5 @@
-; Fragua built-in IPC-7351B footprint & schematic symbol library,
-; plus realistic demo board builder (ESP32-S3 LoRa Sensor Carrier).
+; Fragua 2.0 built-in IPC-7351B footprint & schematic symbol library,
+; procedural land-pattern generator, and 4-layer ESP32-S3 LoRa Carrier demo board.
 
 (import "model.kn")
 
@@ -37,8 +37,11 @@
       (then (assign nmsp (proj_intern_str (inout p) name))))
     (dbuf_push (field p pins) (SchPin sym_idx nsp nmsp side role (StrSpan 0 0)))))
 
+(fn lib_list_text (params) (ret Str)
+  (body
+    (return "Built-in IPC-7351B library keys:\n  Passives:   r_0603, c_0603, led_0603, r_0805, c_0805, r_1206\n  ICs:        sot23, soic8, qfn16 (with exposed GND thermal pad EP)\n  Connectors: header_1x04_2.54mm, header_1x06_2.54mm, screw_term_5mm\n  Modules:    esp32_s3_zero, lora_sx1262 (with central GND thermal pad EP)\n")))
+
 ; Instantiates a library part (both schematic symbol + PCB footprint) at (x_nm, y_nm).
-; Returns the created footprint index.
 (fn lib_place_part (params (inout p Project) (w ref Str) (w key Str) (w value Str) (w lcsc Str) (w mpn Str) (w x_nm I64) (w y_nm I64) (w rot_deg I32)) (ret U32)
   (body
     (let (w rsp) (proj_intern_str (inout p) ref))
@@ -52,7 +55,6 @@
     (var bh I64 1600000)
     (var skind U32 SYM_RESISTOR)
 
-    ; Determine body geometry & symbol kind by footprint key
     (if (str_eq key "r_0603") (then (assign bw 3000000) (assign bh 1500000) (assign skind SYM_RESISTOR)))
     (if (str_eq key "c_0603") (then (assign bw 3000000) (assign bh 1500000) (assign skind SYM_CAPACITOR)))
     (if (str_eq key "led_0603") (then (assign bw 3000000) (assign bh 1500000) (assign skind SYM_LED)))
@@ -61,6 +63,7 @@
     (if (str_eq key "r_1206") (then (assign bw 4600000) (assign bh 2200000) (assign skind SYM_RESISTOR)))
     (if (str_eq key "sot23") (then (assign bw 3400000) (assign bh 3200000) (assign skind SYM_IC)))
     (if (str_eq key "soic8") (then (assign bw 7400000) (assign bh 5400000) (assign skind SYM_IC)))
+    (if (str_eq key "qfn16") (then (assign bw 5600000) (assign bh 5600000) (assign skind SYM_IC)))
     (if (str_eq key "header_1x04_2.54mm") (then (assign bw 10400000) (assign bh 2800000) (assign skind SYM_CONNECTOR)))
     (if (str_eq key "header_1x06_2.54mm") (then (assign bw 15400000) (assign bh 2800000) (assign skind SYM_CONNECTOR)))
     (if (str_eq key "screw_term_5mm") (then (assign bw 10000000) (assign bh 7000000) (assign skind SYM_CONNECTOR)))
@@ -70,7 +73,6 @@
     (dbuf_push (field p footprints) (Footprint rsp vsp ksp lsp msp x_nm y_nm (norm_rot_deg rot_deg) LAYER_FCU bw bh true false))
     (dbuf_push (field p symbols) (Symbol rsp vsp ksp skind lsp msp 0 0))
 
-    ; Add pads & schematic pins
     (if (orb (str_eq key "r_0603") (orb (str_eq key "c_0603") (str_eq key "led_0603")))
       (then
         (lib_add_pad (inout p) fp_idx "1" "1" -800000 0 900000 1000000 LAYER_FCU 0)
@@ -107,7 +109,6 @@
 
     (if (str_eq key "soic8")
       (then
-        ; 4 pins on left (1..4), 4 pins on right (5..8), pitch 1.27 mm, span 5.4 mm
         (lib_add_pad (inout p) fp_idx "1" "VDD" -2700000 1905000 1500000 650000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "2" "SDA" -2700000 635000 1500000 650000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "3" "SCL" -2700000 -635000 1500000 650000 LAYER_FCU 0)
@@ -124,6 +125,24 @@
         (lib_add_sch_pin (inout p) sym_idx "6" "ADDR" PIN_RIGHT ROLE_INPUT)
         (lib_add_sch_pin (inout p) sym_idx "7" "NC1" PIN_RIGHT ROLE_NC)
         (lib_add_sch_pin (inout p) sym_idx "8" "NC2" PIN_RIGHT ROLE_NC)
+        (return fp_idx)))
+
+    (if (str_eq key "qfn16")
+      (then
+        ; 4 pins per side (pitch 0.80 mm) + central exposed GND thermal pad EP (2.4 x 2.4 mm)
+        (for (i 0..4)
+          (let (w o) (subi64 (muli64 (cast I64 i) 800000) 1200000))
+          (lib_add_pad_u32 (inout p) fp_idx (add32 i 1) "" -2300000 (subi64 0 o) 900000 420000 LAYER_FCU 0)
+          (lib_add_pad_u32 (inout p) fp_idx (add32 i 5) "" o -2300000 420000 900000 LAYER_FCU 0)
+          (lib_add_pad_u32 (inout p) fp_idx (add32 i 9) "" 2300000 o 900000 420000 LAYER_FCU 0)
+          (lib_add_pad_u32 (inout p) fp_idx (add32 i 13) "" (subi64 0 o) 2300000 420000 900000 LAYER_FCU 0)
+          (lib_add_sch_pin_u32 (inout p) sym_idx (add32 i 1) "" PIN_LEFT ROLE_BIDIR)
+          (lib_add_sch_pin_u32 (inout p) sym_idx (add32 i 5) "" PIN_LEFT ROLE_BIDIR)
+          (lib_add_sch_pin_u32 (inout p) sym_idx (add32 i 9) "" PIN_RIGHT ROLE_BIDIR)
+          (lib_add_sch_pin_u32 (inout p) sym_idx (add32 i 13) "" PIN_RIGHT ROLE_BIDIR))
+        ; Exposed central GND thermal pad
+        (lib_add_pad (inout p) fp_idx "17" "EP" 0 0 2200000 2200000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "17" "EP" PIN_BOTTOM ROLE_POWER_IN)
         (return fp_idx)))
 
     (if (str_eq key "header_1x04_2.54mm")
@@ -152,7 +171,6 @@
 
     (if (str_eq key "esp32_s3_zero")
       (then
-        ; Bottom row: pins 1..8 (x from -8.89 to +8.89 mm, y = -7.62 mm), pitch 2.54 mm
         (lib_add_pad (inout p) fp_idx "1" "5V" -8890000 -7620000 1600000 1600000 LAYER_BOTH 900000)
         (lib_add_pad (inout p) fp_idx "2" "GND" -6350000 -7620000 1600000 1600000 LAYER_BOTH 900000)
         (lib_add_pad (inout p) fp_idx "3" "3V3" -3810000 -7620000 1600000 1600000 LAYER_BOTH 900000)
@@ -161,7 +179,6 @@
         (lib_add_pad (inout p) fp_idx "6" "SDA" 3810000 -7620000 1600000 1600000 LAYER_BOTH 900000)
         (lib_add_pad (inout p) fp_idx "7" "SCL" 6350000 -7620000 1600000 1600000 LAYER_BOTH 900000)
         (lib_add_pad (inout p) fp_idx "8" "LED" 8890000 -7620000 1600000 1600000 LAYER_BOTH 900000)
-        ; Top row: pins 9..16 (x from +8.89 to -8.89 mm, y = +7.62 mm)
         (lib_add_pad (inout p) fp_idx "9" "MOSI" 8890000 7620000 1600000 1600000 LAYER_BOTH 900000)
         (lib_add_pad (inout p) fp_idx "10" "MISO" 6350000 7620000 1600000 1600000 LAYER_BOTH 900000)
         (lib_add_pad (inout p) fp_idx "11" "SCK" 3810000 7620000 1600000 1600000 LAYER_BOTH 900000)
@@ -191,20 +208,20 @@
 
     (if (str_eq key "lora_sx1262")
       (then
-        ; Left column: pins 1..6 (x = -6.35 mm, y = -6.35 .. +6.35 mm, pitch 2.54 mm)
         (lib_add_pad (inout p) fp_idx "1" "GND" -6350000 -6350000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "2" "3V3" -6350000 -3810000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "3" "RST" -6350000 -1270000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "4" "CS" -6350000 1270000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "5" "SCK" -6350000 3810000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "6" "MOSI" -6350000 6350000 1600000 1400000 LAYER_FCU 0)
-        ; Right column: pins 7..12 (x = +6.35 mm, y = +6.35 .. -6.35 mm)
         (lib_add_pad (inout p) fp_idx "7" "MISO" 6350000 6350000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "8" "IRQ" 6350000 3810000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "9" "BUSY" 6350000 1270000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "10" "ANT" 6350000 -1270000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "11" "GND2" 6350000 -3810000 1600000 1400000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "12" "NC" 6350000 -6350000 1600000 1400000 LAYER_FCU 0)
+        ; Central RF shield GND thermal pad (EP)
+        (lib_add_pad (inout p) fp_idx "EP" "EP" 0 0 4400000 4400000 LAYER_FCU 0)
 
         (lib_add_sch_pin (inout p) sym_idx "1" "GND" PIN_LEFT ROLE_POWER_IN)
         (lib_add_sch_pin (inout p) sym_idx "2" "3V3" PIN_LEFT ROLE_POWER_IN)
@@ -216,22 +233,31 @@
         (lib_add_sch_pin (inout p) sym_idx "8" "IRQ" PIN_RIGHT ROLE_OUTPUT)
         (lib_add_sch_pin (inout p) sym_idx "9" "BUSY" PIN_RIGHT ROLE_NC)
         (lib_add_sch_pin (inout p) sym_idx "10" "ANT" PIN_RIGHT ROLE_NC)
-        (lib_add_sch_pin (inout p) sym_idx "11" "GND2" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "11" "GND2" PIN_RIGHT ROLE_POWER_IN)
         (lib_add_sch_pin (inout p) sym_idx "12" "NC" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "EP" "EP" PIN_BOTTOM ROLE_POWER_IN)
         (return fp_idx)))
 
-    ; Default generic 2-pad passive
     (lib_add_pad (inout p) fp_idx "1" "1" -1000000 0 1000000 1200000 LAYER_FCU 0)
     (lib_add_pad (inout p) fp_idx "2" "2" 1000000 0 1000000 1200000 LAYER_FCU 0)
     (lib_add_sch_pin (inout p) sym_idx "1" "1" PIN_LEFT ROLE_PASSIVE)
     (lib_add_sch_pin (inout p) sym_idx "2" "2" PIN_RIGHT ROLE_PASSIVE)
     (return fp_idx)))
 
-; Builds a realistic ESP32-S3 LoRa + I2C Sensor Carrier PCB (88 x 38 mm, 2-layer).
+; Builds the realistic 4-layer ESP32-S3 LoRa + BME280 Sensor Carrier PCB:
+;   Stackup: F.Cu (signal) / In1.Cu (GND plane) / In2.Cu (+3V3 plane) / B.Cu (signal + GND pour)
+;   Features: exposed GND thermal pad (U2.EP), thermal reliefs (spokes4), GND stitching vias,
+;             RF antenna keepout zone, corner M3 mounting holes, and 15 nets.
 (fn fragua_build_demo_board (params) (ret Project)
   (body
-    (let (1 p) (project_new "esp32-lora-node"))
+    (let (1 p) (project_new "esp32-lora-4l"))
     (proj_set_outline (inout p) 88000000 38000000 2000000)
+    (proj_set_stackup_4l (inout p) "GND" "+3V3")
+
+    ; Net classes
+    (proj_add_net_class (inout p) "ground" 300000 200000 0 3)
+    (proj_add_net_class (inout p) "power" 350000 200000 0 2)
+    (proj_add_net_class (inout p) "spi" 200000 150000 500 0)
 
     ; Corner M3 mounting holes (NPTH, 3.2 mm drill, 0.5 mm keepout)
     (proj_add_hole (inout p) 3500000 3500000 3200000 500000 "H1")
@@ -239,12 +265,15 @@
     (proj_add_hole (inout p) 3500000 34500000 3200000 500000 "H3")
     (proj_add_hole (inout p) 84500000 34500000 3200000 500000 "H4")
 
-    ; Place real parts with clean spacing for deterministic routing
+    ; RF Antenna keepout along right edge (no copper / no place)
+    (proj_add_keepout (inout p) 81500000 25500000 87500000 31500000 true true "RF-ANT-KO")
+
+    ; Place real parts with clean spacing
     (let (w _u1) (lib_place_part (inout p) "U1" "esp32_s3_zero" "ESP32-S3-Zero" "C5365008" "ESP32-S3FH4R2" 17500000 19000000 0))
     (let (w _u2) (lib_place_part (inout p) "U2" "lora_sx1262" "SX1262-868" "C2909060" "XL1262-D01" 43500000 20500000 0))
     (let (w _u3) (lib_place_part (inout p) "U3" "soic8" "BME280-I2C" "C92489" "BME280" 64500000 18500000 0))
     (let (w _j1) (lib_place_part (inout p) "J1" "header_1x04_2.54mm" "UART/I2C" "C492401" "PH-1x04" 64500000 32000000 0))
-    (let (w _j2) (lib_place_part (inout p) "J2" "screw_term_5mm" "5V-IN" "C8465" "KF301-2P" 78500000 19000000 90))
+    (let (w _j2) (lib_place_part (inout p) "J2" "screw_term_5mm" "5V-IN" "C8465" "KF301-2P" 78500000 17000000 90))
     (let (w _c1) (lib_place_part (inout p) "C1" "c_0603" "100nF" "C14663" "CL10B104KB8" 32500000 8000000 0))
     (let (w _c2) (lib_place_part (inout p) "C2" "c_0603" "10uF" "C19702" "CL10A106KP8" 56500000 8000000 0))
     (let (w _r1) (lib_place_part (inout p) "R1" "r_0603" "4.7k" "C23162" "RC0603FR-4K7" 56500000 26500000 0))
@@ -256,9 +285,12 @@
     (let (w _n1) (proj_connect_str (inout p) "+5V" "J2" "VIN"))
     (let (w _n2) (proj_connect_str (inout p) "+5V" "U1" "5V"))
 
+    ; GND pads (including U2.GND2 and U2.EP central exposed thermal pad!)
     (let (w _n3) (proj_connect_str (inout p) "GND" "J2" "GND"))
     (let (w _n4) (proj_connect_str (inout p) "GND" "U1" "GND"))
     (let (w _n5) (proj_connect_str (inout p) "GND" "U2" "GND"))
+    (let (w _n5b) (proj_connect_str (inout p) "GND" "U2" "GND2"))
+    (let (w _n5c) (proj_connect_str (inout p) "GND" "U2" "EP"))
     (let (w _n6) (proj_connect_str (inout p) "GND" "U3" "GND"))
     (let (w _n7) (proj_connect_str (inout p) "GND" "U3" "ADDR"))
     (let (w _n8) (proj_connect_str (inout p) "GND" "C1" "2"))
@@ -275,7 +307,7 @@
     (let (w _n18) (proj_connect_str (inout p) "+3V3" "R2" "1"))
     (let (w _n19) (proj_connect_str (inout p) "+3V3" "J1" "1"))
 
-    ; SPI bus: ESP32-S3 <-> LoRa SX1262
+    ; SPI bus: ESP32-S3 <-> LoRa SX1262 (50 Ohm target impedance)
     (let (w _s1) (proj_connect_str (inout p) "SPI_MOSI" "U1" "MOSI"))
     (let (w _s2) (proj_connect_str (inout p) "SPI_MOSI" "U2" "MOSI"))
     (let (w _s3) (proj_connect_str (inout p) "SPI_MISO" "U1" "MISO"))
@@ -289,7 +321,7 @@
     (let (w _s11) (proj_connect_str (inout p) "LORA_IRQ" "U1" "IRQ"))
     (let (w _s12) (proj_connect_str (inout p) "LORA_IRQ" "U2" "IRQ"))
 
-    ; I2C bus: ESP32-S3 <-> BME280 + pull-ups
+    ; I2C bus + pull-ups
     (let (w _i1) (proj_connect_str (inout p) "I2C_SDA" "U1" "SDA"))
     (let (w _i2) (proj_connect_str (inout p) "I2C_SDA" "U3" "SDA"))
     (let (w _i3) (proj_connect_str (inout p) "I2C_SDA" "R1" "2"))
@@ -306,12 +338,30 @@
     (let (w _l2) (proj_connect_str (inout p) "LED_SIG" "R3" "1"))
     (let (w _l3) (proj_connect_str (inout p) "LED_A" "R3" "2"))
     (let (w _l4) (proj_connect_str (inout p) "LED_A" "D1" "1"))
-
-    ; Mark unused BME280 INT pin or connect it so ERC stays clean
     (let (w _int1) (proj_connect_str (inout p) "UART_RX" "U3" "INT"))
 
-    ; Bottom-side GND copper pour
+    ; Tag SPI_SCK with 50 Ohm target impedance & I2C_SDA/SCL as paired bus for SI check
+    (let (w sck_i) (proj_find_net_str (read p) "SPI_SCK"))
+    (if (ne32 sck_i FRAGUA_NONE)
+      (then
+        (let (w n0) (dbuf_get (field p nets) sck_i))
+        (dbuf_set (field p nets) sck_i (setf n0 target_z0_x10 500))))
+    (let (w dp_sp) (proj_intern_str (inout p) "I2C"))
+    (let (w sda_i) (proj_find_net_str (read p) "I2C_SDA"))
+    (if (ne32 sda_i FRAGUA_NONE)
+      (then (dbuf_set (field p nets) sda_i (setf (dbuf_get (field p nets) sda_i) diff_pair dp_sp))))
+    (let (w scl_i) (proj_find_net_str (read p) "I2C_SCL"))
+    (if (ne32 scl_i FRAGUA_NONE)
+      (then (dbuf_set (field p nets) scl_i (setf (dbuf_get (field p nets) scl_i) diff_pair dp_sp))))
+
+    ; Multilayer copper planes & pours with 4-spoke thermal reliefs + GND stitching:
+    ;   In1.Cu = solid GND reference plane (spokes4 thermal relief + stitching vias)
+    ;   In2.Cu = +3V3 power plane (spokes4 thermal relief)
+    ;   B.Cu   = GND copper pour (spokes4 thermal relief + stitching vias)
     (let (w gnd_sp) (proj_intern_str (inout p) "GND"))
-    (proj_add_pour (inout p) LAYER_BCU gnd_sp)
+    (let (w v33_sp) (proj_intern_str (inout p) "+3V3"))
+    (proj_add_pour_full (inout p) LAYER_IN1 gnd_sp RELIEF_SPOKES4 350000 300000 true 10000000)
+    (proj_add_pour_full (inout p) LAYER_IN2 v33_sp RELIEF_SPOKES4 350000 300000 false 0)
+    (proj_add_pour_full (inout p) LAYER_BOTTOM_SIDE gnd_sp RELIEF_SPOKES4 350000 300000 true 10000000)
 
     (return p)))

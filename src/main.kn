@@ -8,6 +8,7 @@
 (import "library.kn")
 (import "drc.kn")
 (import "router.kn")
+(import "si.kn")
 (import "fab.kn")
 (import "script.kn")
 (import "mcp.kn")
@@ -16,13 +17,13 @@
 (fn print_cli_help (params) (ret Unit)
   (body
     (stdout_write_str "Fragua 2.0 (100% Pure Kernite — Zero GC/RC, Zero External Deps)\n")
-    (stdout_write_str "AI-native PCB design engine: Schematic, Netlist, DRC/ERC, 2-Layer A* Autorouter,\n")
-    (stdout_write_str "Fab-Ready Gerber/Excellon/BOM/CPL/ZIP Exporter, MCP Server, and std/ui Desktop UI.\n\n")
+    (stdout_write_str "AI-native PCB design engine: Schematic, Netlist, N-Layer DRC/ERC, 45-deg A* Autorouter,\n")
+    (stdout_write_str "Copper Planes/Thermal Reliefs/Stitching, SI/Z0 Audit, Gerber/Excellon/DXF/IPC-356/ZIP, MCP & std/ui.\n\n")
     (stdout_write_str "Usage:\n")
     (stdout_write_str "  fragua help                                 Show CLI usage & script reference\n")
     (stdout_write_str "  fragua demo [out.zip] [out.png]             Build, route, DRC & pack ESP32-S3 LoRa demo\n")
     (stdout_write_str "  fragua script <script.txt|->                Execute Fragua DSL script\n")
-    (stdout_write_str "  fragua drc <board.fragua>                   Run deterministic DRC + ERC\n")
+    (stdout_write_str "  fragua drc <board.fragua|demo>              Run deterministic N-layer DRC + ERC\n  fragua si <board.fragua|demo>               Run closed-form impedance & SI audit\n")
     (stdout_write_str "  fragua route <board.fragua> [out.fragua]    Auto-route board & run DRC\n")
     (stdout_write_str "  fragua pack <board.fragua|demo> <out.zip>   Export fab-ready ZIP (Gerber/Excellon/BOM/CPL)\n")
     (stdout_write_str "  fragua render-png <board|demo> <out.png>    Render Fragua Desktop UI PNG via std/ui_sw\n")
@@ -183,6 +184,26 @@
               (else
                 (stderr_writeln_str "error: write failed")
                 (return 1)))))))
+
+    (if (cli_arg_eq 1 "si")
+      (then
+        (if (lt32 argc 3)
+          (then
+            (stderr_writeln_str "usage: fragua si <board.fragua|demo>")
+            (return 1)))
+        (let (1 src_path) (dbuf_new U8 128))
+        (let (1 out) (dbuf_new U8 512))
+        (defer (dbuf_free out) (dbuf_free src_path))
+        (let (w _a) (cli_arg_push 2 (inout src_path)))
+        (match (load_project_arg (read src_path))
+          ((Err _)
+            (stderr_writeln_str "error: failed to load board")
+            (return 1))
+          ((Ok p)
+            (let (w _w) (si_format_report (read p) 4 (inout out)))
+            (stdout_write_buf (read out))
+            (project_free p)
+            (return 0)))))
 
     (if (cli_arg_eq 1 "drc")
       (then

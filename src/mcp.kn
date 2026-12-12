@@ -1,6 +1,7 @@
-; Fragua MCP (Model Context Protocol) JSON-RPC 2.0 stdio server in pure Kernite.
+; Fragua 2.0 — MCP JSON-RPC 2.0 Stdio Server (100% Pure Kernite)
 ; Exposes: fragua_script, fragua_help, fragua_status, fragua_state,
-; fragua_drc, fragua_route, fragua_pack, fragua_save.
+; fragua_drc, fragua_route, fragua_stitch, fragua_si, fragua_screenshot,
+; fragua_pack, fragua_save.
 
 (import "github.com/kidandcat/kernite/std/io.kn")
 (import "github.com/kidandcat/kernite/std/json.kn")
@@ -91,13 +92,16 @@
         (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
         (buf_push_buf (inout out) (read id_raw))
         (buf_push_str (inout out) ",\"result\":{\"tools\":[")
-        (buf_push_str (inout out) "{\"name\":\"fragua_script\",\"description\":\"Run Fragua DSL lines (outline, part, place, net, pour, hole, auto-place, route, drc, pack, save).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_script\",\"description\":\"Run Fragua DSL lines (outline, layer, part, place, net, pour, stitch, trace, via, keepout, rule-area, class, fab-rules, route, drc, si-check, pack, save).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_help\",\"description\":\"Return the Fragua script verb reference.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_status\",\"description\":\"Return concise board summary (outline, parts, routed nets, DRC).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_status\",\"description\":\"Return concise board summary (stackup, outline, parts, routed nets, pours, stitch vias, DRC).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_state\",\"description\":\"Return the full board project JSON snapshot.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_drc\",\"description\":\"Run deterministic DRC and ERC checks and list findings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Run deterministic 2-layer A* autorouter and DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_pack\",\"description\":\"Export fab-ready ZIP (Gerbers RS-274X, Excellon, BOM, CPL).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_drc\",\"description\":\"Run deterministic N-layer DRC and ERC checks and list findings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Run deterministic N-layer 45-degree A* autorouter, GND/power stitching, and DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_stitch\",\"description\":\"Place thermal and GND stitching vias on copper pours/planes and run DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"grid\":{\"type\":\"boolean\"}}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_si\",\"description\":\"Compute closed-form IPC-2141 microstrip/stripline Z0 and signal integrity audit.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_screenshot\",\"description\":\"Render a vector SVG preview of the current multilayer PCB layout.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_pack\",\"description\":\"Export fab-ready ZIP (N-layer Gerbers RS-274X with planes & thermal reliefs, Excellon, DXF, IPC-356, BOM, CPL).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_save\",\"description\":\"Save the project JSON (.fragua) to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}")
         (buf_push_str (inout out) "]}}")
         (return true)))
@@ -154,8 +158,42 @@
             (buf_push_u32 (inout reply) (get rs traces_added))
             (buf_push_str (inout reply) " traces, ")
             (buf_push_u32 (inout reply) (get rs vias_added))
-            (buf_push_str (inout reply) " vias\n")
+            (buf_push_str (inout reply) " vias (")
+            (buf_push_u32 (inout reply) (get rs stitch_vias_added))
+            (buf_push_str (inout reply) " stitch)\n")
             (drc_format_detail (read p) (inout reply))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_stitch")
+          (then
+            (var grid_lat Bool true)
+            (if (ne32 args_node FRAGUA_NONE)
+              (then
+                (match (json_obj_get_str (read doc) args_node "grid")
+                  (None)
+                  ((Some gn)
+                    (match (json_as_bool (read doc) gn)
+                      ((Some bv) (assign grid_lat bv))
+                      (None))))))
+            (let (w added) (router_stitch_pours (inout p) grid_lat))
+            (let (w _e) (drc_run_all (inout p)))
+            (buf_push_str (inout reply) "placed ")
+            (buf_push_u32 (inout reply) added)
+            (buf_push_str (inout reply) " stitch vias\n")
+            (drc_format_detail (read p) (inout reply))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_si")
+          (then
+            (let (w _w) (si_format_report (read p) 4 (inout reply)))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_screenshot")
+          (then
+            (fab_write_svg (read p) (inout reply))
             (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
             (return true)))
 
@@ -193,7 +231,9 @@
                 (buf_push_buf (inout reply) (read pth))
                 (buf_push_str (inout reply) " (")
                 (buf_push_u32 (inout reply) zlen)
-                (buf_push_str (inout reply) " bytes, 15 files)")
+                (buf_push_str (inout reply) " bytes, ")
+                (buf_push_u32 (inout reply) (add32 15 (proj_copper_count (read p))))
+                (buf_push_str (inout reply) " files)")
                 (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out)))
               (else
                 (buf_push_str (inout reply) "failed to write ZIP")

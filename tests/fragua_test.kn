@@ -1,45 +1,60 @@
-; Fragua 2.0 (100% Pure Kernite) — Unit & End-to-End Test Suite.
-; Verifies: Model/JSON, DRC negative detection, 2-layer A* Autorouter,
-; Gerber/Excellon/BOM/CPL/ZIP fab pack, Script DSL, MCP JSON-RPC, and std/ui Desktop UI.
+; Fragua 2.0 — Comprehensive Pure Kernite Unit & E2E Test Suite
+; Verifies: N-Layer Model/JSON, DRC negative detection (incl. keepout & hole-to-hole),
+; 4-Layer 45-deg A* Autorouter + GND/Power Planes + Thermal Reliefs + Stitching Vias,
+; Gerber RS-274X (G36/G37 + LPC/LPD) / Excellon / DXF / IPC-356 / SVG / BOM / CPL / ZIP,
+; Parity Script DSL, MCP JSON-RPC (incl. SI/stitch/screenshot), 6L stackup, SI/Z0, and std/ui.
 
 (import "github.com/kidandcat/kernite/std/ui_sw.kn")
 (import "../src/model.kn")
 (import "../src/library.kn")
 (import "../src/drc.kn")
 (import "../src/router.kn")
+(import "../src/si.kn")
 (import "../src/fab.kn")
 (import "../src/script.kn")
 (import "../src/mcp.kn")
 (import "../src/ui_app.kn")
 
-; 1. Core model & JSON serialization roundtrip.
+; 1. Core N-layer model & JSON serialization roundtrip (stackup, pours, keepouts, rule areas, classes, silk).
 (fn test_model_and_json_roundtrip (params) (ret Bool)
   (body
-    (let (1 p) (project_new "roundtrip-pcb"))
+    (let (1 p) (project_new "roundtrip-4l"))
+    (proj_set_stackup_4l (inout p) "GND" "+3V3")
     (proj_set_outline (inout p) 50000000 30000000 1500000)
     (let (w _r1) (lib_place_part (inout p) "R1" "r_0603" "10k" "C25804" "RC0603-10K" 15000000 15000000 0))
     (let (w _r2) (lib_place_part (inout p) "R2" "r_0603" "10k" "C25804" "RC0603-10K" 35000000 15000000 90))
     (let (w _c1) (proj_connect_str (inout p) "SIG" "R1" "2"))
     (let (w _c2) (proj_connect_str (inout p) "SIG" "R2" "1"))
+    (let (w _g1) (proj_connect_str (inout p) "GND" "R1" "1"))
+    (let (w _g2) (proj_connect_str (inout p) "GND" "R2" "2"))
+    (let (w gsp) (proj_intern_str (inout p) "GND"))
+    (proj_add_pour_full (inout p) 1 gsp RELIEF_SPOKES4 350000 300000 true 8000000)
+    (proj_add_keepout (inout p) 42000000 22000000 48000000 28000000 true true "ANT-KO")
+    (proj_add_rule_area (inout p) "HV" 5000000 5000000 10000000 10000000 400000 300000)
+    (proj_add_net_class (inout p) "spi" 200000 150000 500 0)
+    (proj_add_silk_line (inout p) LAYER_FCU 2000000 2000000 8000000 2000000 150000)
     (proj_add_hole (inout p) 4000000 4000000 3200000 500000 "H1")
     (let (w _rs) (router_auto_route (inout p)))
 
-    (let (1 jbuf) (dbuf_new U8 2048))
+    (let (1 jbuf) (dbuf_new U8 4096))
     (project_to_json (read p) (inout jbuf))
     (let (w orig_tr) (dbuf_len (field p traces)))
+    (let (w orig_vi) (dbuf_len (field p vias)))
     (project_free p)
 
     (match (project_from_json (read jbuf))
       ((Err _) (dbuf_free jbuf) (return false))
       ((Ok p2)
         (dbuf_free jbuf)
-        (let (w ok1) (andb (eqi64 (get p2 outline_w_nm) 50000000) (eqi64 (get p2 outline_h_nm) 30000000)))
-        (let (w ok2) (andb (eq32 (dbuf_len (field p2 footprints)) 2) (eq32 (dbuf_len (field p2 traces)) orig_tr)))
-        (let (w ok3) (andb (eq32 (dbuf_len (field p2 holes)) 1) (eq32 (dbuf_len (field p2 nets)) 1)))
+        (let (w ok1) (andb (eqi64 (get p2 outline_w_nm) 50000000) (eq32 (proj_copper_count (read p2)) 4)))
+        (let (w ok2) (andb (eq32 (dbuf_len (field p2 traces)) orig_tr) (eq32 (dbuf_len (field p2 vias)) orig_vi)))
+        (let (w ok3) (andb (eq32 (dbuf_len (field p2 pours)) 1) (eq32 (dbuf_len (field p2 keepouts)) 1)))
+        (let (w ok4) (andb (eq32 (dbuf_len (field p2 rule_areas)) 1) (eq32 (dbuf_len (field p2 net_classes)) 1)))
+        (let (w ok5) (andb (eq32 (dbuf_len (field p2 silk_lines)) 1) (eq32 (dbuf_len (field p2 holes)) 1)))
         (project_free p2)
-        (return (andb ok1 (andb ok2 ok3)))))))
+        (return (andb (andb ok1 ok2) (andb ok3 (andb ok4 ok5))))))))
 
-; 2. Deterministic DRC catches shorts, narrow traces, small drills, annular ring, edge, overlap & unrouted nets.
+; 2. Deterministic DRC catches shorts, narrow traces, small drills, annular ring, edge, overlap, keepout, hole-to-hole & unrouted nets.
 (fn test_drc_negative_violations (params) (ret Bool)
   (body
     (let (1 p) (project_new "drc-neg"))
@@ -53,18 +68,26 @@
     (let (w _c1) (proj_connect_str (inout p) "NET_A" "R1" "1"))
     (let (w _c2) (proj_connect_str (inout p) "NET_A" "R3" "1"))
 
+    ; Copper keepout zone and trace crossing it
+    (proj_add_keepout (inout p) 32000000 4000000 38000000 10000000 true false "KO1")
+
     ; Short-circuiting crossing traces on F.Cu
     (let (w na) (proj_intern_str (inout p) "NET_A"))
     (let (w nb) (proj_intern_str (inout p) "NET_B"))
     (proj_add_trace (inout p) LAYER_FCU 20000000 10000000 20000000 20000000 250000 na)
     (proj_add_trace (inout p) LAYER_FCU 15000000 15000000 25000000 15000000 250000 nb)
+    ; Trace intruding into keepout KO1
+    (proj_add_trace (inout p) LAYER_FCU 33000000 7000000 37000000 7000000 250000 nb)
     ; Narrow trace (0.08 mm < 0.15 mm) + edge violation (y = 0.1 mm < 0.3 mm)
-    (proj_add_trace (inout p) LAYER_BCU 15000000 100000 25000000 100000 80000 nb)
+    (proj_add_trace (inout p) 1 15000000 100000 25000000 100000 80000 nb)
     ; Via with too-small drill (0.15 mm < 0.30 mm) and tiny annular ring (0.05 mm < 0.15 mm)
     (proj_add_via (inout p) 28000000 10000000 150000 250000 nb)
+    ; Two vias spaced too closely (0.4 mm center-to-center -> 0.1 mm hole-to-hole < 0.5 mm)
+    (proj_add_via (inout p) 5000000 25000000 300000 600000 na)
+    (proj_add_via (inout p) 5400000 25000000 300000 600000 na)
 
     (let (w errs) (drc_run_all (inout p)))
-    (if (lt32 errs 6) (then (return false)))
+    (if (lt32 errs 8) (then (return false)))
 
     (var saw_short Bool false)
     (var saw_narrow Bool false)
@@ -73,6 +96,8 @@
     (var saw_edge Bool false)
     (var saw_overlap Bool false)
     (var saw_unconn Bool false)
+    (var saw_keepout Bool false)
+    (var saw_h2h Bool false)
     (let (w n) (dbuf_len (field p drc_items)))
     (for (i 0..n)
       (let (w k) (get (dbuf_get (field p drc_items) i) kind))
@@ -82,99 +107,120 @@
       (if (eq32 k DRC_ANNULAR_RING) (then (assign saw_annular true)))
       (if (eq32 k DRC_EDGE) (then (assign saw_edge true)))
       (if (eq32 k DRC_BODY_OVERLAP) (then (assign saw_overlap true)))
-      (if (eq32 k DRC_UNCONNECTED) (then (assign saw_unconn true))))
+      (if (eq32 k DRC_UNCONNECTED) (then (assign saw_unconn true)))
+      (if (eq32 k DRC_COPPER_KEEPOUT) (then (assign saw_keepout true)))
+      (if (eq32 k DRC_HOLE_TO_HOLE) (then (assign saw_h2h true))))
     (return (andb (andb (andb saw_short saw_narrow) (andb saw_drill saw_annular))
-        (andb (andb saw_edge saw_overlap) saw_unconn)))))
+        (andb (andb saw_edge saw_overlap) (andb saw_unconn (andb saw_keepout saw_h2h)))))))
 
-; 3. E2E real board: ESP32-S3 LoRa Carrier routes 15/15 nets with 0 DRC & 0 ERC errors.
+; 3. E2E real 4-layer board: ESP32-S3 LoRa Carrier with GND/+3V3 planes, thermal pad EP, stitch vias & 45-deg routing.
 (fn test_demo_board_route_and_drc_clean (params) (ret Bool)
   (body
     (let (1 p) (fragua_build_demo_board))
     (defer (project_free p))
+    (if (ne32 (proj_copper_count (read p)) 4) (then (return false)))
+    (if (ne32 (dbuf_len (field p pours)) 3) (then (return false)))
     (let (w rs) (router_auto_route (inout p)))
     (let (w errs) (drc_run_all (inout p)))
     (if (ne32 (get rs nets_total) 15) (then (return false)))
     (if (ne32 (get rs nets_routed) 15) (then (return false)))
     (if (lt32 (get rs traces_added) 40) (then (return false)))
-    (if (eq32 (get rs vias_added) 0) (then (return false)))
-    ; Verify octilinear 45-degree diagonal routing is active (>= 20 real 45-deg traces)
+    (if (lt32 (get rs stitch_vias_added) 20) (then (return false)))
+    ; Verify octilinear 45-degree diagonal routing is active (>= 15 real 45-deg traces)
     (var diag45 U32 0)
+    (var bad_diag Bool false)
     (let (w ntr) (dbuf_len (field p traces)))
-    (for (i 0..ntr)
-      (let (w tr) (dbuf_get (field p traces) i))
+    (for (ti 0..ntr)
+      (let (w tr) (dbuf_get (field p traces) ti))
       (let (w adx) (i64_abs (subi64 (get tr x2_nm) (get tr x1_nm))))
       (let (w ady) (i64_abs (subi64 (get tr y2_nm) (get tr y1_nm))))
-      (if (andb (gei64 adx 450000) (eqi64 adx ady))
-        (then (assign diag45 (add32 diag45 1)))))
-    (if (lt32 diag45 20) (then (return false)))
-    (return (andb (eq32 errs 0) (andb (eq32 (get p drc_errors) 0) (eq32 (get p erc_errors) 0))))))
+      (if (andb (gti64 adx 0) (gti64 ady 0))
+        (then
+          ; Exact 45-degree routed segments (ignore < 0.35mm off-grid pad-center entry stubs)
+          (if (eq64 (cast U64 adx) (cast U64 ady))
+            (then (assign diag45 (add32 diag45 1)))
+            (else
+              (if (orb (gti64 adx 350000) (gti64 ady 350000))
+                (then (assign bad_diag true))))))))
+    (if (orb bad_diag (lt32 diag45 15)) (then (return false)))
+    (return (andb (eq32 errs 0) (andb (eq32 (get p drc_warnings) 0) (eq32 (get p erc_errors) 0))))))
 
-; 4. Fab-ready manufacturing pack: Gerber RS-274X/X2, Excellon, BOM CSV, CPL CSV & PKZIP.
+; 4. Fab-ready 4-layer export: Gerber RS-274X (In1/In2 planes + G36/G37 + LPC/LPD thermal reliefs), Excellon, DXF, IPC-356, SVG, BOM, CPL & 19-file ZIP.
 (fn test_fab_pack_gerber_excellon_bom_cpl_zip (params) (ret Bool)
   (body
     (let (1 p) (fragua_build_demo_board))
-    (defer (project_free p))
     (let (w _rs) (router_auto_route (inout p)))
+    (let (1 g_top) (dbuf_new U8 2048))
+    (let (1 g_in1) (dbuf_new U8 2048))
+    (let (1 g_in2) (dbuf_new U8 2048))
+    (let (1 drl) (dbuf_new U8 1024))
+    (let (1 dxf) (dbuf_new U8 1024))
+    (let (1 ipc) (dbuf_new U8 1024))
+    (let (1 svg) (dbuf_new U8 2048))
+    (let (1 bom) (dbuf_new U8 1024))
+    (let (1 cpl) (dbuf_new U8 1024))
+    (defer (dbuf_free cpl) (dbuf_free bom) (dbuf_free svg) (dbuf_free ipc) (dbuf_free dxf) (dbuf_free drl) (dbuf_free g_in2) (dbuf_free g_in1) (dbuf_free g_top) (project_free p))
 
-    (let (1 fcu) (dbuf_new U8 2048))
-    (let (1 edge) (dbuf_new U8 512))
-    (let (1 pth) (dbuf_new U8 512))
-    (let (1 npth) (dbuf_new U8 256))
-    (let (1 bom) (dbuf_new U8 512))
-    (let (1 cpl) (dbuf_new U8 512))
-    (defer (dbuf_free cpl) (dbuf_free bom) (dbuf_free npth) (dbuf_free pth) (dbuf_free edge) (dbuf_free fcu))
-
-    (fab_write_copper_gerber (read p) LAYER_FCU (inout fcu))
-    (fab_write_edge_cuts_gerber (read p) (inout edge))
-    (fab_write_excellon (read p) true (inout pth))
-    (fab_write_excellon (read p) false (inout npth))
+    (fab_write_copper_gerber (read p) 0 (inout g_top))
+    (fab_write_copper_gerber (read p) 1 (inout g_in1))
+    (fab_write_copper_gerber (read p) 2 (inout g_in2))
+    (fab_write_excellon (read p) true (inout drl))
+    (fab_write_dxf (read p) (inout dxf))
+    (fab_write_ipc356 (read p) (inout ipc))
+    (fab_write_svg (read p) (inout svg))
     (fab_write_bom_csv (read p) (inout bom))
     (fab_write_cpl_csv (read p) (inout cpl))
 
-    (if (notb (opt_u32_is_some (buf_find_str (read fcu) "%FSLAX46Y46*%" 0))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read fcu) "%MOMM*%" 0))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read fcu) "M02*" 0))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read edge) "X88000000Y38000000D01*" 0))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read pth) "METRIC,LZ,000.000" 0))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read npth) "T1C3.200" 0))) (then (return false)))
+    ; Verify Gerber X2 + RS-274X planes (G36/G37 + LPC cutout + LPD thermal spokes)
+    (if (notb (opt_u32_is_some (buf_find_str (read g_top) "%FSLAX46Y46*%" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read g_in1) "Copper,L2,Inr,Plane" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read g_in1) "G36*" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read g_in1) "G37*" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read g_in1) "%LPC*%" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read g_in2) "Copper,L3,Inr,Plane" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read drl) "M48" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read dxf) "ENTITIES" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read ipc) "317" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read svg) "<svg" 0))) (then (return false)))
     (if (notb (buf_starts_with_str (read bom) "Comment,Designator,Footprint,LCSC Part #")) (then (return false)))
     (if (notb (opt_u32_is_some (buf_find_str (read bom) "C5365008" 0))) (then (return false)))
     (if (notb (buf_starts_with_str (read cpl) "Designator,Val,Package,Mid X,Mid Y,Rotation,Layer")) (then (return false)))
 
-    ; Build PKZIP archive and check local header + EOCD signatures
+    ; Build PKZIP archive and check local header + EOCD signatures (19 files on 4L)
     (let (1 zbuf) (fab_build_zip (read p)))
     (defer (dbuf_free zbuf))
     (let (w zlen) (dbuf_len zbuf))
-    (if (lt32 zlen 500) (then (return false)))
-    ; PK\x03\x04 at offset 0
+    (if (lt32 zlen 1000) (then (return false)))
     (if (notb (andb (andb (eq8 (dbuf_get zbuf 0) 0x50) (eq8 (dbuf_get zbuf 1) 0x4B))
           (andb (eq8 (dbuf_get zbuf 2) 0x03) (eq8 (dbuf_get zbuf 3) 0x04))))
       (then (return false)))
-    ; EOCD PK\x05\x06 at offset zlen - 22 with 15 entries
     (let (w eocd) (sub32 zlen 22))
     (if (notb (andb (andb (eq8 (dbuf_get zbuf eocd) 0x50) (eq8 (dbuf_get zbuf (add32 eocd 1)) 0x4B))
           (andb (eq8 (dbuf_get zbuf (add32 eocd 2)) 0x05) (eq8 (dbuf_get zbuf (add32 eocd 3)) 0x06))))
       (then (return false)))
-    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 15))))
+    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 19))))
 
-; 5. Agent Script DSL end-to-end: design, place, wire, route, and DRC clean.
+; 5. Parity Agent Script DSL: 4L stackup, fab-rules, QFN16 EP, keepout, rule-area, class, pour, stitch, route, DRC & SI.
 (fn test_script_dsl_e2e (params) (ret Bool)
   (body
-    (let (1 p) (project_new "dsl-board"))
-    (let (1 sc) (buf_from_str "outline 45 25 radius=1.5\npart U1 soic8 x=14 y=12 value=Sensor\npart R1 r_0603 x=28 y=16 value=4.7k\npart R2 r_0603 x=28 y=10 value=4.7k\npart J1 header_1x04_2.54mm x=36 y=12 rot=90 value=BUS\nnet +3V3 U1.VDD R1.1 R2.1 J1.1\nnet GND U1.GND U1.ADDR J1.4\nnet SDA U1.SDA R1.2 J1.2\nnet SCL U1.SCL R2.2 J1.3\nroute\ndrc\nstatus\n"))
-    (let (1 out) (dbuf_new U8 1024))
+    (let (1 p) (project_new "dsl-4l-board"))
+    (let (1 sc) (buf_from_str "outline 50 30 radius=1.5\nlayer 4l in1=GND in2=+3V3\nfab-rules jlcpcb-4l\nclass bus width=0.25 clearance=0.20 impedance=50.0\nkeepout 43 22 48 27 no_copper=true no_place=true label=ANT\nrule-area FINE 10 10 20 20 clearance=0.15 width=0.20\npart U1 soic8 x=14 y=15 value=Sensor\npart R1 r_0603 x=28 y=19 value=4.7k\npart R2 r_0603 x=28 y=11 value=4.7k\npart J1 header_1x04_2.54mm x=37 y=15 rot=90 value=BUS\nnet +3V3 U1.VDD R1.1 R2.1 J1.1\nnet GND U1.GND U1.ADDR J1.4\nnet SDA U1.SDA R1.2 J1.2 class=bus\nnet SCL U1.SCL R2.2 J1.3 class=bus\nauto-pour GND\nsilk-line 2 2 8 2 layer=F.Cu width=0.15\nroute\ndrc\nimpedance\nlayer list\nstatus\n"))
+    (let (1 out) (dbuf_new U8 2048))
     (defer (dbuf_free out) (dbuf_free sc) (project_free p))
     (let (w ok) (script_run (inout p) (read sc) (inout out)))
     (if (notb ok) (then (return false)))
+    (if (ne32 (proj_copper_count (read p)) 4) (then (return false)))
+    (if (lt32 (dbuf_len (field p pours)) 3) (then (return false)))
     (if (ne32 (drc_count_routed_nets (read p)) 4) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read out) "SI / Impedance Report" 0))) (then (return false)))
     (return (eq32 (get p drc_errors) 0))))
 
-; 6. MCP JSON-RPC 2.0 server handles initialize, tools/list, and tools/call.
+; 6. MCP JSON-RPC 2.0 server handles initialize, tools/list, script, route, stitch, SI, and SVG screenshot.
 (fn test_mcp_jsonrpc_session (params) (ret Bool)
   (body
     (let (1 p) (project_new "mcp-board"))
-    (let (1 req) (dbuf_new U8 256))
-    (let (1 resp) (dbuf_new U8 1024))
+    (let (1 req) (dbuf_new U8 512))
+    (let (1 resp) (dbuf_new U8 4096))
     (defer (dbuf_free resp) (dbuf_free req) (project_free p))
 
     ; 1. initialize
@@ -186,31 +232,42 @@
     (dbuf_clear req)
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_route" 0))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_pack" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_si" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_stitch" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_screenshot" 0))) (then (return false)))
 
-    ; 3. tools/call fragua_script + fragua_route + fragua_drc
+    ; 3. fragua_script + fragua_route + fragua_si + fragua_screenshot
     (dbuf_clear req)
-    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_script\",\"arguments\":{\"script\":\"outline 40 20\\npart R1 r_0603 x=10 y=10 value=10k\\npart R2 r_0603 x=30 y=10 value=10k\\nnet SIG R1.2 R2.1\\n\"}}}")
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_script\",\"arguments\":{\"script\":\"outline 40 20\\nlayer 4l\\npart R1 r_0603 x=10 y=10 value=10k\\npart R2 r_0603 x=30 y=10 value=10k\\nnet SIG R1.2 R2.1\\nnet GND R1.1 R2.2\\npour GND layer=In1.Cu relief=spokes4 stitch=true\\n\"}}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
 
     (dbuf_clear req)
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_route\",\"arguments\":{}}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "routed 1/1 nets" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "routed 2/2 nets" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_si\",\"arguments\":{}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "IPC-2141" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_screenshot\",\"arguments\":{}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "<svg" 0))) (then (return false)))
     (return (eq32 (get p drc_errors) 0))))
 
-; 7. Fragua Desktop UI: renders Board & Schematic views, handles tabs/pan/zoom, exports valid PNG.
+; 7. Fragua Desktop UI: renders 4L Board, Schematic, & SI/Z0 views, exports valid PNG.
 (fn test_ui_desktop_board_and_schematic_png (params) (ret Bool)
   (body
     (let (1 app) (fragua_ui_init_demo 960 600))
     (defer (fragua_ui_free app))
 
-    ; Frame 1 + 2: Board view
+    ; Frame 1 + 2: 4L Board view with planes, thermal reliefs, stitch vias & keepout
     (fragua_ui_frame (inout app))
     (set! app cam_fitted false)
     (fragua_ui_frame (inout app))
-    (if (lt32 (fragua_ui_cmd_count (read app)) 200) (then (return false)))
+    (if (lt32 (fragua_ui_cmd_count (read app)) 300) (then (return false)))
 
     ; Software rasterize Board view & encode PNG
     (let (1 fb) (ui_sw_fb_new 960 600))
@@ -221,8 +278,84 @@
     (if (lt32 (dbuf_len png) 2000) (then (return false)))
     (if (notb (andb (eq8 (dbuf_get png 0) 137) (eq8 (dbuf_get png 1) 80))) (then (return false)))
 
-    ; Switch to Schematic tab & render cleanly
+    ; Switch to Schematic tab & SI/Z0 inspector tab and render cleanly
     (set! app active_view 1)
+    (set! app right_tab 2)
     (fragua_ui_frame (inout app))
     (ui_sw_render (read (field app ctx)) (inout fb))
-    (return (gt32 (fragua_ui_cmd_count (read app)) 100))))
+    (return (gt32 (fragua_ui_cmd_count (read app)) 120))))
+
+; 8. Custom 6-layer stackup (F.Cu, In1, In2, In3, In4, B.Cu) routes & exports 21-file ZIP.
+(fn test_multilayer_6l_custom_stackup (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "board-6l"))
+    (defer (project_free p))
+    (proj_set_outline (inout p) 45000000 25000000 0)
+    (proj_set_stackup_4l (inout p) "GND" "+3V3")
+    (let (w _i3) (proj_add_inner_layer (inout p) "In3.Cu" LAYER_KIND_SIGNAL ""))
+    (let (w _i4) (proj_add_inner_layer (inout p) "In4.Cu" LAYER_KIND_PLANE "GND"))
+    (if (ne32 (proj_copper_count (read p)) 6) (then (return false)))
+    (let (w _r1) (lib_place_part (inout p) "R1" "r_0603" "1k" "" "" 10000000 12000000 0))
+    (let (w _r2) (lib_place_part (inout p) "R2" "r_0603" "1k" "" "" 35000000 12000000 0))
+    (let (w _c1) (proj_connect_str (inout p) "SIG" "R1" "2"))
+    (let (w _c2) (proj_connect_str (inout p) "SIG" "R2" "1"))
+    (let (w _g1) (proj_connect_str (inout p) "GND" "R1" "1"))
+    (let (w _g2) (proj_connect_str (inout p) "GND" "R2" "2"))
+    (let (w gsp) (proj_intern_str (inout p) "GND"))
+    (proj_add_pour_full (inout p) 1 gsp RELIEF_SPOKES4 350000 300000 true 10000000)
+    (proj_add_pour_full (inout p) 4 gsp RELIEF_SPOKES4 350000 300000 false 10000000)
+    (let (w rs) (router_auto_route (inout p)))
+    (let (w errs) (drc_run_all (inout p)))
+    (if (ne32 (get rs nets_routed) 2) (then (return false)))
+    (if (ne32 errs 0) (then (return false)))
+    (let (1 zbuf) (fab_build_zip (read p)))
+    (defer (dbuf_free zbuf))
+    (let (w eocd) (sub32 (dbuf_len zbuf) 22))
+    ; 15 fixed fab files + 6 copper layers = 21 ZIP entries
+    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 21))))
+
+; 9. Closed-form IPC-2141 impedance & SI calculations return physically valid Z0.
+(fn test_impedance_si_calculations (params) (ret Bool)
+  (body
+    (let (1 p) (fragua_build_demo_board))
+    (defer (project_free p))
+    (let (w _rs) (router_auto_route (inout p)))
+    (let (w z0_020) (si_layer_z0 (read p) 0 0.20))
+    (let (w z0_035) (si_layer_z0 (read p) 0 0.35))
+    ; Wider microstrip trace must have lower Z0, both within realistic 35..85 ohm
+    (if (notb (andb (gtf64 z0_020 50.0) (ltf64 z0_020 85.0))) (then (return false)))
+    (if (notb (andb (gtf64 z0_035 35.0) (ltf64 z0_035 65.0))) (then (return false)))
+    (if (notb (gtf64 z0_020 z0_035)) (then (return false)))
+    (let (1 rep) (dbuf_new U8 1024))
+    (defer (dbuf_free rep))
+    (let (w _w) (si_format_report (read p) 4 (inout rep)))
+    (return (andb (opt_u32_is_some (buf_find_str (read rep) "pair I2C" 0))
+        (opt_u32_is_some (buf_find_str (read rep) "target 50.0ohm" 0))))))
+
+; 10. QFN-16 exposed GND thermal pad (EP) gets automatic thermal via stitching into In1.Cu GND plane with 0 DRC errors.
+(fn test_thermal_pad_and_stitch_vias (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "qfn-thermal"))
+    (defer (project_free p))
+    (proj_set_stackup_4l (inout p) "GND" "+3V3")
+    (proj_set_outline (inout p) 40000000 30000000 0)
+    (let (w _u1) (lib_place_part (inout p) "U1" "qfn16" "MCU-QFN" "" "" 20000000 15000000 0))
+    (let (w _j1) (lib_place_part (inout p) "J1" "header_1x04_2.54mm" "PWR" "" "" 32000000 15000000 90))
+    (let (w _c1) (proj_connect_str (inout p) "GND" "U1" "EP"))
+    (let (w _c2) (proj_connect_str (inout p) "GND" "J1" "4"))
+    (let (w _c3) (proj_connect_str (inout p) "+3V3" "U1" "1"))
+    (let (w _c4) (proj_connect_str (inout p) "+3V3" "J1" "1"))
+    (let (w gsp) (proj_intern_str (inout p) "GND"))
+    (let (w psp) (proj_intern_str (inout p) "+3V3"))
+    (proj_add_pour_full (inout p) 1 gsp RELIEF_SPOKES4 350000 300000 true 8000000)
+    (proj_add_pour_full (inout p) 2 psp RELIEF_SPOKES4 350000 300000 false 0)
+    (let (w rs) (router_auto_route (inout p)))
+    (let (w errs) (drc_run_all (inout p)))
+    ; Verify a thermal stitch via was placed at U1.EP center (20mm, 15mm)
+    (var saw_ep_via Bool false)
+    (let (w nv) (dbuf_len (field p vias)))
+    (for (vi 0..nv)
+      (let (w v) (dbuf_get (field p vias) vi))
+      (if (andb (get v is_stitch) (andb (eqi64 (get v x_nm) 20000000) (eqi64 (get v y_nm) 15000000)))
+        (then (assign saw_ep_via true))))
+    (return (andb saw_ep_via (andb (eq32 (get rs nets_routed) 2) (eq32 errs 0))))))

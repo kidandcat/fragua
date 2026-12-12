@@ -1,7 +1,8 @@
-; Fragua deterministic geometric DRC (Design Rule Check) & Schematic ERC.
-; Checks clearances, shorts, narrow traces, drill sizes, annular rings, board
-; edge clearances, component body overlaps, NPTH keepouts, and Union-Find net
-; connectivity (unconnected pads / split nets). 100% pure Kernite.
+; Fragua 2.0 deterministic geometric DRC (multilayer N-layer) & Schematic ERC.
+; Checks clearances (with RuleArea & NetClass overrides), shorts, narrow traces,
+; drills, annular rings, hole-to-hole, edge clearance, body overlaps, NPTH keepouts,
+; copper keepouts, unstitched pours, and N-layer Union-Find connectivity (with planes).
+; 100% pure Kernite, 0 leaks.
 
 (import "model.kn")
 
@@ -130,7 +131,7 @@
           (then (set! p drc_errors (add32 (get p drc_errors) 1)))
           (else (set! p drc_warnings (add32 (get p drc_warnings) 1))))))))
 
-; ---- Union-Find for net connectivity ----------------------------------------
+; ---- Union-Find for N-layer net connectivity (including planes/pours) -------
 
 (fn uf_find (params (inout par (DynBuf U32)) (w x U32)) (ret U32)
   (body
@@ -151,14 +152,15 @@
     (if (ne32 ra rb)
       (then (dbuf_set par rb ra)))))
 
-; Checks whether all pads belonging to `net_sp` are electrically connected.
-; Returns FRAGUA_NONE if fully connected (or < 2 pads), otherwise index of first disconnected pad.
+; Checks whether all pads belonging to `net_sp` are electrically connected across all N layers.
+; Returns FRAGUA_NONE if fully connected (or < 2 pads), else index of first disconnected pad.
 (fn drc_check_net_connectivity (params (read p Project) (w net_sp StrSpan)) (ret U32)
   (body
     (let (1 pad_ids) (dbuf_new U32 16))
     (let (1 tr_ids) (dbuf_new U32 32))
-    (let (1 via_ids) (dbuf_new U32 16))
-    (defer (dbuf_free via_ids) (dbuf_free tr_ids) (dbuf_free pad_ids))
+    (let (1 via_ids) (dbuf_new U32 32))
+    (let (1 pour_layers) (dbuf_new U32 8))
+    (defer (dbuf_free pour_layers) (dbuf_free via_ids) (dbuf_free tr_ids) (dbuf_free pad_ids))
 
     (let (w npads) (dbuf_len (field p pads)))
     (for (i 0..npads)
@@ -182,27 +184,41 @@
         (then (dbuf_push via_ids i))))
     (let (w kv) (dbuf_len via_ids))
 
-    ; Check if a full-board copper pour covers this net on a layer
-    (var pour_fcu Bool false)
-    (var pour_bcu Bool false)
+    ; Collect every layer that has a copper pour/plane for this net
     (let (w npo) (dbuf_len (field p pours)))
     (for (i 0..npo)
       (let (w po) (dbuf_get (field p pours) i))
       (if (proj_span_eq (read p) (get po net) net_sp)
-        (then
-          (if (orb (eq32 (get po layer) LAYER_FCU) (eq32 (get po layer) LAYER_BOTH))
-            (then (assign pour_fcu true)))
-          (if (orb (eq32 (get po layer) LAYER_BCU) (eq32 (get po layer) LAYER_BOTH))
-            (then (assign pour_bcu true))))))
+        (then (dbuf_push pour_layers (get po layer)))))
+    (let (w kpo) (dbuf_len pour_layers))
 
-    (let (w total) (add32 (add32 kp kt) kv))
+    ; UF layout: [0..kp-1]=pads, [kp..kp+kt-1]=traces, [kp+kt..kp+kt+kv-1]=vias, [vbase+kv..]=pours
+    (let (w vbase) (add32 kp kt))
+    (let (w pbase) (add32 vbase kv))
+    (let (w total) (add32 pbase kpo))
     (let (1 uf) (dbuf_new U32 total))
     (defer (dbuf_free uf))
     (for (i 0..total) (dbuf_push uf i))
 
     (let (w tol F64) 0.06)
 
-    ; Pad-to-Pad touching or shared pour
+    ; Connect pads, traces, and vias to any same-net copper pour on their layer
+    (for (pi 0..kpo)
+      (let (w pl) (dbuf_get pour_layers pi))
+      (let (w pnode) (add32 pbase pi))
+      (for (i 0..kp)
+        (let (w pd) (dbuf_get (field p pads) (dbuf_get pad_ids i)))
+        (if (pad_occupies_layer (read p) pd pl)
+          (then (uf_union (inout uf) i pnode))))
+      (for (j 0..kt)
+        (let (w tr) (dbuf_get (field p traces) (dbuf_get tr_ids j)))
+        (if (eq32 (get tr layer) pl)
+          (then (uf_union (inout uf) (add32 kp j) pnode))))
+      ; Every through-hole via of this net ties into every pour layer of this net
+      (for (vi 0..kv)
+        (uf_union (inout uf) (add32 vbase vi) pnode)))
+
+    ; Pad-to-Pad touching
     (for (i 0..kp)
       (let (w pi) (dbuf_get (field p pads) (dbuf_get pad_ids i)))
       (let (w fi) (dbuf_get (field p footprints) (get pi fp_idx)))
@@ -211,11 +227,7 @@
         (let (w pj) (dbuf_get (field p pads) (dbuf_get pad_ids j)))
         (let (w fj) (dbuf_get (field p footprints) (get pj fp_idx)))
         (let (w rj) (pad_world_rect fj pj))
-        (if (andb (pads_share_layer pi pj) (lef64 (dist_rect_rect_mm ri rj) tol))
-          (then (uf_union (inout uf) i j)))
-        (if (andb pour_fcu (andb (pad_occupies_layer pi LAYER_FCU) (pad_occupies_layer pj LAYER_FCU)))
-          (then (uf_union (inout uf) i j)))
-        (if (andb pour_bcu (andb (pad_occupies_layer pi LAYER_BCU) (pad_occupies_layer pj LAYER_BCU)))
+        (if (andb (pads_share_layer (read p) pi pj) (lef64 (dist_rect_rect_mm ri rj) tol))
           (then (uf_union (inout uf) i j)))))
 
     ; Pad-to-Trace touching
@@ -225,13 +237,13 @@
       (let (w ri) (pad_world_rect fi pi))
       (for (j 0..kt)
         (let (w tr) (dbuf_get (field p traces) (dbuf_get tr_ids j)))
-        (if (pad_occupies_layer pi (get tr layer))
+        (if (pad_occupies_layer (read p) pi (get tr layer))
           (then
             (let (w d) (dist_seg_rect_mm (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm)) ri))
             (if (lef64 d (addf64 (divf64 (nm_to_mm (get tr width_nm)) 2.0) tol))
               (then (uf_union (inout uf) i (add32 kp j))))))))
 
-    ; Trace-to-Trace touching on same layer (or both on pour layer)
+    ; Trace-to-Trace touching on same layer
     (for (i 0..kt)
       (let (w ta) (dbuf_get (field p traces) (dbuf_get tr_ids i)))
       (let (w wa) (nm_to_mm (get ta width_nm)))
@@ -244,8 +256,7 @@
             (if (lef64 d reach)
               (then (uf_union (inout uf) (add32 kp i) (add32 kp j))))))))
 
-    ; Via-to-Pad, Via-to-Trace, Via-to-Via, Via-to-Pour
-    (let (w vbase) (add32 kp kt))
+    ; Via-to-Pad, Via-to-Trace, Via-to-Via
     (for (vi 0..kv)
       (let (w v) (dbuf_get (field p vias) (dbuf_get via_ids vi)))
       (let (w vx) (nm_to_mm (get v x_nm)))
@@ -256,24 +267,16 @@
         (let (w fi) (dbuf_get (field p footprints) (get pi fp_idx)))
         (let (w ri) (pad_world_rect fi pi))
         (if (lef64 (dist_pt_rect_mm vx vy ri) (addf64 vr tol))
-          (then (uf_union (inout uf) (add32 vbase vi) i)))
-        (if (andb pour_fcu (pad_occupies_layer pi LAYER_FCU))
-          (then (uf_union (inout uf) (add32 vbase vi) i)))
-        (if (andb pour_bcu (pad_occupies_layer pi LAYER_BCU))
           (then (uf_union (inout uf) (add32 vbase vi) i))))
       (for (j 0..kt)
         (let (w tr) (dbuf_get (field p traces) (dbuf_get tr_ids j)))
         (let (w d) (dist_pt_seg_mm vx vy (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
         (if (lef64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get tr width_nm)) 2.0)) tol))
-          (then (uf_union (inout uf) (add32 vbase vi) (add32 kp j))))
-        (if (andb pour_fcu (eq32 (get tr layer) LAYER_FCU))
-          (then (uf_union (inout uf) (add32 vbase vi) (add32 kp j))))
-        (if (andb pour_bcu (eq32 (get tr layer) LAYER_BCU))
           (then (uf_union (inout uf) (add32 vbase vi) (add32 kp j)))))
       (for (vj (add32 vi 1) kv)
         (let (w v2) (dbuf_get (field p vias) (dbuf_get via_ids vj)))
         (let (w d) (dist_pt_pt_mm vx vy (nm_to_mm (get v2 x_nm)) (nm_to_mm (get v2 y_nm))))
-        (if (orb (orb pour_fcu pour_bcu) (lef64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get v2 diam_nm)) 2.0)) tol)))
+        (if (lef64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get v2 diam_nm)) 2.0)) tol))
           (then (uf_union (inout uf) (add32 vbase vi) (add32 vbase vj))))))
 
     (let (w r0) (uf_find (inout uf) 0))
@@ -305,7 +308,6 @@
     (let (1 msg) (dbuf_new U8 128))
     (defer (dbuf_free msg))
 
-    ; 1. Unconnected non-NC schematic pins
     (let (w npins) (dbuf_len (field p pins)))
     (for (i 0..npins)
       (let (w pin) (dbuf_get (field p pins) i))
@@ -319,7 +321,6 @@
           (proj_span_push (read p) (get pin num) (inout msg))
           (drc_add_item (inout p) ERC_UNCONNECTED_PIN SEV_WARN (StrSpan 0 0) (read msg) 0 0))))
 
-    ; 2. Per-net pin count & power-output conflict check
     (let (w nnets) (dbuf_len (field p nets)))
     (for (ni 0..nnets)
       (let (w nt) (dbuf_get (field p nets) ni))
@@ -358,13 +359,14 @@
     (erc_run_append (inout p))
 
     (let (w rules) (get p rules))
-    (let (w cl_mm) (nm_to_mm (get rules min_clearance_nm)))
+    (let (w base_cl_mm) (nm_to_mm (get rules min_clearance_nm)))
     (let (w edge_nm) (get rules edge_clearance_nm))
     (let (w ow) (get p outline_w_nm))
     (let (w oh) (get p outline_h_nm))
     (let (w min_tw) (get rules min_trace_w_nm))
     (let (w min_dr) (get rules min_drill_nm))
     (let (w min_ar) (get rules min_annular_nm))
+    (let (w min_hh_mm) (nm_to_mm (get rules min_hole_to_hole_nm)))
 
     (let (1 msg) (dbuf_new U8 160))
     (defer (dbuf_free msg))
@@ -374,6 +376,8 @@
     (let (w ntr) (dbuf_len (field p traces)))
     (let (w nvi) (dbuf_len (field p vias)))
     (let (w nho) (dbuf_len (field p holes)))
+    (let (w nko) (dbuf_len (field p keepouts)))
+    (let (w npo) (dbuf_len (field p pours)))
 
     ; 1. Component body overlap (same side)
     (for (i 0..nfp)
@@ -381,7 +385,7 @@
       (let (w ra) (fp_world_body_rect fa))
       (for (j (add32 i 1) nfp)
         (let (w fb) (dbuf_get (field p footprints) j))
-        (if (eq32 (get fa layer) (get fb layer))
+        (if (eq32 (proj_resolve_layer (read p) (get fa layer)) (proj_resolve_layer (read p) (get fb layer)))
           (then
             (let (w rb) (fp_world_body_rect fb))
             (let (w ov_x) (andb (lti64 (get ra min_x) (get rb max_x)) (lti64 (get rb min_x) (get ra max_x))))
@@ -404,7 +408,6 @@
       (let (w ra) (pad_world_rect fa pa))
       (let (w ca) (pad_world_center fa pa))
 
-      ; Drill check
       (if (andb (gti64 (get pa drill_nm) 0) (lti64 (get pa drill_nm) min_dr))
         (then
           (dbuf_clear msg)
@@ -414,7 +417,6 @@
           (proj_span_push (read p) (get pa num) (inout msg))
           (drc_add_item (inout p) DRC_SMALL_DRILL SEV_ERROR (get pa net) (read msg) (get ca x) (get ca y))))
 
-      ; Edge clearance check
       (if (orb (orb (lti64 (get ra min_x) edge_nm) (lti64 (get ra min_y) edge_nm))
           (orb (gti64 (get ra max_x) (subi64 ow edge_nm)) (gti64 (get ra max_y) (subi64 oh edge_nm))))
         (then
@@ -425,10 +427,9 @@
           (proj_span_push (read p) (get pa num) (inout msg))
           (drc_add_item (inout p) DRC_EDGE SEV_ERROR (get pa net) (read msg) (get ca x) (get ca y))))
 
-      ; Pad-to-Pad clearance (different nets or unassigned pads on different footprints)
       (for (j (add32 i 1) npads)
         (let (w pb) (dbuf_get (field p pads) j))
-        (if (andb (ne32 (get pa fp_idx) (get pb fp_idx)) (pads_share_layer pa pb))
+        (if (andb (ne32 (get pa fp_idx) (get pb fp_idx)) (pads_share_layer (read p) pa pb))
           (then
             (let (w same_net) (andb (gt32 (get (get pa net) len) 0) (proj_span_eq (read p) (get pa net) (get pb net))))
             (if (notb same_net)
@@ -436,7 +437,7 @@
                 (let (w fb) (dbuf_get (field p footprints) (get pb fp_idx)))
                 (let (w rb) (pad_world_rect fb pb))
                 (let (w d) (dist_rect_rect_mm ra rb))
-                (if (ltf64 d (subf64 cl_mm 0.002))
+                (if (ltf64 d (subf64 base_cl_mm 0.002))
                   (then
                     (dbuf_clear msg)
                     (buf_push_str (inout msg) "Pad clearance violation: ")
@@ -449,7 +450,7 @@
                     (proj_span_push (read p) (get pb num) (inout msg))
                     (drc_add_item (inout p) DRC_PAD_PAD SEV_ERROR (get pa net) (read msg) (get ca x) (get ca y))))))))))
 
-    ; 3. Trace width, edge clearance, Trace-to-Trace, Trace-to-Pad
+    ; 3. Trace width, edge clearance, Keepouts, Trace-to-Trace, Trace-to-Pad
     (for (i 0..ntr)
       (let (w ta) (dbuf_get (field p traces) i))
       (let (w ax1) (nm_to_mm (get ta x1_nm)))
@@ -460,6 +461,7 @@
       (let (w hw_nm) (divi64 (get ta width_nm) 2))
       (let (w mx) (divi64 (addi64 (get ta x1_nm) (get ta x2_nm)) 2))
       (let (w my) (divi64 (addi64 (get ta y1_nm) (get ta y2_nm)) 2))
+      (let (w eff_cl_mm) (nm_to_mm (proj_effective_clearance_nm (read p) mx my (get ta net))))
 
       (if (lti64 (get ta width_nm) min_tw)
         (then
@@ -480,14 +482,26 @@
           (proj_span_push (read p) (get ta net) (inout msg))
           (drc_add_item (inout p) DRC_EDGE SEV_ERROR (get ta net) (read msg) mx my)))
 
-      ; Trace-to-Trace on same layer, different nets
+      ; Keepout check
+      (for (ki 0..nko)
+        (let (w ko) (dbuf_get (field p keepouts) ki))
+        (if (get ko no_copper)
+          (then
+            (let (w kr) (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))
+            (if (ltf64 (dist_seg_rect_mm ax1 ay1 ax2 ay2 kr) (divf64 wa 2.0))
+              (then
+                (dbuf_clear msg)
+                (buf_push_str (inout msg) "Trace intrudes keepout ")
+                (proj_span_push (read p) (get ko label) (inout msg))
+                (drc_add_item (inout p) DRC_COPPER_KEEPOUT SEV_ERROR (get ta net) (read msg) mx my))))))
+
       (for (j (add32 i 1) ntr)
         (let (w tb) (dbuf_get (field p traces) j))
         (if (andb (eq32 (get ta layer) (get tb layer)) (notb (proj_span_eq (read p) (get ta net) (get tb net))))
           (then
             (let (w d) (dist_seg_seg_mm ax1 ay1 ax2 ay2 (nm_to_mm (get tb x1_nm)) (nm_to_mm (get tb y1_nm)) (nm_to_mm (get tb x2_nm)) (nm_to_mm (get tb y2_nm))))
             (let (w air) (subf64 d (divf64 (addf64 wa (nm_to_mm (get tb width_nm))) 2.0)))
-            (if (ltf64 air (subf64 cl_mm 0.002))
+            (if (ltf64 air (subf64 eff_cl_mm 0.002))
               (then
                 (dbuf_clear msg)
                 (if (lef64 air 0.0)
@@ -498,10 +512,9 @@
                 (proj_span_push (read p) (get tb net) (inout msg))
                 (drc_add_item (inout p) DRC_TRACE_TRACE SEV_ERROR (get ta net) (read msg) mx my))))))
 
-      ; Trace-to-Pad on shared layer, different nets
       (for (j 0..npads)
         (let (w pd) (dbuf_get (field p pads) j))
-        (if (pad_occupies_layer pd (get ta layer))
+        (if (pad_occupies_layer (read p) pd (get ta layer))
           (then
             (let (w same_n) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get ta net) (get pd net))))
             (if (notb same_n)
@@ -510,7 +523,7 @@
                 (let (w r) (pad_world_rect fp pd))
                 (let (w d) (dist_seg_rect_mm ax1 ay1 ax2 ay2 r))
                 (let (w air) (subf64 d (divf64 wa 2.0)))
-                (if (ltf64 air (subf64 cl_mm 0.002))
+                (if (ltf64 air (subf64 eff_cl_mm 0.002))
                   (then
                     (let (w pc) (pad_world_center fp pd))
                     (dbuf_clear msg)
@@ -522,14 +535,16 @@
                     (proj_span_push (read p) (get pd num) (inout msg))
                     (drc_add_item (inout p) DRC_TRACE_PAD SEV_ERROR (get ta net) (read msg) (get pc x) (get pc y))))))))))
 
-    ; 4. Via drill, annular ring, edge clearance, Via-to-Pad, Via-to-Trace, Via-to-Via
+    ; 4. Via drill, annular ring, edge clearance, keepouts, Via-to-Pad, Via-to-Trace, Via-to-Via
     (for (i 0..nvi)
       (let (w v) (dbuf_get (field p vias) i))
       (let (w vx) (nm_to_mm (get v x_nm)))
       (let (w vy) (nm_to_mm (get v y_nm)))
       (let (w vr_nm) (divi64 (get v diam_nm) 2))
       (let (w vr) (nm_to_mm vr_nm))
+      (let (w vdr_r) (divf64 (nm_to_mm (get v drill_nm)) 2.0))
       (let (w ar_nm) (divi64 (subi64 (get v diam_nm) (get v drill_nm)) 2))
+      (let (w eff_cl_mm) (nm_to_mm (proj_effective_clearance_nm (read p) (get v x_nm) (get v y_nm) (get v net))))
 
       (if (lti64 (get v drill_nm) min_dr)
         (then
@@ -553,6 +568,18 @@
           (proj_span_push (read p) (get v net) (inout msg))
           (drc_add_item (inout p) DRC_EDGE SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm))))
 
+      (for (ki 0..nko)
+        (let (w ko) (dbuf_get (field p keepouts) ki))
+        (if (get ko no_copper)
+          (then
+            (let (w kr) (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))
+            (if (ltf64 (dist_pt_rect_mm vx vy kr) vr)
+              (then
+                (dbuf_clear msg)
+                (buf_push_str (inout msg) "Via intrudes keepout ")
+                (proj_span_push (read p) (get ko label) (inout msg))
+                (drc_add_item (inout p) DRC_COPPER_KEEPOUT SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm)))))))
+
       (for (j 0..npads)
         (let (w pd) (dbuf_get (field p pads) j))
         (let (w same_n) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get v net) (get pd net))))
@@ -561,7 +588,7 @@
             (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
             (let (w r) (pad_world_rect fp pd))
             (let (w air) (subf64 (dist_pt_rect_mm vx vy r) vr))
-            (if (ltf64 air (subf64 cl_mm 0.002))
+            (if (ltf64 air (subf64 eff_cl_mm 0.002))
               (then
                 (dbuf_clear msg)
                 (buf_push_str (inout msg) "Via-pad clearance on ")
@@ -574,14 +601,26 @@
           (then
             (let (w d) (dist_pt_seg_mm vx vy (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
             (let (w air) (subf64 d (addf64 vr (divf64 (nm_to_mm (get tr width_nm)) 2.0))))
-            (if (ltf64 air (subf64 cl_mm 0.002))
+            (if (ltf64 air (subf64 eff_cl_mm 0.002))
               (then
                 (dbuf_clear msg)
                 (buf_push_str (inout msg) "Via-trace clearance: ")
                 (proj_span_push (read p) (get v net) (inout msg))
                 (buf_push_str (inout msg) " <-> ")
                 (proj_span_push (read p) (get tr net) (inout msg))
-                (drc_add_item (inout p) DRC_VIA_TRACE SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm))))))))
+                (drc_add_item (inout p) DRC_VIA_TRACE SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm)))))))
+
+      ; Via-to-Via clearance & hole-to-hole
+      (for (j (add32 i 1) nvi)
+        (let (w v2) (dbuf_get (field p vias) j))
+        (let (w d) (dist_pt_pt_mm vx vy (nm_to_mm (get v2 x_nm)) (nm_to_mm (get v2 y_nm))))
+        (let (w wall) (subf64 d (addf64 vdr_r (divf64 (nm_to_mm (get v2 drill_nm)) 2.0))))
+        (if (ltf64 wall (subf64 min_hh_mm 0.002))
+          (then
+            (dbuf_clear msg)
+            (buf_push_str (inout msg) "Via hole-to-hole spacing below min on ")
+            (proj_span_push (read p) (get v net) (inout msg))
+            (drc_add_item (inout p) DRC_HOLE_TO_HOLE SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm))))))
 
     ; 5. Copper to NPTH mount hole keepout
     (for (hi 0..nho)
@@ -597,9 +636,35 @@
             (dbuf_clear msg)
             (buf_push_str (inout msg) "Trace intrudes NPTH keepout ")
             (proj_span_push (read p) (get h label) (inout msg))
-            (drc_add_item (inout p) DRC_COPPER_HOLE SEV_ERROR (get tr net) (read msg) (get h x_nm) (get h y_nm))))))
+            (drc_add_item (inout p) DRC_COPPER_HOLE SEV_ERROR (get tr net) (read msg) (get h x_nm) (get h y_nm)))))
+      (for (i 0..nvi)
+        (let (w v) (dbuf_get (field p vias) i))
+        (let (w d) (dist_pt_pt_mm hx hy (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm))))
+        (if (ltf64 (subf64 d (divf64 (nm_to_mm (get v diam_nm)) 2.0)) (subf64 hrad 0.002))
+          (then
+            (dbuf_clear msg)
+            (buf_push_str (inout msg) "Via intrudes NPTH keepout ")
+            (proj_span_push (read p) (get h label) (inout msg))
+            (drc_add_item (inout p) DRC_COPPER_HOLE SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm))))))
 
-    ; 6. Net connectivity check (Union-Find)
+    ; 6. Unstitched pour check (when stitch_enabled is requested on a pour)
+    (for (pi 0..npo)
+      (let (w po) (dbuf_get (field p pours) pi))
+      (if (get po stitch_enabled)
+        (then
+          (var has_sv Bool false)
+          (for (vi 0..nvi)
+            (let (w v) (dbuf_get (field p vias) vi))
+            (if (andb (get v is_stitch) (proj_span_eq (read p) (get v net) (get po net)))
+              (then (assign has_sv true))))
+          (if (notb has_sv)
+            (then
+              (dbuf_clear msg)
+              (buf_push_str (inout msg) "Pour requested stitching but has 0 stitch vias: ")
+              (proj_span_push (read p) (get po net) (inout msg))
+              (drc_add_item (inout p) DRC_UNSTITCHED_POUR SEV_WARN (get po net) (read msg) (divi64 ow 2) (divi64 oh 2)))))))
+
+    ; 7. Net connectivity check (Union-Find across all N layers + pours)
     (let (w nnets) (dbuf_len (field p nets)))
     (for (ni 0..nnets)
       (let (w nt) (dbuf_get (field p nets) ni))

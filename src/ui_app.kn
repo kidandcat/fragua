@@ -1,6 +1,7 @@
-; Fragua Desktop CAD UI — 100% pure Kernite over std/ui.kn (0 backend deps).
+; Fragua 2.0 — Pure Kernite Desktop UI Application (std/ui)
 ; Renders identically on std/ui_sw.kn (software RGBA8888 / PNG) and the isolated
-; macOS Metal Sokol adapter.
+; macOS Metal Sokol adapter. Supports N-layer stackups, copper planes/pours,
+; 4-spoke thermal reliefs, GND stitching vias, keepouts, and SI/Z0 inspector.
 
 (import "github.com/kidandcat/kernite/std/ui.kn")
 (import "github.com/kidandcat/kernite/std/fs.kn")
@@ -8,6 +9,7 @@
 (import "library.kn")
 (import "drc.kn")
 (import "router.kn")
+(import "si.kn")
 (import "fab.kn")
 
 (fn fragua_text_styled_buf (params (inout ctx UiContext) (read b (DynBuf U8)) (w color U32) (w font_size U32)) (ret U32)
@@ -18,6 +20,34 @@
     (let (w sp) (ui_push_node_text_buf (inout ctx) (read b)))
     (return (ui_add_node (inout ctx) UiNodeText 0 0 st2 sp 0 0))))
 
+; Checkbox with dynamic DynBuf label and per-layer swatch accent color.
+(fn fragua_checkbox_colored_buf (params (inout ctx UiContext) (w id U32) (read label (DynBuf U8)) (w swatch U32) (w checked Bool)) (ret Bool)
+  (body
+    (var is_chk Bool checked)
+    (var toggled Bool false)
+    (if (ui_was_clicked (read ctx) id)
+      (then
+        (set! ctx clicked_id 0)
+        (assign is_chk (notb is_chk))
+        (assign toggled true)))
+    (let (w th) (get ctx theme))
+    (let (w hov) (ui_is_hovered (read ctx) id))
+    (let (w s0) (ui_style_default))
+    (let (w s1) (setf s0 pad (ui_edge_xy 4 3)))
+    (let (w s2) (setf s1 fg (get th text)))
+    (let (w s3) (setf s2 font_size (get th font_size)))
+    (let (w s4) (setf s3 bg (get th input_bg)))
+    (var bcol U32 swatch)
+    (if hov (then (assign bcol (get th accent))))
+    (let (w s5) (setf s4 border_color bcol))
+    (let (w s6) (setf s5 border_width 2))
+    (let (w s7) (setf s6 radius 4))
+    (var flags U32 (or32 UI_FLAG_INTERACTIVE UI_FLAG_FOCUSABLE))
+    (if is_chk (then (assign flags (or32 flags UI_FLAG_CHECKED))))
+    (let (w sp) (ui_push_node_text_buf (inout ctx) (read label)))
+    (let (w _idx) (ui_add_node (inout ctx) UiNodeCheckbox id flags s7 sp swatch 0))
+    (return toggled)))
+
 (struct FraguaUiApp linear
   (ctx UiContext)
   (proj Project)
@@ -25,12 +55,13 @@
   (cam_fitted Bool)
   (active_view U32) ; 0 = Board, 1 = Schematic
   (left_tab U32) ; 0 = Parts, 1 = Nets
-  (right_tab U32) ; 0 = Inspector, 1 = DRC
+  (right_tab U32) ; 0 = Inspector, 1 = DRC, 2 = SI/Z0
   (sel_fp U32) ; selected footprint index or FRAGUA_NONE
   (sel_net U32) ; selected net index or FRAGUA_NONE
   (sel_drc U32) ; selected DRC item index or FRAGUA_NONE
-  (show_fcu Bool)
-  (show_bcu Bool)
+  (layer_vis_mask U32) ; bitmask of visible copper layers 0..31
+  (show_pours Bool)
+  (show_keepouts Bool)
   (show_pads Bool)
   (show_silk Bool)
   (show_edge Bool)
@@ -64,11 +95,53 @@
         :scrollbar_thumb 0x475569FF
         :font_size 8))))
 
+(fn fragua_layer_visible (params (w mask U32) (w layer U32)) (ret Bool)
+  (body
+    (if (ge32 layer 32) (then (return true)))
+    (return (ne32 (and32 mask (shl32 1 layer)) 0))))
+
+(fn fragua_layer_color (params (read p Project) (w layer U32)) (ret U32)
+  (body
+    (let (w bot) (proj_bottom_layer (read p)))
+    (if (eq32 layer 0) (then (return 0xF59E0BFF))) ; F.Cu warm amber
+    (if (eq32 layer bot) (then (return 0x38BDF8FF))) ; B.Cu sky blue
+    (if (eq32 layer 1) (then (return 0x10B981FF))) ; In1.Cu emerald (GND plane)
+    (if (eq32 layer 2) (then (return 0xA78BFAFF))) ; In2.Cu violet (+3V3 plane)
+    (if (eq32 (mod32 layer 2) 1) (then (return 0x2DD4BFFF)))
+    (return 0xF472B6FF)))
+
+(fn fragua_pour_fill_color (params (read p Project) (w layer U32)) (ret U32)
+  (body
+    (let (w bot) (proj_bottom_layer (read p)))
+    (if (eq32 layer 0) (then (return 0x452A0A44))) ; F.Cu subtle amber
+    (if (eq32 layer bot) (then (return 0x0F2B4666))) ; B.Cu translucent blue
+    (if (eq32 layer 1) (then (return 0x0E3D2E77))) ; In1.Cu translucent emerald GND
+    (if (eq32 layer 2) (then (return 0x2E1F5455))) ; In2.Cu translucent violet +3V3
+    (return 0x13383A55)))
+
+(fn fragua_pour_spoke_color (params (read p Project) (w layer U32)) (ret U32)
+  (body
+    (let (w bot) (proj_bottom_layer (read p)))
+    (if (eq32 layer 0) (then (return 0xF59E0BCC)))
+    (if (eq32 layer bot) (then (return 0x38BDF8CC)))
+    (if (eq32 layer 1) (then (return 0x34D399DD)))
+    (if (eq32 layer 2) (then (return 0xC084FCCC)))
+    (return 0x2DD4BFCC)))
+
+(fn fragua_ui_count_stitch (params (read p Project)) (ret U32)
+  (body
+    (let (w nv) (dbuf_len (field p vias)))
+    (var cnt U32 0)
+    (for (i 0..nv)
+      (if (get (dbuf_get (field p vias) i) is_stitch)
+        (then (assign cnt (add32 cnt 1)))))
+    (return cnt)))
+
 (fn fragua_ui_init_with_project (params (1 p Project) (w width I32) (w height I32)) (ret FraguaUiApp)
   (body
     (let (1 ctx) (ui_new width height))
     (ui_set_theme (inout ctx) (fragua_ui_theme))
-    (let (1 toast) (buf_from_str "Ready - drag canvas to pan, wheel to zoom"))
+    (let (1 toast) (buf_from_str "Ready - drag to pan, wheel to zoom, toggle layers on left"))
     (let (1 tmp) (dbuf_new U8 128))
     (let (1 tmp2) (dbuf_new U8 128))
     (return (FraguaUiApp
@@ -79,11 +152,12 @@
         :active_view 0
         :left_tab 0
         :right_tab 0
-        :sel_fp 0
+        :sel_fp 1 ; select U2 (LoRa + EP GND thermal pad) by default if present
         :sel_net FRAGUA_NONE
         :sel_drc FRAGUA_NONE
-        :show_fcu true
-        :show_bcu true
+        :layer_vis_mask 0xFFFFFFFF
+        :show_pours true
+        :show_keepouts true
         :show_pads true
         :show_silk true
         :show_edge true
@@ -94,7 +168,7 @@
         :tmp tmp
         :tmp2 tmp2))))
 
-; Initializes Fragua UI with the built-in routed ESP32-S3 LoRa demo board.
+; Initializes Fragua UI with the built-in routed 4-layer ESP32-S3 LoRa demo board.
 (fn fragua_ui_init_demo (params (w width I32) (w height I32)) (ret FraguaUiApp)
   (body
     (let (1 p) (fragua_build_demo_board))
@@ -122,7 +196,7 @@
     (let (w bw_mm) (nm_to_mm (get (field app proj) outline_w_nm)))
     (let (w bh_mm) (nm_to_mm (get (field app proj) outline_h_nm)))
     (let (w avail_w) (subf64 (cast F64 cw) 144.0))
-    (let (w avail_h) (subf64 (cast F64 ch) 108.0))
+    (let (w avail_h) (subf64 (cast F64 ch) 128.0))
     (var zx F64 (divf64 avail_w bw_mm))
     (var zy F64 (divf64 avail_h bh_mm))
     (var z F64 zx)
@@ -130,7 +204,7 @@
     (if (ltf64 z 1.5) (then (assign z 1.5)))
     (if (gtf64 z 40.0) (then (assign z 40.0)))
     (let (w px) (addf64 (divf64 (subf64 (cast F64 cw) (mulf64 bw_mm z)) 2.0) 14.0))
-    (let (w py) (divf64 (subf64 (cast F64 ch) (mulf64 bh_mm z)) 2.0))
+    (let (w py) (subf64 (divf64 (subf64 (cast F64 ch) (mulf64 bh_mm z)) 2.0) 10.0))
     (set! app cam (UiCanvasCamera px py z))
     (set! app cam_fitted true)))
 
@@ -156,6 +230,7 @@
     (let (w cam) (get app cam))
     (let (w bw_mm) (nm_to_mm (get (field app proj) outline_w_nm)))
     (let (w bh_mm) (nm_to_mm (get (field app proj) outline_h_nm)))
+    (let (w nlayers) (proj_copper_count (read (field app proj))))
 
     (let (w bx0) (world_x_to_px cam 0.0))
     (let (w by0) (world_y_to_px cam bh_mm bh_mm))
@@ -168,7 +243,7 @@
     (if (get app show_grid)
       (then
         (var gx I32 -10)
-        (while (lei32 gx 110)
+        (while (lei32 gx 120)
           (let (w px) (world_x_to_px cam (cast F64 gx)))
           (if (andb (gei32 px 0) (lti32 px cw))
             (then
@@ -177,7 +252,7 @@
               (ui_canvas_line (inout (field app ctx)) px 0 px ch gcol 1)))
           (assign gx (addi32 gx 5)))
         (var gy I32 -10)
-        (while (lei32 gy 80)
+        (while (lei32 gy 90)
           (let (w py) (world_y_to_px cam bh_mm (cast F64 gy)))
           (if (andb (gei32 py 0) (lti32 py ch))
             (then
@@ -187,17 +262,7 @@
           (assign gy (addi32 gy 5)))))
 
     ; 2. Board FR-4 dark substrate
-    (ui_canvas_rect (inout (field app ctx)) bx0 by0 bw_px bh_px 0x121720FF 4)
-
-    ; 3. B.Cu copper pour subtle tint (if pours exist and B.Cu shown)
-    (if (andb (get app show_bcu) (gt32 (dbuf_len (field (field app proj) pours)) 0))
-      (then
-        (let (w inset) (world_len_to_px cam 0.5))
-        (ui_canvas_rect (inout (field app ctx))
-          (addi32 bx0 inset) (addi32 by0 inset)
-          (ui_i32_max 1 (subi32 bw_px (muli32 inset 2)))
-          (ui_i32_max 1 (subi32 bh_px (muli32 inset 2)))
-          0x12263A88 2)))
+    (ui_canvas_rect (inout (field app ctx)) bx0 by0 bw_px bh_px 0x0B1512FF 4)
 
     ; Selected net span (if any)
     (var has_sel_net Bool false)
@@ -209,51 +274,187 @@
             (assign has_sel_net true)
             (assign sel_net_sp (get (dbuf_get (field (field app proj) nets) (get app sel_net)) name))))))
 
-    ; 4. B.Cu traces (sky blue #38BDF8)
-    (if (get app show_bcu)
+    ; 3. Multilayer Copper Pours / Planes + Clearance Cutouts + 4-Spoke Thermal Reliefs
+    (if (get app show_pours)
       (then
-        (let (w ntr) (dbuf_len (field (field app proj) traces)))
-        (for (i 0..ntr)
-          (let (w tr) (dbuf_get (field (field app proj) traces) i))
-          (if (eq32 (get tr layer) LAYER_BCU)
+        (let (w npours) (dbuf_len (field (field app proj) pours)))
+        (let (w npads) (dbuf_len (field (field app proj) pads)))
+        (let (w nko) (dbuf_len (field (field app proj) keepouts)))
+        (let (w nholes) (dbuf_len (field (field app proj) holes)))
+        (let (w ec_mm) (nm_to_mm (get (field (field app proj) rules) edge_clearance_nm)))
+        (let (w inset) (world_len_to_px cam ec_mm))
+        (var li_rev U32 nlayers)
+        (while (gt32 li_rev 0)
+          (assign li_rev (sub32 li_rev 1))
+          (if (fragua_layer_visible (get app layer_vis_mask) li_rev)
             (then
-              (var col U32 0x38BDF8FF)
-              (var thick U32 (cast U32 (ui_i32_max 2 (world_len_to_px cam (nm_to_mm (get tr width_nm))))))
-              (if (andb has_sel_net (proj_span_eq (read (field app proj)) (get tr net) sel_net_sp))
-                (then
-                  (assign col 0xE0F2FEFF)
-                  (assign thick (add32 thick 2))))
-              (ui_canvas_line (inout (field app ctx))
-                (world_x_to_px cam (nm_to_mm (get tr x1_nm)))
-                (world_y_to_px cam bh_mm (nm_to_mm (get tr y1_nm)))
-                (world_x_to_px cam (nm_to_mm (get tr x2_nm)))
-                (world_y_to_px cam bh_mm (nm_to_mm (get tr y2_nm)))
-                col thick))))))
+              (for (pi 0..npours)
+                (let (w pr) (dbuf_get (field (field app proj) pours) pi))
+                (if (eq32 (proj_resolve_layer (read (field app proj)) (get pr layer)) li_rev)
+                  (then
+                    (let (w pfill) (fragua_pour_fill_color (read (field app proj)) li_rev))
+                    (let (w pcol) (fragua_layer_color (read (field app proj)) li_rev))
+                    (let (w pspoke) (fragua_pour_spoke_color (read (field app proj)) li_rev))
+                    ; Draw copper plane body inset by edge clearance
+                    (let (w px0) (addi32 bx0 inset))
+                    (let (w py0) (addi32 by0 inset))
+                    (let (w pw_px) (ui_i32_max 1 (subi32 bw_px (muli32 inset 2))))
+                    (let (w ph_px) (ui_i32_max 1 (subi32 bh_px (muli32 inset 2))))
+                    (ui_canvas_rect (inout (field app ctx)) px0 py0 pw_px ph_px pfill 2)
+                    (ui_canvas_border (inout (field app ctx)) px0 py0 pw_px ph_px pcol 2 1)
 
-    ; 5. F.Cu traces (warm amber/gold #F59E0B)
-    (if (get app show_fcu)
+                    ; Subtle plane cross-hatch lines for GND/Power planes
+                    (if (proj_layer_is_plane (read (field app proj)) li_rev)
+                      (then
+                        (var hx I32 (addi32 px0 18))
+                        (while (lti32 hx (addi32 px0 pw_px))
+                          (ui_canvas_line (inout (field app ctx)) hx py0 hx (addi32 py0 ph_px) 0x14453533 1)
+                          (assign hx (addi32 hx 24)))))
+
+                    ; Cut out copper keepouts from pour
+                    (for (ki 0..nko)
+                      (let (w ko) (dbuf_get (field (field app proj) keepouts) ki))
+                      (if (get ko no_copper)
+                        (then
+                          (let (w kx0) (world_x_to_px cam (nm_to_mm (get ko min_x))))
+                          (let (w ky0) (world_y_to_px cam bh_mm (nm_to_mm (get ko max_y))))
+                          (let (w kx1) (world_x_to_px cam (nm_to_mm (get ko max_x))))
+                          (let (w ky1) (world_y_to_px cam bh_mm (nm_to_mm (get ko min_y))))
+                          (ui_canvas_rect (inout (field app ctx)) kx0 ky0 (ui_i32_max 2 (subi32 kx1 kx0)) (ui_i32_max 2 (subi32 ky1 ky0)) 0x0B1512FF 1))))
+
+                    ; Cut out NPTH mount hole keepouts
+                    (for (hi 0..nholes)
+                      (let (w h) (dbuf_get (field (field app proj) holes) hi))
+                      (let (w hcx) (world_x_to_px cam (nm_to_mm (get h x_nm))))
+                      (let (w hcy) (world_y_to_px cam bh_mm (nm_to_mm (get h y_nm))))
+                      (let (w hkr) (cast U32 (ui_i32_max 5 (divi32 (world_len_to_px cam (nm_to_mm (addi64 (get h diam_nm) (muli64 (get h keepout_nm) 2)))) 2))))
+                      (ui_canvas_fill_circle (inout (field app ctx)) hcx hcy hkr 0x0B1512FF))
+
+                    ; Antipads for foreign pads & 4-spoke thermal reliefs for same-net pads
+                    (let (w gap_px) (ui_i32_max 2 (world_len_to_px cam (nm_to_mm (get pr gap_nm)))))
+                    (let (w spk_w) (cast U32 (ui_i32_max 2 (world_len_to_px cam (nm_to_mm (get pr spoke_w_nm))))))
+                    (for (pdi 0..npads)
+                      (let (w pd) (dbuf_get (field (field app proj) pads) pdi))
+                      (let (w on_lay) (pad_occupies_layer (read (field app proj)) pd li_rev))
+                      (if on_lay
+                        (then
+                          (let (w fp) (dbuf_get (field (field app proj) footprints) (get pd fp_idx)))
+                          (let (w prect) (pad_world_rect fp pd))
+                          (let (w pc) (pad_world_center fp pd))
+                          (let (w cx) (world_x_to_px cam (nm_to_mm (get pc x))))
+                          (let (w cy) (world_y_to_px cam bh_mm (nm_to_mm (get pc y))))
+                          (let (w rx0) (world_x_to_px cam (nm_to_mm (get prect min_x))))
+                          (let (w ry0) (world_y_to_px cam bh_mm (nm_to_mm (get prect max_y))))
+                          (let (w rx1) (world_x_to_px cam (nm_to_mm (get prect max_x))))
+                          (let (w ry1) (world_y_to_px cam bh_mm (nm_to_mm (get prect min_y))))
+                          (if (proj_span_eq (read (field app proj)) (get pd net) (get pr net))
+                            (then
+                              ; Same-net pad: draw 4-spoke thermal relief moat + N/S/E/W bridges
+                              (if (eq32 (get pr relief_kind) RELIEF_SPOKES4)
+                                (then
+                                  (if (gti64 (get pd drill_nm) 0)
+                                    (then
+                                      (let (w pr_px) (ui_i32_max 4 (divi32 (subi32 rx1 rx0) 2)))
+                                      (let (w moat_r) (cast U32 (addi32 pr_px gap_px)))
+                                      (let (w spk_ext) (addi32 pr_px (addi32 gap_px 2)))
+                                      (ui_canvas_fill_circle (inout (field app ctx)) cx cy moat_r 0x0B1512FF)
+                                      (ui_canvas_line (inout (field app ctx)) (subi32 cx spk_ext) cy (addi32 cx spk_ext) cy pspoke spk_w)
+                                      (ui_canvas_line (inout (field app ctx)) cx (subi32 cy spk_ext) cx (addi32 cy spk_ext) pspoke spk_w))
+                                    (else
+                                      (let (w mx0) (subi32 rx0 gap_px))
+                                      (let (w my0) (subi32 ry0 gap_px))
+                                      (let (w mx1) (addi32 rx1 gap_px))
+                                      (let (w my1) (addi32 ry1 gap_px))
+                                      (ui_canvas_rect (inout (field app ctx)) mx0 my0 (ui_i32_max 2 (subi32 mx1 mx0)) (ui_i32_max 2 (subi32 my1 my0)) 0x0B1512FF 1)
+                                      (ui_canvas_line (inout (field app ctx)) (subi32 mx0 2) cy (addi32 mx1 2) cy pspoke spk_w)
+                                      (ui_canvas_line (inout (field app ctx)) cx (subi32 my0 2) cx (addi32 my1 2) pspoke spk_w))))))
+                            (else
+                              ; Foreign pad: dark clearance antipad cutout
+                              (if (gti64 (get pd drill_nm) 0)
+                                (then
+                                  (let (w pr_px) (ui_i32_max 4 (divi32 (subi32 rx1 rx0) 2)))
+                                  (ui_canvas_fill_circle (inout (field app ctx)) cx cy (cast U32 (addi32 pr_px gap_px)) 0x0B1512FF))
+                                (else
+                                  (let (w mx0) (subi32 rx0 gap_px))
+                                  (let (w my0) (subi32 ry0 gap_px))
+                                  (let (w mx1) (addi32 rx1 gap_px))
+                                  (let (w my1) (addi32 ry1 gap_px))
+                                  (ui_canvas_rect (inout (field app ctx)) mx0 my0 (ui_i32_max 2 (subi32 mx1 mx0)) (ui_i32_max 2 (subi32 my1 my0)) 0x0B1512FF 1))))))))))))))))
+
+    ; 4. Copper Keepout Zones (red/orange hatched regions)
+    (if (get app show_keepouts)
       (then
-        (let (w ntr) (dbuf_len (field (field app proj) traces)))
-        (for (i 0..ntr)
-          (let (w tr) (dbuf_get (field (field app proj) traces) i))
-          (if (eq32 (get tr layer) LAYER_FCU)
-            (then
-              (var col U32 0xF59E0BFF)
-              (var thick U32 (cast U32 (ui_i32_max 2 (world_len_to_px cam (nm_to_mm (get tr width_nm))))))
-              (if (andb has_sel_net (proj_span_eq (read (field app proj)) (get tr net) sel_net_sp))
-                (then
-                  (assign col 0xFEF08AFF)
-                  (assign thick (add32 thick 2))))
-              (ui_canvas_line (inout (field app ctx))
-                (world_x_to_px cam (nm_to_mm (get tr x1_nm)))
-                (world_y_to_px cam bh_mm (nm_to_mm (get tr y1_nm)))
-                (world_x_to_px cam (nm_to_mm (get tr x2_nm)))
-                (world_y_to_px cam bh_mm (nm_to_mm (get tr y2_nm)))
-                col thick))))))
+        (let (w nko) (dbuf_len (field (field app proj) keepouts)))
+        (for (ki 0..nko)
+          (let (w ko) (dbuf_get (field (field app proj) keepouts) ki))
+          (let (w kx0) (world_x_to_px cam (nm_to_mm (get ko min_x))))
+          (let (w ky0) (world_y_to_px cam bh_mm (nm_to_mm (get ko max_y))))
+          (let (w kx1) (world_x_to_px cam (nm_to_mm (get ko max_x))))
+          (let (w ky1) (world_y_to_px cam bh_mm (nm_to_mm (get ko min_y))))
+          (let (w kw) (ui_i32_max 4 (subi32 kx1 kx0)))
+          (let (w kh) (ui_i32_max 4 (subi32 ky1 ky0)))
+          (ui_canvas_rect (inout (field app ctx)) kx0 ky0 kw kh 0x45121855 2)
+          (ui_canvas_border (inout (field app ctx)) kx0 ky0 kw kh 0xF87171CC 2 2)
+          ; Diagonal hatch inside keepout
+          (var hstep I32 8)
+          (while (lti32 hstep (addi32 kw kh))
+            (var sx I32 (addi32 kx0 hstep))
+            (var sy I32 ky0)
+            (if (gti32 sx kx1)
+              (then
+                (assign sy (addi32 ky0 (subi32 sx kx1)))
+                (assign sx kx1)))
+            (var ex I32 kx0)
+            (var ey I32 (addi32 ky0 hstep))
+            (if (gti32 ey ky1)
+              (then
+                (assign ex (addi32 kx0 (subi32 ey ky1)))
+                (assign ey ky1)))
+            (if (andb (lei32 ex kx1) (lei32 sy ky1))
+              (then (ui_canvas_line (inout (field app ctx)) sx sy ex ey 0xF8717188 1)))
+            (assign hstep (addi32 hstep 8)))
+          (dbuf_clear (field app tmp))
+          (buf_push_str (inout (field app tmp)) "KO:")
+          (proj_span_push (read (field app proj)) (get ko label) (inout (field app tmp)))
+          (ui_canvas_text_buf (inout (field app ctx)) (subi32 kx0 34) (addi32 ky1 4) (read (field app tmp)) 0xFCA5A5FF 8))))
 
-    ; 6. Component silkscreen outlines & refdes labels
+    ; 5. Multilayer Copper Traces (bottom-to-top z-order across all N layers)
+    (let (w ntr) (dbuf_len (field (field app proj) traces)))
+    (var tl U32 nlayers)
+    (while (gt32 tl 0)
+      (assign tl (sub32 tl 1))
+      (if (fragua_layer_visible (get app layer_vis_mask) tl)
+        (then
+          (let (w base_col) (fragua_layer_color (read (field app proj)) tl))
+          (for (i 0..ntr)
+            (let (w tr) (dbuf_get (field (field app proj) traces) i))
+            (if (eq32 (proj_resolve_layer (read (field app proj)) (get tr layer)) tl)
+              (then
+                (var col U32 base_col)
+                (var thick U32 (cast U32 (ui_i32_max 2 (world_len_to_px cam (nm_to_mm (get tr width_nm))))))
+                (if (andb has_sel_net (proj_span_eq (read (field app proj)) (get tr net) sel_net_sp))
+                  (then
+                    (assign col 0xFEF08AFF)
+                    (assign thick (add32 thick 2))))
+                (ui_canvas_line (inout (field app ctx))
+                  (world_x_to_px cam (nm_to_mm (get tr x1_nm)))
+                  (world_y_to_px cam bh_mm (nm_to_mm (get tr y1_nm)))
+                  (world_x_to_px cam (nm_to_mm (get tr x2_nm)))
+                  (world_y_to_px cam bh_mm (nm_to_mm (get tr y2_nm)))
+                  col thick)))))))
+
+    ; 6. Component silkscreen outlines, custom silk lines, & refdes labels
     (if (get app show_silk)
       (then
+        (let (w nsl) (dbuf_len (field (field app proj) silk_lines)))
+        (for (si 0..nsl)
+          (let (w sl) (dbuf_get (field (field app proj) silk_lines) si))
+          (ui_canvas_line (inout (field app ctx))
+            (world_x_to_px cam (nm_to_mm (get sl x1_nm)))
+            (world_y_to_px cam bh_mm (nm_to_mm (get sl y1_nm)))
+            (world_x_to_px cam (nm_to_mm (get sl x2_nm)))
+            (world_y_to_px cam bh_mm (nm_to_mm (get sl y2_nm)))
+            0x94A3B8FF 1))
         (let (w nfp) (dbuf_len (field (field app proj) footprints)))
         (for (i 0..nfp)
           (let (w fp) (dbuf_get (field (field app proj) footprints) i))
@@ -280,7 +481,7 @@
               (proj_span_push (read (field app proj)) (get fp value) (inout (field app tmp)))))
           (ui_canvas_text_buf (inout (field app ctx)) x0 (subi32 y0 11) (read (field app tmp)) 0xCBD5E1FF 8))))
 
-    ; 7. Pads (SMD gold rects + THT plated circular pads with drill hole)
+    ; 7. Pads (SMD gold rects, exposed GND thermal pads, & THT plated circular pads)
     (if (get app show_pads)
       (then
         (let (w npads) (dbuf_len (field (field app proj) pads)))
@@ -295,11 +496,14 @@
           (let (w y1) (world_y_to_px cam bh_mm (nm_to_mm (get pr min_y))))
           (let (w cx) (world_x_to_px cam (nm_to_mm (get pc x))))
           (let (w cy) (world_y_to_px cam bh_mm (nm_to_mm (get pc y))))
+          (let (w is_gnd_pad) (proj_is_gnd_name (read (field app proj)) (get pd net)))
+          (let (w is_ep) (andb (eqi64 (get pd drill_nm) 0) (andb (gei64 (get pd w_nm) 2000000) (gei64 (get pd h_nm) 2000000))))
           (var pcol U32 0xC98A2EFF)
+          (if is_gnd_pad (then (assign pcol 0x22C55EFF)))
           (if (andb has_sel_net (proj_span_eq (read (field app proj)) (get pd net) sel_net_sp))
             (then (assign pcol 0xFEF08AFF))
             (else
-              (if (eq32 (get pd fp_idx) (get app sel_fp))
+              (if (andb (notb is_gnd_pad) (eq32 (get pd fp_idx) (get app sel_fp)))
                 (then (assign pcol 0xEAB308FF)))))
           (if (gti64 (get pd drill_nm) 0)
             (then
@@ -308,27 +512,40 @@
               (ui_canvas_fill_circle (inout (field app ctx)) cx cy pr_px pcol)
               (ui_canvas_fill_circle (inout (field app ctx)) cx cy dr_px 0x0B0F17FF))
             (else
-              (ui_canvas_rect (inout (field app ctx)) x0 y0 (ui_i32_max 2 (subi32 x1 x0)) (ui_i32_max 2 (subi32 y1 y0)) pcol 1))))))
+              (if is_ep
+                (then
+                  ; Exposed GND thermal pad: metallic green-gold pad + crisp frame + EP label
+                  (ui_canvas_rect (inout (field app ctx)) x0 y0 (ui_i32_max 4 (subi32 x1 x0)) (ui_i32_max 4 (subi32 y1 y0)) 0x166534CC 2)
+                  (ui_canvas_border (inout (field app ctx)) x0 y0 (ui_i32_max 4 (subi32 x1 x0)) (ui_i32_max 4 (subi32 y1 y0)) 0x4ADE80FF 2 2)
+                  (ui_canvas_text (inout (field app ctx)) (subi32 x0 2) (addi32 y1 3) "EP GND" 0xBBF7D0FF 8))
+                (else
+                  (ui_canvas_rect (inout (field app ctx)) x0 y0 (ui_i32_max 3 (subi32 x1 x0)) (ui_i32_max 3 (subi32 y1 y0)) pcol 1)))))
+          ; Tiny GND pad dot indicator on SMD GND pads
+          (if (andb is_gnd_pad (andb (eqi64 (get pd drill_nm) 0) (notb is_ep)))
+            (then (ui_canvas_border (inout (field app ctx)) x0 y0 (ui_i32_max 3 (subi32 x1 x0)) (ui_i32_max 3 (subi32 y1 y0)) 0xBBF7D0FF 1 1))))
 
-    ; 8. Plated Vias (silver/copper ring + dark drill hole)
-    (if (get app show_pads)
-      (then
-        (let (w nvi) (dbuf_len (field (field app proj) vias)))
-        (for (i 0..nvi)
-          (let (w v) (dbuf_get (field (field app proj) vias) i))
+        ; 8. Vias (signal vias in silver-white, GND/Power stitching vias in emerald/violet)
+        (let (w nvias) (dbuf_len (field (field app proj) vias)))
+        (for (vi 0..nvias)
+          (let (w v) (dbuf_get (field (field app proj) vias) vi))
           (let (w vx) (world_x_to_px cam (nm_to_mm (get v x_nm))))
           (let (w vy) (world_y_to_px cam bh_mm (nm_to_mm (get v y_nm))))
           (let (w vr) (cast U32 (ui_i32_max 3 (divi32 (world_len_to_px cam (nm_to_mm (get v diam_nm))) 2))))
           (let (w dr) (cast U32 (ui_i32_max 1 (divi32 (world_len_to_px cam (nm_to_mm (get v drill_nm))) 2))))
-          (var vcol U32 0xCBD5E1FF)
+          (var vcol U32 0xE2E8F0FF)
+          (if (get v is_stitch)
+            (then
+              (if (proj_is_gnd_name (read (field app proj)) (get v net))
+                (then (assign vcol 0x34D399FF))
+                (else (assign vcol 0xC084FCFF)))))
           (if (andb has_sel_net (proj_span_eq (read (field app proj)) (get v net) sel_net_sp))
-            (then (assign vcol 0xFFFFFFFF)))
+            (then (assign vcol 0xFEF08AFF)))
           (ui_canvas_fill_circle (inout (field app ctx)) vx vy vr vcol)
-          (ui_canvas_fill_circle (inout (field app ctx)) vx vy dr 0x0B0F17FF))))
+          (ui_canvas_fill_circle (inout (field app ctx)) vx vy dr 0x05070BFF))))
 
     ; 9. NPTH Mounting holes
-    (let (w nho) (dbuf_len (field (field app proj) holes)))
-    (for (hi 0..nho)
+    (let (w nholes) (dbuf_len (field (field app proj) holes)))
+    (for (hi 0..nholes)
       (let (w h) (dbuf_get (field (field app proj) holes) hi))
       (let (w hx) (world_x_to_px cam (nm_to_mm (get h x_nm))))
       (let (w hy) (world_y_to_px cam bh_mm (nm_to_mm (get h y_nm))))
@@ -394,7 +611,33 @@
               (if (eq32 di (get app sel_drc)) (then (assign rad 11)))
               (ui_canvas_circle (inout (field app ctx)) dx dy rad mcol 2)
               (ui_canvas_line (inout (field app ctx)) (subi32 dx 4) (subi32 dy 4) (addi32 dx 4) (addi32 dy 4) mcol 2)
-              (ui_canvas_line (inout (field app ctx)) (addi32 dx 4) (subi32 dy 4) (subi32 dx 4) (addi32 dy 4) mcol 2))))))))
+              (ui_canvas_line (inout (field app ctx)) (addi32 dx 4) (subi32 dy 4) (subi32 dx 4) (addi32 dy 4) mcol 2))))))
+
+    ; 13. Compact Layer & Copper Legend bar along bottom of canvas
+    (let (w ly) (subi32 ch 26))
+    (if (gti32 ly 20)
+      (then
+        (ui_canvas_rect (inout (field app ctx)) 10 ly (ui_i32_max 100 (subi32 cw 20)) 20 0x0F172ADD 4)
+        (ui_canvas_border (inout (field app ctx)) 10 ly (ui_i32_max 100 (subi32 cw 20)) 20 0x263244FF 4 1)
+        (var lx I32 18)
+        (for (li 0..nlayers)
+          (let (w ls) (dbuf_get (field (field app proj) stackup) li))
+          (let (w lcol) (fragua_layer_color (read (field app proj)) li))
+          (ui_canvas_rect (inout (field app ctx)) lx (addi32 ly 5) 10 10 lcol 2)
+          (dbuf_clear (field app tmp))
+          (proj_span_push (read (field app proj)) (get ls name) (inout (field app tmp)))
+          (if (gt32 (get (get ls assigned_net) len) 0)
+            (then
+              (dbuf_push (field app tmp) ' ')
+              (proj_span_push (read (field app proj)) (get ls assigned_net) (inout (field app tmp)))))
+          (ui_canvas_text_buf (inout (field app ctx)) (addi32 lx 14) (addi32 ly 6) (read (field app tmp)) 0xCBD5E1FF 8)
+          (assign lx (addi32 lx (addi32 24 (muli32 (cast I32 (dbuf_len (field app tmp))) 8)))))
+        (ui_canvas_fill_circle (inout (field app ctx)) (addi32 lx 5) (addi32 ly 10) 4 0x34D399FF)
+        (ui_canvas_fill_circle (inout (field app ctx)) (addi32 lx 5) (addi32 ly 10) 2 0x05070BFF)
+        (ui_canvas_text (inout (field app ctx)) (addi32 lx 14) (addi32 ly 6) "GND Stitch/Relief" 0x86EFACFF 8)
+        (assign lx (addi32 lx 162))
+        (ui_canvas_rect (inout (field app ctx)) lx (addi32 ly 5) 10 10 0xF87171CC 2)
+        (ui_canvas_text (inout (field app ctx)) (addi32 lx 14) (addi32 ly 6) "Keepout" 0xFCA5A5FF 8)))))
 
 ; ---- Schematic Sheet 2D Canvas Renderer -------------------------------------
 
@@ -412,6 +655,14 @@
 
     (let (w nsym) (dbuf_len (field (field app proj) symbols)))
     (let (w npins) (dbuf_len (field (field app proj) pins)))
+    ; Record pin terminal coordinates for orthogonal signal bus wires
+    (let (1 pin_x) (dbuf_new I32 npins))
+    (let (1 pin_y) (dbuf_new I32 npins))
+    (defer (dbuf_free pin_y) (dbuf_free pin_x))
+    (for (_k 0..npins)
+      (dbuf_push pin_x -1)
+      (dbuf_push pin_y -1))
+
     (var sx I32 32)
     (var sy I32 28)
     (var row_max_h I32 0)
@@ -430,15 +681,15 @@
       (let (w max_p) (ui_i32_max 2 (ui_i32_max lcnt rcnt)))
       (let (w box_w I32) 156)
       (let (w box_h) (addi32 30 (muli32 max_p 16)))
-      (let (w cell_w) (addi32 box_w 128))
+      (let (w cell_w) (addi32 box_w 132))
 
       (if (andb (gti32 sx 32) (gti32 (addi32 sx cell_w) (subi32 cw 20)))
         (then
           (assign sx 32)
-          (assign sy (addi32 sy (addi32 row_max_h 26)))
+          (assign sy (addi32 sy (addi32 row_max_h 32)))
           (assign row_max_h 0)))
 
-      (let (w bx) (addi32 sx 56))
+      (let (w bx) (addi32 sx 58))
       (let (w by) sy)
       (var bcol U32 0x475569FF)
       (if (eq32 si (get app sel_fp)) (then (assign bcol 0xEAB308FF)))
@@ -452,56 +703,113 @@
       (proj_span_push (read (field app proj)) (get sb value) (inout (field app tmp)))
       (ui_canvas_text_buf (inout (field app ctx)) (addi32 bx 6) (addi32 by 6) (read (field app tmp)) 0xFACC15FF 8)
 
-      ; Draw pins & net flags
+      ; Draw pins, power/GND symbols, & net flags
       (var li I32 0)
       (var ri I32 0)
       (for (pi 0..npins)
         (let (w pn) (dbuf_get (field (field app proj) pins) pi))
         (if (eq32 (get pn sym_idx) si)
           (then
+            (let (w is_gnd) (proj_is_gnd_name (read (field app proj)) (get pn net)))
+            (let (w is_pwr) (proj_is_power_name (read (field app proj)) (get pn net)))
             (var net_col U32 0x38BDF8FF)
             (if (proj_span_eq_str (read (field app proj)) (get pn net) "+5V") (then (assign net_col 0xF87171FF)))
             (if (proj_span_eq_str (read (field app proj)) (get pn net) "+3V3") (then (assign net_col 0xFB923CFF)))
-            (if (proj_span_eq_str (read (field app proj)) (get pn net) "GND") (then (assign net_col 0x60A5FAFF)))
+            (if is_gnd (then (assign net_col 0x34D399FF)))
             (if (eq32 (get pn side) PIN_RIGHT)
               (then
                 (let (w py) (addi32 (addi32 by 28) (muli32 ri 16)))
                 (let (w rx) (addi32 bx box_w))
-                (ui_canvas_line (inout (field app ctx)) rx py (addi32 rx 14) py 0x94A3B8FF 2)
-                (ui_canvas_fill_circle (inout (field app ctx)) (addi32 rx 14) py 2 net_col)
+                (let (w tx) (addi32 rx 14))
+                (dbuf_set pin_x pi tx)
+                (dbuf_set pin_y pi py)
+                (ui_canvas_line (inout (field app ctx)) rx py tx py 0x94A3B8FF 2)
+                (ui_canvas_fill_circle (inout (field app ctx)) tx py 2 net_col)
                 (dbuf_clear (field app tmp))
                 (proj_span_push (read (field app proj)) (get pn name) (inout (field app tmp)))
                 (ui_canvas_text_buf (inout (field app ctx)) (subi32 rx 44) (subi32 py 4) (read (field app tmp)) 0xCBD5E1FF 8)
+                (if is_gnd
+                  (then
+                    ; 3-line GND symbol
+                    (ui_canvas_line (inout (field app ctx)) tx py tx (addi32 py 6) 0x34D399FF 2)
+                    (ui_canvas_line (inout (field app ctx)) (subi32 tx 5) (addi32 py 6) (addi32 tx 5) (addi32 py 6) 0x34D399FF 2)
+                    (ui_canvas_line (inout (field app ctx)) (subi32 tx 3) (addi32 py 9) (addi32 tx 3) (addi32 py 9) 0x34D399FF 1)))
+                (if (andb is_pwr (notb is_gnd))
+                  (then
+                    ; Power rail T-bar
+                    (ui_canvas_line (inout (field app ctx)) tx py tx (subi32 py 6) net_col 2)
+                    (ui_canvas_line (inout (field app ctx)) (subi32 tx 5) (subi32 py 6) (addi32 tx 5) (subi32 py 6) net_col 2)))
                 (if (gt32 (get (get pn net) len) 0)
                   (then
                     (dbuf_clear (field app tmp))
                     (proj_span_push (read (field app proj)) (get pn net) (inout (field app tmp)))
-                    (ui_canvas_text_buf (inout (field app ctx)) (addi32 rx 18) (subi32 py 4) (read (field app tmp)) net_col 8)))
+                    (ui_canvas_text_buf (inout (field app ctx)) (addi32 rx 20) (subi32 py 4) (read (field app tmp)) net_col 8)))
                 (assign ri (addi32 ri 1)))
               (else
                 (let (w py) (addi32 (addi32 by 28) (muli32 li 16)))
-                (ui_canvas_line (inout (field app ctx)) (subi32 bx 14) py bx py 0x94A3B8FF 2)
-                (ui_canvas_fill_circle (inout (field app ctx)) (subi32 bx 14) py 2 net_col)
+                (let (w tx) (subi32 bx 14))
+                (dbuf_set pin_x pi tx)
+                (dbuf_set pin_y pi py)
+                (ui_canvas_line (inout (field app ctx)) tx py bx py 0x94A3B8FF 2)
+                (ui_canvas_fill_circle (inout (field app ctx)) tx py 2 net_col)
                 (dbuf_clear (field app tmp))
                 (proj_span_push (read (field app proj)) (get pn name) (inout (field app tmp)))
                 (ui_canvas_text_buf (inout (field app ctx)) (addi32 bx 6) (subi32 py 4) (read (field app tmp)) 0xCBD5E1FF 8)
+                (if is_gnd
+                  (then
+                    (ui_canvas_line (inout (field app ctx)) tx py tx (addi32 py 6) 0x34D399FF 2)
+                    (ui_canvas_line (inout (field app ctx)) (subi32 tx 5) (addi32 py 6) (addi32 tx 5) (addi32 py 6) 0x34D399FF 2)
+                    (ui_canvas_line (inout (field app ctx)) (subi32 tx 3) (addi32 py 9) (addi32 tx 3) (addi32 py 9) 0x34D399FF 1)))
+                (if (andb is_pwr (notb is_gnd))
+                  (then
+                    (ui_canvas_line (inout (field app ctx)) tx py tx (subi32 py 6) net_col 2)
+                    (ui_canvas_line (inout (field app ctx)) (subi32 tx 5) (subi32 py 6) (addi32 tx 5) (subi32 py 6) net_col 2)))
                 (if (gt32 (get (get pn net) len) 0)
                   (then
                     (dbuf_clear (field app tmp))
                     (proj_span_push (read (field app proj)) (get pn net) (inout (field app tmp)))
                     (let (w tw) (muli32 (cast I32 (dbuf_len (field app tmp))) 8))
-                    (ui_canvas_text_buf (inout (field app ctx)) (subi32 (subi32 bx 18) tw) (subi32 py 4) (read (field app tmp)) net_col 8)))
+                    (ui_canvas_text_buf (inout (field app ctx)) (subi32 bx (addi32 tw 18)) (subi32 py 4) (read (field app tmp)) net_col 8)))
                 (assign li (addi32 li 1)))))))
 
-      (assign sx (addi32 sx cell_w))
-      (if (gti32 box_h row_max_h) (then (assign row_max_h box_h))))))
+      (if (gti32 box_h row_max_h) (then (assign row_max_h box_h)))
+      (assign sx (addi32 sx cell_w)))
 
-; ---- Main Desktop UI Frame Builder ------------------------------------------
+    ; Orthogonal signal bus wires connecting matching non-power nets
+    (let (w nnets) (dbuf_len (field (field app proj) nets)))
+    (for (ni 0..nnets)
+      (let (w nt) (dbuf_get (field (field app proj) nets) ni))
+      (if (andb (notb (get nt is_gnd)) (notb (get nt is_power)))
+        (then
+          (var has_prev Bool false)
+          (var prev_x I32 0)
+          (var prev_y I32 0)
+          (var wcol U32 0x38BDF844)
+          (if (ne32 (mod32 ni 2) 0) (then (assign wcol 0xA78BFA44)))
+          (for (pi 0..npins)
+            (let (w pn) (dbuf_get (field (field app proj) pins) pi))
+            (if (proj_span_eq (read (field app proj)) (get pn net) (get nt name))
+              (then
+                (let (w px) (dbuf_get pin_x pi))
+                (let (w py) (dbuf_get pin_y pi))
+                (if (gei32 px 0)
+                  (then
+                    (if has_prev
+                      (then
+                        (let (w midx) (divi32 (addi32 prev_x px) 2))
+                        (ui_canvas_line (inout (field app ctx)) prev_x prev_y midx prev_y wcol 1)
+                        (ui_canvas_line (inout (field app ctx)) midx prev_y midx py wcol 1)
+                        (ui_canvas_line (inout (field app ctx)) midx py px py wcol 1)))
+                    (assign prev_x px)
+                    (assign prev_y py)
+                    (assign has_prev true)))))))))))
+
+; ---- Full Desktop Application Frame -----------------------------------------
 
 (fn fragua_ui_frame (params (inout app FraguaUiApp)) (ret Unit)
   (body
     (ui_begin_frame (inout (field app ctx)))
-    (let (w th) (get (field app ctx) theme))
+    (let (w nlayers) (proj_copper_count (read (field app proj))))
 
     ; Root vertical layout
     (let (w root_s0) (ui_style_col 0 0))
@@ -514,6 +822,10 @@
     (let (w _tb) (ui_begin_toolbar (inout (field app ctx)) (ui_id "toolbar")))
     (let (w _br) (ui_text_styled (inout (field app ctx)) "FRAGUA" 0xEAB308FF 16))
     (let (w _bd0) (ui_badge (inout (field app ctx)) "KERNITE" 0x1E3A5FFF 0x7DD3FCFF))
+    (dbuf_clear (field app tmp))
+    (buf_push_u32 (inout (field app tmp)) nlayers)
+    (dbuf_push (field app tmp) 'L')
+    (let (w _bd1) (ui_badge_buf (inout (field app ctx)) (read (field app tmp)) 0x14532DFF 0x86EFACFF))
     (dbuf_clear (field app tmp))
     (proj_span_push (read (field app proj)) (get (field app proj) name) (inout (field app tmp)))
     (let (w _pn) (ui_text_buf (inout (field app ctx)) (read (field app tmp))))
@@ -540,9 +852,17 @@
         (buf_push_u32 (inout (field app toast)) (get rs nets_total))
         (buf_push_str (inout (field app toast)) " nets (")
         (buf_push_u32 (inout (field app toast)) (get rs traces_added))
-        (buf_push_str (inout (field app toast)) " traces, ")
-        (buf_push_u32 (inout (field app toast)) (get rs vias_added))
-        (buf_push_str (inout (field app toast)) " vias)")))
+        (buf_push_str (inout (field app toast)) " tr, ")
+        (buf_push_u32 (inout (field app toast)) (get rs stitch_vias_added))
+        (buf_push_str (inout (field app toast)) " stitch)")))
+    (if (ui_button_styled (inout (field app ctx)) (ui_id "btn_stitch") "Stitch" 0x0F766EFF 0xFFFFFFFF 8 5 8)
+      (then
+        (let (w added) (router_stitch_pours (inout (field app proj)) true))
+        (let (w _de) (drc_run_all (inout (field app proj))))
+        (dbuf_clear (field app toast))
+        (buf_push_str (inout (field app toast)) "Placed ")
+        (buf_push_u32 (inout (field app toast)) added)
+        (buf_push_str (inout (field app toast)) " GND/power stitch vias")))
     (if (ui_button_styled (inout (field app ctx)) (ui_id "btn_drc") "DRC" 0x1E293BFF 0xE2E8F0FF 10 5 8)
       (then
         (let (w errs) (drc_run_all (inout (field app proj))))
@@ -555,8 +875,6 @@
       (then
         (let (1 zbuf) (fab_build_zip (read (field app proj))))
         (let (w zlen) (dbuf_len zbuf))
-        (let (w wr) (fs_write_file_all_str "/tmp/fragua-fab.zip" ""))
-        (let (w _ignore) wr)
         (let (1 zpath) (buf_from_str "/tmp/fragua-fab.zip"))
         (let (w wr2) (fs_write_file_all_buf (read zpath) (read zbuf)))
         (dbuf_free zpath)
@@ -566,32 +884,47 @@
           (then
             (buf_push_str (inout (field app toast)) "Exported /tmp/fragua-fab.zip (")
             (buf_push_u32 (inout (field app toast)) zlen)
-            (buf_push_str (inout (field app toast)) " B, 15 fab files)"))
+            (buf_push_str (inout (field app toast)) " B, ")
+            (buf_push_u32 (inout (field app toast)) (add32 15 nlayers))
+            (buf_push_str (inout (field app toast)) " files)"))
           (else (buf_push_str (inout (field app toast)) "Export ZIP failed")))))
     (ui_end (inout (field app ctx)))
 
     ; ==== 2. MAIN 3-PANE SPLIT ===============================================
     (let (w _spl) (ui_begin_split_h (inout (field app ctx)) (ui_id "main_split") 0))
 
-    ; ---- LEFT SIDEBAR: Layers + Parts/Nets ----------------------------------
-    (let (w _lp) (ui_begin_pane (inout (field app ctx)) (ui_id "left_pane") (UiSizeFixed 216) (UiSizeGrow 1) 8 6))
-    (let (w _lh0) (ui_text_styled (inout (field app ctx)) "LAYERS" 0x94A3B8FF 8))
-    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_fcu") "F.Cu (Top)" (get app show_fcu))
-      (then (set! app show_fcu (notb (get app show_fcu)))))
-    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_bcu") "B.Cu (Bottom)" (get app show_bcu))
-      (then (set! app show_bcu (notb (get app show_bcu)))))
-    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_pads") "Pads & Vias" (get app show_pads))
+    ; ---- LEFT SIDEBAR: Dynamic Stackup Layers + Overlays + Parts/Nets -------
+    (let (w _lp) (ui_begin_pane (inout (field app ctx)) (ui_id "left_pane") (UiSizeFixed 224) (UiSizeGrow 1) 8 5))
+    (let (w _lh0) (ui_text_styled (inout (field app ctx)) "STACKUP LAYERS" 0x94A3B8FF 8))
+    (for (li 0..nlayers)
+      (let (w ls) (dbuf_get (field (field app proj) stackup) li))
+      (let (w lcol) (fragua_layer_color (read (field app proj)) li))
+      (dbuf_clear (field app tmp))
+      (proj_span_push (read (field app proj)) (get ls name) (inout (field app tmp)))
+      (if (gt32 (get (get ls assigned_net) len) 0)
+        (then
+          (buf_push_str (inout (field app tmp)) " (")
+          (proj_span_push (read (field app proj)) (get ls assigned_net) (inout (field app tmp)))
+          (dbuf_push (field app tmp) ')')))
+      (let (w vis) (fragua_layer_visible (get app layer_vis_mask) li))
+      (if (fragua_checkbox_colored_buf (inout (field app ctx)) (ui_id_index (ui_id "chk_lay_") li) (read (field app tmp)) lcol vis)
+        (then (set! app layer_vis_mask (xor32 (get app layer_vis_mask) (shl32 1 li))))))
+    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_pours") "Planes & Pours" (get app show_pours))
+      (then (set! app show_pours (notb (get app show_pours)))))
+    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_ko") "Keepouts" (get app show_keepouts))
+      (then (set! app show_keepouts (notb (get app show_keepouts)))))
+    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_pads") "Pads & Stitch Vias" (get app show_pads))
       (then (set! app show_pads (notb (get app show_pads)))))
     (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_silk") "Silkscreen" (get app show_silk))
       (then (set! app show_silk (notb (get app show_silk)))))
     (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_edge") "Edge.Cuts" (get app show_edge))
       (then (set! app show_edge (notb (get app show_edge)))))
-    (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_rats") "Ratsnest" (get app show_rats))
-      (then (set! app show_rats (notb (get app show_rats)))))
     (if (ui_checkbox (inout (field app ctx)) (ui_id "chk_drc") "DRC Markers" (get app show_drc))
       (then (set! app show_drc (notb (get app show_drc)))))
 
-    (let (w _dv0) (ui_divider_h (inout (field app ctx))))
+    (let (w _d0) (ui_divider_h (inout (field app ctx))))
+
+    ; Parts / Nets tab bar
     (let (w _ltb) (ui_begin_tab_bar (inout (field app ctx)) (ui_id "left_tabs")))
     (if (ui_tab (inout (field app ctx)) (ui_id "ltab_parts") "Parts" (eq32 (get app left_tab) 0))
       (then (set! app left_tab 0)))
@@ -599,7 +932,7 @@
       (then (set! app left_tab 1)))
     (ui_end (inout (field app ctx)))
 
-    ; Scrollable list of Parts or Nets
+    ; Scrollable list
     (let (w sc0) (ui_style_col 2 2))
     (let (w sc1) (setf sc0 width (UiSizeGrow 1)))
     (let (w sc2) (setf sc1 height (UiSizeGrow 1)))
@@ -614,7 +947,7 @@
           (proj_span_push (read (field app proj)) (get fp ref) (inout (field app tmp)))
           (buf_push_str (inout (field app tmp)) "  ")
           (proj_span_push (read (field app proj)) (get fp value) (inout (field app tmp)))
-          (if (ui_list_item_buf (inout (field app ctx)) (ui_id_index (ui_id "fp_") i) (read (field app tmp)) (eq32 i (get app sel_fp)))
+          (if (ui_list_item_buf (inout (field app ctx)) (ui_id_index (ui_id "part_") i) (read (field app tmp)) (eq32 i (get app sel_fp)))
             (then
               (set! app sel_fp i)
               (set! app sel_net FRAGUA_NONE)
@@ -628,6 +961,8 @@
             (then (buf_push_str (inout (field app tmp)) "[OK] "))
             (else (buf_push_str (inout (field app tmp)) "[  ] ")))
           (proj_span_push (read (field app proj)) (get nt name) (inout (field app tmp)))
+          (if (proj_net_has_pour (read (field app proj)) (get nt name))
+            (then (buf_push_str (inout (field app tmp)) " [PL]")))
           (if (ui_list_item_buf (inout (field app ctx)) (ui_id_index (ui_id "net_") i) (read (field app tmp)) (eq32 i (get app sel_net)))
             (then
               (set! app sel_net i)
@@ -641,47 +976,38 @@
     (let (w cs1) (setf cs0 width (UiSizeGrow 1)))
     (let (w cs2) (setf cs1 height (UiSizeGrow 1)))
     (let (w cs3) (setf cs2 align UiAlignStretch))
-    (let (w _ctr) (ui_begin_column (inout (field app ctx)) cs3))
+    (let (w _cs) (ui_begin_column (inout (field app ctx)) cs3))
 
     (let (w _vtb) (ui_begin_tab_bar (inout (field app ctx)) (ui_id "view_tabs")))
     (if (ui_tab (inout (field app ctx)) (ui_id "vtab_pcb") "Board (PCB)" (eq32 (get app active_view) 0))
       (then (set! app active_view 0)))
     (if (ui_tab (inout (field app ctx)) (ui_id "vtab_sch") "Schematic" (eq32 (get app active_view) 1))
       (then (set! app active_view 1)))
-    (let (w _vsp) (ui_spacer (inout (field app ctx)) 1))
-    (dbuf_clear (field app tmp))
-    (buf_push_str (inout (field app tmp)) "Zoom ")
-    (buf_push_u32 (inout (field app tmp)) (cast U32 (mulf64 (get (field app cam) zoom) 12.5)))
-    (dbuf_push (field app tmp) '%')
-    (let (w _zt) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0x94A3B8FF 8))
     (ui_end (inout (field app ctx)))
 
-    ; Interactive 2D CAD Canvas
     (let (w cid) (ui_id "cad_canvas"))
-    (let (w _moved) (ui_canvas_pan_zoom (read (field app ctx)) cid (inout (field app cam)) 1.5 40.0))
     (let (w cv0) (ui_style_default))
     (let (w cv1) (setf cv0 width (UiSizeGrow 1)))
     (let (w cv2) (setf cv1 height (UiSizeGrow 1)))
     (let (w cv3) (setf cv2 bg 0x0B0F17FF))
-    (let (w prev_r) (ui_begin_canvas (inout (field app ctx)) cid cv3))
-    (var cw I32 (get prev_r width))
-    (var ch I32 (get prev_r height))
-    (if (lei32 cw 0) (then (assign cw (subi32 (ui_viewport_w (read (field app ctx))) 480))))
-    (if (lei32 ch 0) (then (assign ch (subi32 (ui_viewport_h (read (field app ctx))) 96))))
-    (if (notb (get app cam_fitted))
+    (let (w crect) (ui_begin_canvas (inout (field app ctx)) cid cv3))
+    (let (w cw) (get crect width))
+    (let (w ch) (get crect height))
+    (if (andb (notb (get app cam_fitted)) (andb (gti32 cw 40) (gti32 ch 40)))
       (then (fragua_ui_fit_camera (inout app) cw ch)))
+    (let (w _moved) (ui_canvas_pan_zoom (read (field app ctx)) cid (inout (field app cam)) 1.5 40.0))
 
     (if (eq32 (get app active_view) 0)
       (then (fragua_draw_board_canvas (inout app) cw ch))
       (else (fragua_draw_schematic_canvas (inout app) cw ch)))
 
-    ; Hover tooltip on canvas showing live cursor board coordinates in mm
+    ; Cursor world-coordinate tooltip when hovering over PCB canvas
     (if (andb (eq32 (get app active_view) 0) (ui_is_hovered (read (field app ctx)) cid))
       (then
         (let (w px) (ui_pointer_x (read (field app ctx))))
         (let (w py) (ui_pointer_y (read (field app ctx))))
-        (let (w lx) (subi32 px (get prev_r x)))
-        (let (w ly) (subi32 py (get prev_r y)))
+        (let (w lx) (subi32 px (get crect x)))
+        (let (w ly) (subi32 py (get crect y)))
         (let (w cam) (get app cam))
         (let (w bh_mm) (nm_to_mm (get (field app proj) outline_h_nm)))
         (let (w wx_mm) (divf64 (subf64 (cast F64 lx) (get cam pan_x)) (get cam zoom)))
@@ -697,8 +1023,8 @@
     (ui_end_canvas (inout (field app ctx)))
     (ui_end (inout (field app ctx)))
 
-    ; ---- RIGHT SIDEBAR: Inspector + DRC Table -------------------------------
-    (let (w _rp) (ui_begin_pane (inout (field app ctx)) (ui_id "right_pane") (UiSizeFixed 264) (UiSizeGrow 1) 8 6))
+    ; ---- RIGHT SIDEBAR: Inspector + DRC Table + SI/Z0 -----------------------
+    (let (w _rp) (ui_begin_pane (inout (field app ctx)) (ui_id "right_pane") (UiSizeFixed 272) (UiSizeGrow 1) 8 6))
     (let (w _rtb) (ui_begin_tab_bar (inout (field app ctx)) (ui_id "right_tabs")))
     (if (ui_tab (inout (field app ctx)) (ui_id "rtab_insp") "Inspector" (eq32 (get app right_tab) 0))
       (then (set! app right_tab 0)))
@@ -708,11 +1034,13 @@
     (dbuf_push (field app tmp) ')')
     (if (ui_tab_buf (inout (field app ctx)) (ui_id "rtab_drc") (read (field app tmp)) (eq32 (get app right_tab) 1))
       (then (set! app right_tab 1)))
+    (if (ui_tab (inout (field app ctx)) (ui_id "rtab_si") "SI/Z0" (eq32 (get app right_tab) 2))
+      (then (set! app right_tab 2)))
     (ui_end (inout (field app ctx)))
 
     (if (eq32 (get app right_tab) 0)
       (then
-        ; Inspector view
+        ; Inspector view: Selected Component or Net + Stackup/Planes Summary
         (if (andb (ne32 (get app sel_fp) FRAGUA_NONE) (lt32 (get app sel_fp) (dbuf_len (field (field app proj) footprints))))
           (then
             (let (w fp) (dbuf_get (field (field app proj) footprints) (get app sel_fp)))
@@ -748,9 +1076,8 @@
                 (buf_push_str (inout (field app tmp)) "MPN:   ")
                 (proj_span_push (read (field app proj)) (get fp mpn) (inout (field app tmp)))
                 (let (w _i6) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0x94A3B8FF 8))))
-            (let (w _dv1) (ui_divider_h (inout (field app ctx))))
-            (let (w _ph) (ui_text_styled (inout (field app ctx)) "PINS & NETS" 0x94A3B8FF 8))
-            (let (w _psc) (ui_begin_scroll (inout (field app ctx)) (ui_id "pin_scroll") sc3))
+            (let (w _d1) (ui_divider_h (inout (field app ctx))))
+            (let (w _ph) (ui_text_styled (inout (field app ctx)) "PADS & NETS" 0x94A3B8FF 8))
             (let (w npads) (dbuf_len (field (field app proj) pads)))
             (for (pi 0..npads)
               (let (w pd) (dbuf_get (field (field app proj) pads) pi))
@@ -758,78 +1085,134 @@
                 (then
                   (dbuf_clear (field app tmp))
                   (proj_span_push (read (field app proj)) (get pd num) (inout (field app tmp)))
-                  (buf_push_str (inout (field app tmp)) " (")
+                  (buf_push_str (inout (field app tmp)) " ")
                   (proj_span_push (read (field app proj)) (get pd name) (inout (field app tmp)))
-                  (buf_push_str (inout (field app tmp)) ") -> ")
+                  (buf_push_str (inout (field app tmp)) " -> ")
                   (if (gt32 (get (get pd net) len) 0)
                     (then (proj_span_push (read (field app proj)) (get pd net) (inout (field app tmp))))
                     (else (buf_push_str (inout (field app tmp)) "NC")))
-                  (let (w _pt) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0xCBD5E1FF 8)))))
-            (ui_end (inout (field app ctx))))
+                  (var ptxt_col U32 0xCBD5E1FF)
+                  (if (proj_is_gnd_name (read (field app proj)) (get pd net)) (then (assign ptxt_col 0x4ADE80FF)))
+                  (if (proj_span_eq_str (read (field app proj)) (get pd net) "+3V3") (then (assign ptxt_col 0xC084FCFF)))
+                  (let (w _pi) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) ptxt_col 8))))))
           (else
             (if (andb (ne32 (get app sel_net) FRAGUA_NONE) (lt32 (get app sel_net) (dbuf_len (field (field app proj) nets))))
               (then
                 (let (w nt) (dbuf_get (field (field app proj) nets) (get app sel_net)))
-                (let (w _nh) (ui_text_styled (inout (field app ctx)) "NET INSPECTOR" 0x38BDF8FF 8))
+                (let (w _nh) (ui_text_styled (inout (field app ctx)) "NET DETAILS" 0x38BDF8FF 8))
                 (dbuf_clear (field app tmp))
-                (buf_push_str (inout (field app tmp)) "Net:   ")
+                (buf_push_str (inout (field app tmp)) "Name:  ")
                 (proj_span_push (read (field app proj)) (get nt name) (inout (field app tmp)))
                 (let (w _n1) (ui_text_buf (inout (field app ctx)) (read (field app tmp))))
-                (if (drc_net_is_routed (read (field app proj)) (get app sel_net))
-                  (then (let (w _nb) (ui_badge (inout (field app ctx)) "ROUTED" 0x166534FF 0x86EFACFF)))
-                  (else (let (w _nb) (ui_badge (inout (field app ctx)) "UNROUTED" 0x7F1D1DFF 0xFCA5A5FF))))
                 (dbuf_clear (field app tmp))
                 (buf_push_str (inout (field app tmp)) "Width: ")
                 (buf_push_nm_mm (inout (field app tmp)) (get nt trace_w_nm) 2)
                 (buf_push_str (inout (field app tmp)) " mm")
-                (let (w _n2) (ui_text_buf (inout (field app ctx)) (read (field app tmp)))))
+                (let (w _n2) (ui_text_buf (inout (field app ctx)) (read (field app tmp))))
+                (dbuf_clear (field app tmp))
+                (buf_push_str (inout (field app tmp)) "Len:   ")
+                (buf_push_nm_mm (inout (field app tmp)) (si_net_length_nm (read (field app proj)) (get nt name)) 2)
+                (buf_push_str (inout (field app tmp)) " mm  vias=")
+                (buf_push_u32 (inout (field app tmp)) (si_net_via_count (read (field app proj)) (get nt name)))
+                (let (w _n3) (ui_text_buf (inout (field app ctx)) (read (field app tmp))))
+                (if (proj_net_has_pour (read (field app proj)) (get nt name))
+                  (then (let (w _nb) (ui_badge (inout (field app ctx)) "POURED PLANE" 0x14532DFF 0x86EFACFF)))))
               (else
-                (let (w _eh) (ui_text_styled (inout (field app ctx)) "Select a part or net." 0x94A3B8FF 8)))))))
+                (let (w _ih2) (ui_text_styled (inout (field app ctx)) "Select a part or net" 0x94A3B8FF 8))))))
+
+        ; Always show compact Stackup & Copper Planes card in Inspector
+        (let (w _d2) (ui_divider_h (inout (field app ctx))))
+        (let (w _sh) (ui_text_styled (inout (field app ctx)) "STACKUP & PLANES" 0x34D399FF 8))
+        (for (li 0..nlayers)
+          (let (w ls) (dbuf_get (field (field app proj) stackup) li))
+          (dbuf_clear (field app tmp))
+          (buf_push_str (inout (field app tmp)) "L")
+          (buf_push_u32 (inout (field app tmp)) (add32 li 1))
+          (buf_push_str (inout (field app tmp)) " ")
+          (proj_span_push (read (field app proj)) (get ls name) (inout (field app tmp)))
+          (buf_push_str (inout (field app tmp)) " ")
+          (buf_push_str (inout (field app tmp)) (layer_kind_str (get ls kind)))
+          (if (gt32 (get (get ls assigned_net) len) 0)
+            (then
+              (buf_push_str (inout (field app tmp)) ":")
+              (proj_span_push (read (field app proj)) (get ls assigned_net) (inout (field app tmp)))))
+          (let (w _li) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) (fragua_layer_color (read (field app proj)) li) 8)))
+        (dbuf_clear (field app tmp))
+        (buf_push_str (inout (field app tmp)) "Pours: ")
+        (buf_push_u32 (inout (field app tmp)) (dbuf_len (field (field app proj) pours)))
+        (buf_push_str (inout (field app tmp)) " (4-spoke)  Stitch: ")
+        (buf_push_u32 (inout (field app tmp)) (fragua_ui_count_stitch (read (field app proj))))
+        (let (w _ps) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0x94A3B8FF 8))
+        (let (w z0_top) (si_layer_z0 (read (field app proj)) 0 (nm_to_mm (get (field (field app proj) rules) default_trace_w_nm))))
+        (dbuf_clear (field app tmp))
+        (buf_push_str (inout (field app tmp)) "F.Cu Z0: ")
+        (buf_push_nm_mm (inout (field app tmp)) (mm_to_nm z0_top) 1)
+        (buf_push_str (inout (field app tmp)) " ohm (")
+        (proj_span_push (read (field app proj)) (get (field app proj) fab_preset) (inout (field app tmp)))
+        (dbuf_push (field app tmp) ')')
+        (let (w _z0) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0xCBD5E1FF 8)))
       (else
-        ; DRC Checks table view
-        (let (w drow0) (ui_style_row 6 0))
-        (let (w _drw) (ui_begin_row (inout (field app ctx)) drow0))
-        (dbuf_clear (field app tmp))
-        (buf_push_u32 (inout (field app tmp)) (get (field app proj) drc_errors))
-        (buf_push_str (inout (field app tmp)) " ERR")
-        (var ebg U32 0x166534FF)
-        (if (gt32 (get (field app proj) drc_errors) 0) (then (assign ebg 0x991B1BFF)))
-        (let (w _eb) (ui_badge_buf (inout (field app ctx)) (read (field app tmp)) ebg 0xFFFFFFFF))
-        (dbuf_clear (field app tmp))
-        (buf_push_u32 (inout (field app tmp)) (get (field app proj) drc_warnings))
-        (buf_push_str (inout (field app tmp)) " WARN")
-        (let (w _wb) (ui_badge_buf (inout (field app ctx)) (read (field app tmp)) 0x854D0EFF 0xFEF08AFF))
-        (ui_end (inout (field app ctx)))
-
-        (let (w _dhdr) (ui_begin_table_header (inout (field app ctx)) (ui_id "drc_hdr")))
-        (let (w _dh1) (ui_text_styled (inout (field app ctx)) "FINDING" 0x94A3B8FF 8))
-        (ui_end (inout (field app ctx)))
-
-        (let (w _dsc) (ui_begin_scroll (inout (field app ctx)) (ui_id "drc_scroll") sc3))
-        (let (w nd) (dbuf_len (field (field app proj) drc_items)))
-        (if (eq32 nd 0)
-          (then (let (w _okt) (ui_text_styled (inout (field app ctx)) "All DRC & ERC checks passed!" 0x4ADE80FF 8)))
+        (if (eq32 (get app right_tab) 1)
+          (then
+            ; DRC / ERC clickable findings table
+            (let (w _thdr) (ui_begin_table_header (inout (field app ctx)) (ui_id "drc_hdr")))
+            (let (w _h1) (ui_text_styled (inout (field app ctx)) "SEV  FINDING (click to zoom)" 0x94A3B8FF 8))
+            (ui_end (inout (field app ctx)))
+            (let (w _dsc) (ui_begin_scroll (inout (field app ctx)) (ui_id "drc_scroll") sc3))
+            (let (w nd) (dbuf_len (field (field app proj) drc_items)))
+            (if (eq32 nd 0)
+              (then (let (w _ok) (ui_badge (inout (field app ctx)) "DRC & ERC CLEAN" 0x166534FF 0x86EFACFF)))
+              (else
+                (for (di 0..nd)
+                  (let (w it) (dbuf_get (field (field app proj) drc_items) di))
+                  (if (ui_begin_table_row (inout (field app ctx)) (ui_id_index (ui_id "drc_") di) (eq32 di (get app sel_drc)) (eq32 (and32 di 1) 1))
+                    (then
+                      (set! app sel_drc di)
+                      (set! app active_view 0)
+                      (let (w bh_mm) (nm_to_mm (get (field app proj) outline_h_nm)))
+                      (let (w z F64) 16.0)
+                      (let (w px) (subf64 (divf64 (cast F64 cw) 2.0) (mulf64 (nm_to_mm (get it x_nm)) z)))
+                      (let (w py) (subf64 (divf64 (cast F64 ch) 2.0) (mulf64 (subf64 bh_mm (nm_to_mm (get it y_nm))) z)))
+                      (set! app cam (UiCanvasCamera px py z))))
+                  (if (eq32 (get it severity) SEV_ERROR)
+                    (then (let (w _sb) (ui_badge (inout (field app ctx)) "E" 0x991B1BFF 0xFFFFFFFF)))
+                    (else (let (w _sb) (ui_badge (inout (field app ctx)) "W" 0x854D0EFF 0xFEF08AFF))))
+                  (dbuf_clear (field app tmp))
+                  (proj_span_push (read (field app proj)) (get it msg) (inout (field app tmp)))
+                  (let (w _dm) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0xE2E8F0FF 8))
+                  (ui_end (inout (field app ctx))))))
+            (ui_end (inout (field app ctx))))
           (else
-            (for (di 0..nd)
-              (let (w it) (dbuf_get (field (field app proj) drc_items) di))
-              (if (ui_begin_table_row (inout (field app ctx)) (ui_id_index (ui_id "drc_") di) (eq32 di (get app sel_drc)) (eq32 (and32 di 1) 1))
+            ; SI / Impedance Audit tab
+            (let (w _sih) (ui_text_styled (inout (field app ctx)) "IMPEDANCE & SI AUDIT" 0x38BDF8FF 8))
+            (let (w def_w_mm) (nm_to_mm (get (field (field app proj) rules) default_trace_w_nm)))
+            (for (li 0..nlayers)
+              (let (w ls) (dbuf_get (field (field app proj) stackup) li))
+              (if (notb (proj_layer_is_plane (read (field app proj)) li))
                 (then
-                  (set! app sel_drc di)
-                  (set! app active_view 0)
-                  ; Center camera on DRC violation coordinates
-                  (let (w bh_mm) (nm_to_mm (get (field app proj) outline_h_nm)))
-                  (let (w z F64) 16.0)
-                  (let (w px) (subf64 (divf64 (cast F64 cw) 2.0) (mulf64 (nm_to_mm (get it x_nm)) z)))
-                  (let (w py) (subf64 (divf64 (cast F64 ch) 2.0) (mulf64 (subf64 bh_mm (nm_to_mm (get it y_nm))) z)))
-                  (set! app cam (UiCanvasCamera px py z))))
-              (if (eq32 (get it severity) SEV_ERROR)
-                (then (let (w _sb) (ui_badge (inout (field app ctx)) "E" 0x991B1BFF 0xFFFFFFFF)))
-                (else (let (w _sb) (ui_badge (inout (field app ctx)) "W" 0x854D0EFF 0xFEF08AFF))))
+                  (let (w z0) (si_layer_z0 (read (field app proj)) li def_w_mm))
+                  (dbuf_clear (field app tmp))
+                  (proj_span_push (read (field app proj)) (get ls name) (inout (field app tmp)))
+                  (buf_push_str (inout (field app tmp)) " Z0=")
+                  (buf_push_nm_mm (inout (field app tmp)) (mm_to_nm z0) 1)
+                  (buf_push_str (inout (field app tmp)) " ohm")
+                  (let (w _zrow) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) (fragua_layer_color (read (field app proj)) li) 8)))))
+            (let (w _d3) (ui_divider_h (inout (field app ctx))))
+            (let (w _nh2) (ui_text_styled (inout (field app ctx)) "NET LENGTHS & VIAS" 0x94A3B8FF 8))
+            (let (w _ssc) (ui_begin_scroll (inout (field app ctx)) (ui_id "si_scroll") sc3))
+            (let (w nnets) (dbuf_len (field (field app proj) nets)))
+            (for (ni 0..nnets)
+              (let (w nt) (dbuf_get (field (field app proj) nets) ni))
+              (let (w lnm) (si_net_length_nm (read (field app proj)) (get nt name)))
+              (let (w vc) (si_net_via_count (read (field app proj)) (get nt name)))
               (dbuf_clear (field app tmp))
-              (proj_span_push (read (field app proj)) (get it msg) (inout (field app tmp)))
-              (let (w _dm) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0xE2E8F0FF 8))
-              (ui_end (inout (field app ctx))))))
-        (ui_end (inout (field app ctx)))))
+              (proj_span_push (read (field app proj)) (get nt name) (inout (field app tmp)))
+              (buf_push_str (inout (field app tmp)) " ")
+              (buf_push_nm_mm (inout (field app tmp)) lnm 1)
+              (buf_push_str (inout (field app tmp)) "mm v=")
+              (buf_push_u32 (inout (field app tmp)) vc)
+              (let (w _sirow) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0xCBD5E1FF 8)))
+            (ui_end (inout (field app ctx)))))))
     (ui_end (inout (field app ctx)))
     (ui_end (inout (field app ctx)))
 
@@ -839,7 +1222,9 @@
     (buf_push_nm_mm (inout (field app tmp)) (get (field app proj) outline_w_nm) 1)
     (buf_push_str (inout (field app tmp)) "x")
     (buf_push_nm_mm (inout (field app tmp)) (get (field app proj) outline_h_nm) 1)
-    (buf_push_str (inout (field app tmp)) "mm 2L")
+    (buf_push_str (inout (field app tmp)) "mm ")
+    (buf_push_u32 (inout (field app tmp)) nlayers)
+    (dbuf_push (field app tmp) 'L')
     (let (w _s1) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0xCBD5E1FF 8))
 
     (dbuf_clear (field app tmp))
@@ -852,7 +1237,11 @@
     (buf_push_u32 (inout (field app tmp)) (dbuf_len (field (field app proj) traces)))
     (buf_push_str (inout (field app tmp)) " traces  ")
     (buf_push_u32 (inout (field app tmp)) (dbuf_len (field (field app proj) vias)))
-    (buf_push_str (inout (field app tmp)) " vias")
+    (buf_push_str (inout (field app tmp)) " vias (")
+    (buf_push_u32 (inout (field app tmp)) (fragua_ui_count_stitch (read (field app proj))))
+    (buf_push_str (inout (field app tmp)) " stitch)  ")
+    (buf_push_u32 (inout (field app tmp)) (dbuf_len (field (field app proj) pours)))
+    (buf_push_str (inout (field app tmp)) " pours")
     (let (w _s2) (fragua_text_styled_buf (inout (field app ctx)) (read (field app tmp)) 0x94A3B8FF 8))
 
     (if (eq32 (add32 (get (field app proj) drc_errors) (get (field app proj) erc_errors)) 0)

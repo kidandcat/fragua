@@ -1,7 +1,8 @@
-; Fragua deterministic auto-placer and 2-layer A* grid autorouter.
-; Features: Prim MST multi-pin decomposition, clearance-inflated obstacle maps,
-; F.Cu/B.Cu layer switching with plated vias, collinear segment merging, and
-; deterministic rip-up-and-retry ordering. 100% pure Kernite, 0 leaks.
+; Fragua 2.0 deterministic auto-placer, N-layer 8-direction octilinear (45-deg)
+; A* grid autorouter, and copper-plane thermal/stitching via generator.
+; Supports 2, 4, and N copper layers, dedicated power/GND planes, keepouts,
+; exposed thermal pad via arrays, Prim MST, 45-deg chamfering, and RR&R.
+; 100% pure Kernite, 0 leaks.
 
 (import "model.kn")
 (import "drc.kn")
@@ -13,7 +14,8 @@
   (nets_total U32)
   (nets_routed U32)
   (traces_added U32)
-  (vias_added U32))
+  (vias_added U32)
+  (stitch_vias_added U32))
 
 (struct HeapItem
   (f_cost U32)
@@ -80,8 +82,6 @@
 
 ; ---- Deterministic Auto-Placer ----------------------------------------------
 
-; Legalizes unpinned footprints on a 1.0 mm grid with generous courtyard margins
-; so no two component bodies overlap and all parts stay inside the board outline.
 (fn placer_auto_place (params (inout p Project)) (ret U32)
   (body
     (let (w nfp) (dbuf_len (field p footprints)))
@@ -117,9 +117,9 @@
           (assign moved (add32 moved 1)))))
     (return moved)))
 
-; ---- Obstacle Grid Marking Helpers ------------------------------------------
+; ---- N-Layer Obstacle Grid Marking Helpers ----------------------------------
 
-(fn mark_rect_blocked (params (inout grid (DynBuf U8)) (w gw U32) (w gh U32) (w min_x I64) (w min_y I64) (w max_x I64) (w max_y I64) (w val U8)) (ret Unit)
+(fn mark_rect_blocked_off (params (inout grid (DynBuf U8)) (w base U32) (w gw U32) (w gh U32) (w min_x I64) (w min_y I64) (w max_x I64) (w max_y I64) (w val U8)) (ret Unit)
   (body
     (var gx0 I64 (divi64 (addi64 min_x (subi64 GRID_STEP_NM 1)) GRID_STEP_NM))
     (var gy0 I64 (divi64 (addi64 min_y (subi64 GRID_STEP_NM 1)) GRID_STEP_NM))
@@ -135,12 +135,12 @@
     (while (lei64 gy gy1)
       (var gx I64 gx0)
       (while (lei64 gx gx1)
-        (let (w idx) (add32 (mul32 (cast U32 gy) gw) (cast U32 gx)))
+        (let (w idx) (add32 base (add32 (mul32 (cast U32 gy) gw) (cast U32 gx))))
         (dbuf_set grid idx val)
         (assign gx (addi64 gx 1)))
       (assign gy (addi64 gy 1)))))
 
-(fn mark_circle_blocked (params (inout grid (DynBuf U8)) (w gw U32) (w gh U32) (w cx I64) (w cy I64) (w rad_nm I64) (w val U8)) (ret Unit)
+(fn mark_circle_blocked_off (params (inout grid (DynBuf U8)) (w base U32) (w gw U32) (w gh U32) (w cx I64) (w cy I64) (w rad_nm I64) (w val U8)) (ret Unit)
   (body
     (var gx0 I64 (divi64 (subi64 cx rad_nm) GRID_STEP_NM))
     (var gy0 I64 (divi64 (subi64 cy rad_nm) GRID_STEP_NM))
@@ -161,12 +161,12 @@
         (let (w px_mm) (nm_to_mm (muli64 gx GRID_STEP_NM)))
         (if (lef64 (dist_pt_pt_mm px_mm py_mm cx_mm cy_mm) r_mm)
           (then
-            (let (w idx) (add32 (mul32 (cast U32 gy) gw) (cast U32 gx)))
+            (let (w idx) (add32 base (add32 (mul32 (cast U32 gy) gw) (cast U32 gx))))
             (dbuf_set grid idx val)))
         (assign gx (addi64 gx 1)))
       (assign gy (addi64 gy 1)))))
 
-(fn mark_seg_blocked (params (inout grid (DynBuf U8)) (w gw U32) (w gh U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w rad_nm I64) (w val U8)) (ret Unit)
+(fn mark_seg_blocked_off (params (inout grid (DynBuf U8)) (w base U32) (w gw U32) (w gh U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w rad_nm I64) (w val U8)) (ret Unit)
   (body
     (let (w min_x) (subi64 (i64_min x1 x2) rad_nm))
     (let (w min_y) (subi64 (i64_min y1 y2) rad_nm))
@@ -193,25 +193,35 @@
         (let (w px_mm) (nm_to_mm (muli64 gx GRID_STEP_NM)))
         (if (lef64 (dist_pt_seg_mm px_mm py_mm ax1 ay1 ax2 ay2) r_mm)
           (then
-            (let (w idx) (add32 (mul32 (cast U32 gy) gw) (cast U32 gx)))
+            (let (w idx) (add32 base (add32 (mul32 (cast U32 gy) gw) (cast U32 gx))))
             (dbuf_set grid idx val)))
         (assign gx (addi64 gx 1)))
       (assign gy (addi64 gy 1)))))
 
-; Builds obstacle maps for routing a single net `net_sp` with trace width `tw_nm`.
-(fn router_build_obstacles (params (read p Project) (w net_sp StrSpan) (w tw_nm I64) (w gw U32) (w gh U32) (inout obs_f (DynBuf U8)) (inout obs_b (DynBuf U8)) (inout obs_v (DynBuf U8))) (ret Unit)
+; Builds N-layer obstacle maps (`obs_all`: nlayers * gw * gh, `obs_v`: gw * gh).
+(fn router_build_obstacles (params (read p Project) (w net_sp StrSpan) (w tw_nm I64) (w nlayers U32) (w gw U32) (w gh U32) (inout obs_all (DynBuf U8)) (inout obs_v (DynBuf U8))) (ret Unit)
   (body
-    (let (w cells) (mul32 gw gh))
-    (for (i 0..cells)
-      (dbuf_set obs_f i 0)
-      (dbuf_set obs_b i 0)
-      (dbuf_set obs_v i 0))
+    (let (w plane) (mul32 gw gh))
+    (let (w total) (mul32 nlayers plane))
+    (for (i 0..total) (dbuf_set obs_all i 0))
+    (for (i 0..plane) (dbuf_set obs_v i 0))
+
+    ; Block dedicated internal plane/power layers for foreign signal routing
+    (for (l 0..nlayers)
+      (if (proj_layer_is_plane (read p) l)
+        (then
+          (let (w ls) (dbuf_get (field p stackup) l))
+          (if (notb (andb (gt32 (get (get ls assigned_net) len) 0) (proj_span_eq (read p) (get ls assigned_net) net_sp)))
+            (then
+              (let (w base) (mul32 l plane))
+              (for (c 0..plane) (dbuf_set obs_all (add32 base c) 1)))))))
 
     (let (w rules) (get p rules))
     (let (w cl_nm) (get rules min_clearance_nm))
     (let (w edge_nm) (get rules edge_clearance_nm))
     (let (w hw_nm) (divi64 tw_nm 2))
     (let (w vr_nm) (divi64 (get rules default_via_diam_nm) 2))
+    (let (w hh_nm) (addi64 (get rules min_hole_to_hole_nm) (get rules default_via_drill_nm)))
     (let (w safe_tr) (addi64 (addi64 cl_nm hw_nm) 40000))
     (let (w safe_via) (addi64 (addi64 cl_nm vr_nm) 40000))
     (let (w ow) (get p outline_w_nm))
@@ -228,38 +238,50 @@
         (if (orb (orb (lti64 x_nm edge_tr) (lti64 y_nm edge_tr))
             (orb (gti64 x_nm (subi64 ow edge_tr)) (gti64 y_nm (subi64 oh edge_tr))))
           (then
-            (dbuf_set obs_f idx 1)
-            (dbuf_set obs_b idx 1)))
+            (for (l 0..nlayers) (dbuf_set obs_all (add32 (mul32 l plane) idx) 1))))
         (if (orb (orb (lti64 x_nm edge_via) (lti64 y_nm edge_via))
             (orb (gti64 x_nm (subi64 ow edge_via)) (gti64 y_nm (subi64 oh edge_via))))
           (then (dbuf_set obs_v idx 1)))))
 
-    ; 2. NPTH mounting holes
+    ; 2. Copper Keepouts
+    (let (w nko) (dbuf_len (field p keepouts)))
+    (for (ki 0..nko)
+      (let (w ko) (dbuf_get (field p keepouts) ki))
+      (if (get ko no_copper)
+        (then
+          (for (l 0..nlayers)
+            (mark_rect_blocked_off (inout obs_all) (mul32 l plane) gw gh (subi64 (get ko min_x) hw_nm) (subi64 (get ko min_y) hw_nm) (addi64 (get ko max_x) hw_nm) (addi64 (get ko max_y) hw_nm) 1))
+          (mark_rect_blocked_off (inout obs_v) 0 gw gh (subi64 (get ko min_x) vr_nm) (subi64 (get ko min_y) vr_nm) (addi64 (get ko max_x) vr_nm) (addi64 (get ko max_y) vr_nm) 1))))
+
+    ; 3. NPTH mounting holes
     (let (w nho) (dbuf_len (field p holes)))
     (for (hi 0..nho)
       (let (w h) (dbuf_get (field p holes) hi))
       (let (w hrad) (addi64 (divi64 (get h diam_nm) 2) (get h keepout_nm)))
-      (mark_circle_blocked (inout obs_f) gw gh (get h x_nm) (get h y_nm) (addi64 hrad hw_nm) 1)
-      (mark_circle_blocked (inout obs_b) gw gh (get h x_nm) (get h y_nm) (addi64 hrad hw_nm) 1)
-      (mark_circle_blocked (inout obs_v) gw gh (get h x_nm) (get h y_nm) (addi64 hrad vr_nm) 1))
+      (for (l 0..nlayers)
+        (mark_circle_blocked_off (inout obs_all) (mul32 l plane) gw gh (get h x_nm) (get h y_nm) (addi64 hrad hw_nm) 1))
+      (mark_circle_blocked_off (inout obs_v) 0 gw gh (get h x_nm) (get h y_nm) (addi64 hrad vr_nm) 1))
 
-    ; 3. Other-net pads
+    ; 4. Other-net pads (and hole-to-hole around drilled pads)
     (let (w npads) (dbuf_len (field p pads)))
     (for (i 0..npads)
       (let (w pd) (dbuf_get (field p pads) i))
+      (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
       (let (w same_n) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) net_sp)))
+      (if (gti64 (get pd drill_nm) 0)
+        (then
+          (let (w pc) (pad_world_center fp pd))
+          (let (w dr_rad) (addi64 (divi64 (get pd drill_nm) 2) (addi64 (divi64 (get rules default_via_drill_nm) 2) (get rules min_hole_to_hole_nm))))
+          (mark_circle_blocked_off (inout obs_v) 0 gw gh (get pc x) (get pc y) dr_rad 1)))
       (if (notb same_n)
         (then
-          (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
           (let (w r) (pad_world_rect fp pd))
-          (if (pad_occupies_layer pd LAYER_FCU)
-            (then (mark_rect_blocked (inout obs_f) gw gh (subi64 (get r min_x) safe_tr) (subi64 (get r min_y) safe_tr) (addi64 (get r max_x) safe_tr) (addi64 (get r max_y) safe_tr) 1)))
-          (if (pad_occupies_layer pd LAYER_BCU)
-            (then (mark_rect_blocked (inout obs_b) gw gh (subi64 (get r min_x) safe_tr) (subi64 (get r min_y) safe_tr) (addi64 (get r max_x) safe_tr) (addi64 (get r max_y) safe_tr) 1)))
-          ; Vias span all layers so keep clear of every other-net pad
-          (mark_rect_blocked (inout obs_v) gw gh (subi64 (get r min_x) safe_via) (subi64 (get r min_y) safe_via) (addi64 (get r max_x) safe_via) (addi64 (get r max_y) safe_via) 1))))
+          (for (l 0..nlayers)
+            (if (pad_occupies_layer (read p) pd l)
+              (then (mark_rect_blocked_off (inout obs_all) (mul32 l plane) gw gh (subi64 (get r min_x) safe_tr) (subi64 (get r min_y) safe_tr) (addi64 (get r max_x) safe_tr) (addi64 (get r max_y) safe_tr) 1))))
+          (mark_rect_blocked_off (inout obs_v) 0 gw gh (subi64 (get r min_x) safe_via) (subi64 (get r min_y) safe_via) (addi64 (get r max_x) safe_via) (addi64 (get r max_y) safe_via) 1))))
 
-    ; 4. Other-net committed traces
+    ; 5. Other-net committed traces
     (let (w ntr) (dbuf_len (field p traces)))
     (for (i 0..ntr)
       (let (w tr) (dbuf_get (field p traces) i))
@@ -268,23 +290,23 @@
           (let (w tr_hw) (divi64 (get tr width_nm) 2))
           (let (w rad_t) (addi64 safe_tr tr_hw))
           (let (w rad_v) (addi64 safe_via tr_hw))
-          (if (eq32 (get tr layer) LAYER_FCU)
-            (then (mark_seg_blocked (inout obs_f) gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_t 1))
-            (else (mark_seg_blocked (inout obs_b) gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_t 1)))
-          (mark_seg_blocked (inout obs_v) gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_v 1))))
+          (if (lt32 (get tr layer) nlayers)
+            (then (mark_seg_blocked_off (inout obs_all) (mul32 (get tr layer) plane) gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_t 1)))
+          (mark_seg_blocked_off (inout obs_v) 0 gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_v 1))))
 
-    ; 5. Other-net committed vias
+    ; 6. Committed vias (hole-to-hole for ALL vias; copper clearance for other-net vias)
     (let (w nvi) (dbuf_len (field p vias)))
     (for (i 0..nvi)
       (let (w v) (dbuf_get (field p vias) i))
+      (mark_circle_blocked_off (inout obs_v) 0 gw gh (get v x_nm) (get v y_nm) (addi64 hh_nm 40000) 1)
       (if (notb (proj_span_eq (read p) (get v net) net_sp))
         (then
           (let (w ovr) (divi64 (get v diam_nm) 2))
-          (mark_circle_blocked (inout obs_f) gw gh (get v x_nm) (get v y_nm) (addi64 safe_tr ovr) 1)
-          (mark_circle_blocked (inout obs_b) gw gh (get v x_nm) (get v y_nm) (addi64 safe_tr ovr) 1)
-          (mark_circle_blocked (inout obs_v) gw gh (get v x_nm) (get v y_nm) (addi64 safe_via ovr) 1))))))
+          (for (l 0..nlayers)
+            (mark_circle_blocked_off (inout obs_all) (mul32 l plane) gw gh (get v x_nm) (get v y_nm) (addi64 safe_tr ovr) 1))
+          (mark_circle_blocked_off (inout obs_v) 0 gw gh (get v x_nm) (get v y_nm) (addi64 safe_via ovr) 1))))))
 
-; ---- 2-Layer 8-Direction Octilinear (45-deg) A* Point-to-Point Router -----
+; ---- N-Layer 8-Direction Octilinear (45-deg) A* Router ----------------------
 
 (struct GridPt
   (layer U32)
@@ -303,16 +325,12 @@
         (assign mx dx)))
     (return (add32 (mul32 mn 141) (mul32 (sub32 mx mn) 100)))))
 
-(fn obs_is_blocked (params (w layer U32) (w cell U32) (read obs_f (DynBuf U8)) (read obs_b (DynBuf U8))) (ret Bool)
+(fn obs_layer_blocked (params (w layer U32) (w cell U32) (w plane U32) (read obs_all (DynBuf U8))) (ret Bool)
   (body
-    (if (eq32 layer LAYER_FCU)
-      (then (return (ne8 (dbuf_get obs_f cell) 0)))
-      (else (return (ne8 (dbuf_get obs_b cell) 0))))))
+    (return (ne8 (dbuf_get obs_all (add32 (mul32 layer plane) cell)) 0))))
 
-; Post-A* 45-degree corner chamfer pass: replaces any remaining 90-degree unit
-; corner (a -> b -> c) with a direct 45-degree diagonal (a -> c) when all 4
-; corners of the unit square are obstacle-free on that layer.
-(fn router_chamfer_path (params (read src (DynBuf GridPt)) (inout dst (DynBuf GridPt)) (w gw U32) (read obs_f (DynBuf U8)) (read obs_b (DynBuf U8))) (ret Unit)
+; Post-A* 45-degree corner chamfer pass on any remaining 90-degree unit corner.
+(fn router_chamfer_path (params (read src (DynBuf GridPt)) (inout dst (DynBuf GridPt)) (w gw U32) (w plane U32) (read obs_all (DynBuf U8))) (ret Unit)
   (body
     (dbuf_clear dst)
     (let (w n) (dbuf_len src))
@@ -336,10 +354,8 @@
           (let (w len1) (addi32 (muli32 dx1 dx1) (muli32 dy1 dy1)))
           (let (w len2) (addi32 (muli32 dx2 dx2) (muli32 dy2 dy2)))
           (let (w dot) (addi32 (muli32 dx1 dx2) (muli32 dy1 dy2)))
-          ; Exact 90-degree orthogonal corner (unit + unit, dot == 0)
           (if (andb (eqi32 len1 1) (andb (eqi32 len2 1) (eqi32 dot 0)))
             (then
-              ; Opposite corner d = a + (c - b)
               (let (w dx_u) (cast U32 (addi32 (cast I32 (get a gx)) dx2)))
               (let (w dy_u) (cast U32 (addi32 (cast I32 (get a gy)) dy2)))
               (let (w lay) (get a layer))
@@ -347,19 +363,17 @@
               (let (w cell_b) (add32 (mul32 (get b gy) gw) (get b gx)))
               (let (w cell_c) (add32 (mul32 (get c gy) gw) (get c gx)))
               (let (w cell_d) (add32 (mul32 dy_u gw) dx_u))
-              (if (andb (andb (notb (obs_is_blocked lay cell_a (read obs_f) (read obs_b)))
-                    (notb (obs_is_blocked lay cell_b (read obs_f) (read obs_b))))
-                  (andb (notb (obs_is_blocked lay cell_c (read obs_f) (read obs_b)))
-                    (notb (obs_is_blocked lay cell_d (read obs_f) (read obs_b)))))
+              (if (andb (andb (notb (obs_layer_blocked lay cell_a plane (read obs_all)))
+                    (notb (obs_layer_blocked lay cell_b plane (read obs_all))))
+                  (andb (notb (obs_layer_blocked lay cell_c plane (read obs_all)))
+                    (notb (obs_layer_blocked lay cell_d plane (read obs_all)))))
                 (then (assign skip_b true)))))))
       (if (notb skip_b)
         (then (dbuf_push dst b)))
       (assign i (add32 i 1)))
     (dbuf_push dst (dbuf_get src (sub32 n 1)))))
 
-; Routes one connection between pad A and pad B on the 2-layer octilinear (45-deg) grid.
-; Appends merged traces (orthogonal & 45-deg) and layer-transition vias to `p`.
-(fn router_astar_pair (params (inout p Project) (w net_sp StrSpan) (w tw_nm I64) (w pad_a_idx U32) (w pad_b_idx U32) (w gw U32) (w gh U32) (read obs_f (DynBuf U8)) (read obs_b (DynBuf U8)) (read obs_v (DynBuf U8))) (ret Bool)
+(fn router_astar_pair (params (inout p Project) (w net_sp StrSpan) (w tw_nm I64) (w pad_a_idx U32) (w pad_b_idx U32) (w nlayers U32) (w gw U32) (w gh U32) (read obs_all (DynBuf U8)) (read obs_v (DynBuf U8))) (ret Bool)
   (body
     (let (w pa) (dbuf_get (field p pads) pad_a_idx))
     (let (w fa) (dbuf_get (field p footprints) (get pa fp_idx)))
@@ -374,7 +388,7 @@
     (let (w ty) (nm_to_grid (get cb y) gh))
 
     (let (w plane) (mul32 gw gh))
-    (let (w total_nodes) (mul32 plane 2))
+    (let (w total_nodes) (mul32 nlayers plane))
     (let (1 gcost) (dbuf_new U32 total_nodes))
     (let (1 parent) (dbuf_new U32 total_nodes))
     (let (1 closed) (dbuf_new U8 total_nodes))
@@ -389,20 +403,14 @@
     (let (w s_cell) (add32 (mul32 sy gw) sx))
     (let (w t_cell) (add32 (mul32 ty gw) tx))
 
-    ; Seed start node(s) on the layer(s) occupied by pad A
     (let (w h0) (octile_h sx sy tx ty))
-    (if (pad_occupies_layer pa LAYER_FCU)
-      (then
-        (dbuf_set gcost s_cell 0)
-        (heap_push (inout open) (HeapItem h0 s_cell))))
-    (if (pad_occupies_layer pa LAYER_BCU)
-      (then
-        (let (w sb_node) (add32 plane s_cell))
-        (dbuf_set gcost sb_node 0)
-        (heap_push (inout open) (HeapItem h0 sb_node))))
+    (for (l 0..nlayers)
+      (if (andb (pad_occupies_layer (read p) pa l) (notb (proj_layer_is_plane (read p) l)))
+        (then
+          (let (w snode) (add32 (mul32 l plane) s_cell))
+          (dbuf_set gcost snode 0)
+          (heap_push (inout open) (HeapItem h0 snode)))))
 
-    (let (w goal_f) (pad_occupies_layer pb LAYER_FCU))
-    (let (w goal_b) (pad_occupies_layer pb LAYER_BCU))
     (var found_node U32 FRAGUA_NONE)
 
     (while (gt32 (dbuf_len open) 0)
@@ -411,25 +419,19 @@
       (if (ne8 (dbuf_get closed u) 0) (then (continue)))
       (dbuf_set closed u 1)
 
-      (var ul U32 LAYER_FCU)
-      (var ucell U32 u)
-      (if (ge32 u plane)
+      (let (w ul) (div32 u plane))
+      (let (w ucell) (mod32 u plane))
+      (if (andb (eq32 ucell t_cell) (pad_occupies_layer (read p) pb ul))
         (then
-          (assign ul LAYER_BCU)
-          (assign ucell (sub32 u plane))))
-      (if (eq32 ucell t_cell)
-        (then
-          (if (orb (andb (eq32 ul LAYER_FCU) goal_f) (andb (eq32 ul LAYER_BCU) goal_b))
-            (then
-              (assign found_node u)
-              (break)))))
+          (assign found_node u)
+          (break)))
 
       (let (w ug) (dbuf_get gcost u))
       (let (w ux) (mod32 ucell gw))
       (let (w uy) (div32 ucell gw))
       (let (w upar) (dbuf_get parent u))
 
-      ; 8 octilinear neighbors: 0..3 cardinal, 4..7 45-degree diagonal
+      ; 8 octilinear neighbors
       (for (dir 0..8)
         (var nx U32 ux)
         (var ny U32 uy)
@@ -472,40 +474,33 @@
         (let (w ncell) (add32 (mul32 ny gw) nx))
         (var blocked Bool false)
         (if (andb (ne32 ncell t_cell) (ne32 ncell s_cell))
-          (then (assign blocked (obs_is_blocked ul ncell (read obs_f) (read obs_b)))))
-        ; For 45-deg moves, all 4 corners of the unit cell must be clear on `ul`:
-        ; guarantees zero diagonal X-crossings and exact >= 0.45mm clearance.
+          (then (assign blocked (obs_layer_blocked ul ncell plane (read obs_all)))))
         (if (andb (notb blocked) is_diag)
           (then
             (let (w flank_a) (add32 (mul32 uy gw) nx))
             (let (w flank_b) (add32 (mul32 ny gw) ux))
-            (if (orb (obs_is_blocked ul flank_a (read obs_f) (read obs_b))
-                (obs_is_blocked ul flank_b (read obs_f) (read obs_b)))
+            (if (orb (obs_layer_blocked ul flank_a plane (read obs_all))
+                (obs_layer_blocked ul flank_b plane (read obs_all)))
               (then (assign blocked true)))
-            (if (andb (notb blocked) (andb (ne32 ucell s_cell) (obs_is_blocked ul ucell (read obs_f) (read obs_b))))
+            (if (andb (notb blocked) (andb (ne32 ucell s_cell) (obs_layer_blocked ul ucell plane (read obs_all))))
               (then (assign blocked true)))))
         (if blocked (then (continue)))
 
         (let (w v) (add32 (mul32 ul plane) ncell))
         (if (ne8 (dbuf_get closed v) 0) (then (continue)))
 
-        ; Octilinear movement cost: 100 cardinal (108 cross-grain), 141 diagonal (sqrt(2))
+        ; Preferred alternating grain per layer: even layers horizontal, odd layers vertical
         (var step_cost U32 100)
         (if is_diag
           (then (assign step_cost 141))
           (else
-            (if (andb (eq32 ul LAYER_FCU) (ge32 dir 2)) (then (assign step_cost 108)))
-            (if (andb (eq32 ul LAYER_BCU) (lt32 dir 2)) (then (assign step_cost 108)))))
+            (if (andb (eq32 (and32 ul 1) 0) (ge32 dir 2)) (then (assign step_cost 108)))
+            (if (andb (eq32 (and32 ul 1) 1) (lt32 dir 2)) (then (assign step_cost 108)))))
 
-        ; Angle-aware bend penalty: straight +0, 45-deg +12, 90-deg +38, 135-deg +90
         (if (ne32 upar FRAGUA_NONE)
           (then
-            (var pcell U32 upar)
-            (var pl U32 LAYER_FCU)
-            (if (ge32 upar plane)
-              (then
-                (assign pl LAYER_BCU)
-                (assign pcell (sub32 upar plane))))
+            (let (w pl) (div32 upar plane))
+            (let (w pcell) (mod32 upar plane))
             (if (eq32 pl ul)
               (then
                 (let (w px) (mod32 pcell gw))
@@ -532,41 +527,35 @@
             (let (w hv) (octile_h nx ny tx ty))
             (heap_push (inout open) (HeapItem (add32 ng hv) v)))))
 
-      ; Layer switch via (only if not via-blocked and target layer cell is free)
+      ; Layer switch via to any other routable copper layer `nl`
       (if (andb (ne32 ucell s_cell) (ne32 ucell t_cell))
         (then
           (if (eq8 (dbuf_get obs_v ucell) 0)
             (then
-              (var nl U32 LAYER_BCU)
-              (if (eq32 ul LAYER_BCU) (then (assign nl LAYER_FCU)))
-              (if (notb (obs_is_blocked nl ucell (read obs_f) (read obs_b)))
-                (then
-                  (let (w v) (add32 (mul32 nl plane) ucell))
-                  (if (eq8 (dbuf_get closed v) 0)
-                    (then
-                      (let (w ng) (add32 ug 450))
-                      (if (lt32 ng (dbuf_get gcost v))
-                        (then
-                          (dbuf_set gcost v ng)
-                          (dbuf_set parent v u)
-                          (let (w hv) (octile_h ux uy tx ty))
-                          (heap_push (inout open) (HeapItem (add32 ng hv) v)))))))))))))
+              (for (nl 0..nlayers)
+                (if (andb (ne32 nl ul) (notb (obs_layer_blocked nl ucell plane (read obs_all))))
+                  (then
+                    (let (w v) (add32 (mul32 nl plane) ucell))
+                    (if (eq8 (dbuf_get closed v) 0)
+                      (then
+                        (let (w ng) (add32 ug 450))
+                        (if (lt32 ng (dbuf_get gcost v))
+                          (then
+                            (dbuf_set gcost v ng)
+                            (dbuf_set parent v u)
+                            (let (w hv) (octile_h ux uy tx ty))
+                            (heap_push (inout open) (HeapItem (add32 ng hv) v))))))))))))))
 
     (if (eq32 found_node FRAGUA_NONE) (then (return false)))
 
-    ; Reconstruct path (goal -> start), reverse into `raw_pts`, then smooth 90-deg corners to 45-deg
     (let (1 rev) (dbuf_new GridPt 128))
     (let (1 raw_pts) (dbuf_new GridPt 128))
     (let (1 pts) (dbuf_new GridPt 128))
     (defer (dbuf_free pts) (dbuf_free raw_pts) (dbuf_free rev))
     (var cur U32 found_node)
     (while (ne32 cur FRAGUA_NONE)
-      (var cl U32 LAYER_FCU)
-      (var cc U32 cur)
-      (if (ge32 cur plane)
-        (then
-          (assign cl LAYER_BCU)
-          (assign cc (sub32 cur plane))))
+      (let (w cl) (div32 cur plane))
+      (let (w cc) (mod32 cur plane))
       (dbuf_push rev (GridPt cl (mod32 cc gw) (div32 cc gw)))
       (assign cur (dbuf_get parent cur)))
     (var ri U32 (dbuf_len rev))
@@ -574,19 +563,17 @@
       (assign ri (sub32 ri 1))
       (dbuf_push raw_pts (dbuf_get rev ri)))
 
-    (router_chamfer_path (read raw_pts) (inout pts) gw (read obs_f) (read obs_b))
+    (router_chamfer_path (read raw_pts) (inout pts) gw plane (read obs_all))
 
     (let (w npts) (dbuf_len pts))
     (if (lt32 npts 1) (then (return false)))
 
-    ; Emit exact stub from pad A center to first grid point (if distinct)
     (let (w p0) (dbuf_get pts 0))
     (let (w gx0) (grid_to_nm (get p0 gx)))
     (let (w gy0) (grid_to_nm (get p0 gy)))
     (if (orb (nei64 (get ca x) gx0) (nei64 (get ca y) gy0))
       (then (proj_add_trace (inout p) (get p0 layer) (get ca x) (get ca y) gx0 gy0 tw_nm net_sp)))
 
-    ; Emit merged collinear trace segments (both orthogonal & 45-deg diagonal) + plated vias
     (let (w rules) (get p rules))
     (var seg_start U32 0)
     (var idx U32 1)
@@ -606,7 +593,6 @@
             (get rules default_via_drill_nm) (get rules default_via_diam_nm) net_sp)
           (assign seg_start idx))
         (else
-          ; General collinearity test for orthogonal & 45-deg vectors: cross == 0 && dot > 0
           (let (w ps) (dbuf_get pts seg_start))
           (let (w dx1) (subi32 (cast I32 (get prev gx)) (cast I32 (get ps gx))))
           (let (w dy1) (subi32 (cast I32 (get prev gy)) (cast I32 (get ps gy))))
@@ -623,7 +609,6 @@
               (assign seg_start (sub32 idx 1))))))
       (assign idx (add32 idx 1)))
 
-    ; Flush final segment
     (let (w ps) (dbuf_get pts seg_start))
     (let (w pe) (dbuf_get pts (sub32 npts 1)))
     (if (orb (ne32 (get ps gx) (get pe gx)) (ne32 (get ps gy) (get pe gy)))
@@ -633,7 +618,6 @@
           (grid_to_nm (get pe gx)) (grid_to_nm (get pe gy))
           tw_nm net_sp)))
 
-    ; Emit exact stub from last grid point to pad B center (if distinct)
     (let (w gxe) (grid_to_nm (get pe gx)))
     (let (w gye) (grid_to_nm (get pe gy)))
     (if (orb (nei64 gxe (get cb x)) (nei64 gye (get cb y)))
@@ -641,12 +625,255 @@
 
     (return true)))
 
-; Routes all pads of a single net using Prim's MST. Returns true if every MST edge routed.
-(fn router_route_single_net (params (inout p Project) (w net_idx U32) (w gw U32) (w gh U32) (inout obs_f (DynBuf U8)) (inout obs_b (DynBuf U8)) (inout obs_v (DynBuf U8))) (ret Bool)
+; ---- Copper Plane / Pour Via Stitching (Pad-local + Thermal Pads + Grid) ----
+
+; Returns true if a candidate via at (vx_nm, vy_nm) for `net_sp` is 100% DRC-safe.
+(fn router_via_site_safe (params (read p Project) (w vx_nm I64) (w vy_nm I64) (w net_sp StrSpan) (w extra_air_mm F64)) (ret Bool)
+  (body
+    (let (w rules) (get p rules))
+    (let (w vr_nm) (divi64 (get rules default_via_diam_nm) 2))
+    (let (w edge) (addi64 (get rules edge_clearance_nm) (addi64 vr_nm 100000)))
+    (if (orb (orb (lti64 vx_nm edge) (lti64 vy_nm edge))
+        (orb (gti64 vx_nm (subi64 (get p outline_w_nm) edge)) (gti64 vy_nm (subi64 (get p outline_h_nm) edge))))
+      (then (return false)))
+
+    (let (w vx) (nm_to_mm vx_nm))
+    (let (w vy) (nm_to_mm vy_nm))
+    (let (w vr) (nm_to_mm vr_nm))
+    (let (w vdr_r) (divf64 (nm_to_mm (get rules default_via_drill_nm)) 2.0))
+    (let (w cl_mm) (addf64 (nm_to_mm (get rules min_clearance_nm)) extra_air_mm))
+    (let (w hh_mm) (addf64 (nm_to_mm (get rules min_hole_to_hole_nm)) 0.05))
+
+    ; Keepouts
+    (let (w nko) (dbuf_len (field p keepouts)))
+    (for (ki 0..nko)
+      (let (w ko) (dbuf_get (field p keepouts) ki))
+      (if (get ko no_copper)
+        (then
+          (let (w kr) (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))
+          (if (ltf64 (dist_pt_rect_mm vx vy kr) (addf64 vr 0.25)) (then (return false))))))
+
+    ; NPTH holes
+    (let (w nho) (dbuf_len (field p holes)))
+    (for (hi 0..nho)
+      (let (w h) (dbuf_get (field p holes) hi))
+      (let (w hr) (addf64 (divf64 (nm_to_mm (get h diam_nm)) 2.0) (nm_to_mm (get h keepout_nm))))
+      (if (ltf64 (dist_pt_pt_mm vx vy (nm_to_mm (get h x_nm)) (nm_to_mm (get h y_nm))) (addf64 hr (addf64 vr 0.1)))
+        (then (return false))))
+
+    ; Existing vias (hole-to-hole + clearance)
+    (let (w nvi) (dbuf_len (field p vias)))
+    (for (i 0..nvi)
+      (let (w v) (dbuf_get (field p vias) i))
+      (let (w d) (dist_pt_pt_mm vx vy (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm))))
+      (if (ltf64 d (addf64 (addf64 vdr_r (divf64 (nm_to_mm (get v drill_nm)) 2.0)) hh_mm))
+        (then (return false)))
+      (if (notb (proj_span_eq (read p) (get v net) net_sp))
+        (then
+          (if (ltf64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get v diam_nm)) 2.0)) cl_mm))
+            (then (return false))))))
+
+    ; Pads (foreign clearance + drilled pad hole-to-hole)
+    (let (w npads) (dbuf_len (field p pads)))
+    (for (i 0..npads)
+      (let (w pd) (dbuf_get (field p pads) i))
+      (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+      (if (gti64 (get pd drill_nm) 0)
+        (then
+          (let (w pc) (pad_world_center fp pd))
+          (let (w d) (dist_pt_pt_mm vx vy (nm_to_mm (get pc x)) (nm_to_mm (get pc y))))
+          (if (ltf64 d (addf64 (addf64 vdr_r (divf64 (nm_to_mm (get pd drill_nm)) 2.0)) hh_mm))
+            (then (return false)))))
+      (let (w same_n) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) net_sp)))
+      (if (notb same_n)
+        (then
+          (let (w r) (pad_world_rect fp pd))
+          (if (ltf64 (dist_pt_rect_mm vx vy r) (addf64 vr cl_mm)) (then (return false))))))
+
+    ; Foreign traces
+    (let (w ntr) (dbuf_len (field p traces)))
+    (for (i 0..ntr)
+      (let (w tr) (dbuf_get (field p traces) i))
+      (if (notb (proj_span_eq (read p) (get tr net) net_sp))
+        (then
+          (let (w d) (dist_pt_seg_mm vx vy (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
+          (if (ltf64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get tr width_nm)) 2.0)) cl_mm))
+            (then (return false))))))
+
+    (return true)))
+
+; Checks if a fanout stub from (x1, y1) to (x2, y2) on `layer` for `net_sp` is DRC-safe.
+(fn router_stub_safe (params (read p Project) (w layer U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w tw_nm I64) (w net_sp StrSpan)) (ret Bool)
+  (body
+    (let (w ax1) (nm_to_mm x1))
+    (let (w ay1) (nm_to_mm y1))
+    (let (w ax2) (nm_to_mm x2))
+    (let (w ay2) (nm_to_mm y2))
+    (let (w hw) (divf64 (nm_to_mm tw_nm) 2.0))
+    (let (w cl_mm) (addf64 (nm_to_mm (get (get p rules) min_clearance_nm)) 0.04))
+
+    (let (w npads) (dbuf_len (field p pads)))
+    (for (i 0..npads)
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (pad_occupies_layer (read p) pd layer)
+        (then
+          (let (w same_n) (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) net_sp)))
+          (if (notb same_n)
+            (then
+              (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+              (let (w r) (pad_world_rect fp pd))
+              (if (ltf64 (dist_seg_rect_mm ax1 ay1 ax2 ay2 r) (addf64 hw cl_mm)) (then (return false))))))))
+
+    (let (w ntr) (dbuf_len (field p traces)))
+    (for (i 0..ntr)
+      (let (w tr) (dbuf_get (field p traces) i))
+      (if (andb (eq32 (get tr layer) layer) (notb (proj_span_eq (read p) (get tr net) net_sp)))
+        (then
+          (let (w d) (dist_seg_seg_mm ax1 ay1 ax2 ay2 (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
+          (if (ltf64 d (addf64 (addf64 hw (divf64 (nm_to_mm (get tr width_nm)) 2.0)) cl_mm)) (then (return false))))))
+
+    (let (w nvi) (dbuf_len (field p vias)))
+    (for (i 0..nvi)
+      (let (w v) (dbuf_get (field p vias) i))
+      (if (notb (proj_span_eq (read p) (get v net) net_sp))
+        (then
+          (let (w d) (dist_pt_seg_mm (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm)) ax1 ay1 ax2 ay2))
+          (if (ltf64 d (addf64 (addf64 hw (divf64 (nm_to_mm (get v diam_nm)) 2.0)) cl_mm)) (then (return false))))))
+    (return true)))
+
+; Stitches SMD pads of poured/plane nets directly into their copper planes
+; (including 2x2 thermal via arrays inside large exposed GND thermal pads EP),
+; and populates a board-wide GND stitching via lattice for pours with stitch_enabled.
+(fn router_stitch_pours (params (inout p Project) (w add_grid_lattice Bool)) (ret U32)
+  (body
+    (let (w npo) (dbuf_len (field p pours)))
+    (if (eq32 npo 0) (then (return 0)))
+    (let (w rules) (get p rules))
+    (let (w vdr) (get rules default_via_drill_nm))
+    (let (w vdi) (get rules default_via_diam_nm))
+    (let (w tw) (get rules default_trace_w_nm))
+    (var added U32 0)
+
+    ; Phase A: Pad-local plane stitching for every SMD pad on a poured net
+    (let (w npads) (dbuf_len (field p pads)))
+    (for (i 0..npads)
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (orb (gti64 (get pd drill_nm) 0) (eq32 (get (get pd net) len) 0)) (then (continue)))
+      (let (w net_sp) (get pd net))
+      (if (notb (proj_net_has_pour (read p) net_sp)) (then (continue)))
+      (let (w pad_l) (proj_resolve_layer (read p) (get pd layer)))
+      ; Check if already poured on the SAME layer AND no other-layer pour needs tying
+      (var same_pour Bool false)
+      (var other_pour Bool false)
+      (for (pi 0..npo)
+        (let (w po) (dbuf_get (field p pours) pi))
+        (if (proj_span_eq (read p) (get po net) net_sp)
+          (then
+            (if (eq32 (get po layer) pad_l) (then (assign same_pour true)) (else (assign other_pour true))))))
+      (if (andb same_pour (notb other_pour)) (then (continue)))
+
+      (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+      (let (w pc) (pad_world_center fp pd))
+
+      ; Large exposed thermal pad (e.g. U2.EP 4.4x4.4mm or QFN EP >= 2.0mm): place thermal via array inside pad!
+      (if (andb (gei64 (get pd w_nm) 2000000) (gei64 (get pd h_nm) 2000000))
+        (then
+          (if (andb (gei64 (get pd w_nm) 3600000) (gei64 (get pd h_nm) 3600000))
+            (then
+              ; 2x2 thermal via array inside large EP pad (2.0 mm pitch)
+              (for (xi 0..2)
+                (for (yi 0..2)
+                  (let (w vx) (addi64 (get pc x) (subi64 (muli64 (cast I64 xi) 2000000) 1000000)))
+                  (let (w vy) (addi64 (get pc y) (subi64 (muli64 (cast I64 yi) 2000000) 1000000)))
+                  (if (router_via_site_safe (read p) vx vy net_sp 0.04)
+                    (then
+                      (proj_add_stitch_via (inout p) vx vy vdr vdi net_sp)
+                      (assign added (add32 added 1)))))))
+            (else
+              ; Central thermal via inside medium EP pad
+              (if (router_via_site_safe (read p) (get pc x) (get pc y) net_sp 0.04)
+                (then
+                  (proj_add_stitch_via (inout p) (get pc x) (get pc y) vdr vdi net_sp)
+                  (assign added (add32 added 1))))))
+          (continue)))
+
+      ; Skip if a same-net via already exists within 1.6 mm of this SMD pad
+      (var near_v Bool false)
+      (let (w nvi) (dbuf_len (field p vias)))
+      (for (vi 0..nvi)
+        (let (w v) (dbuf_get (field p vias) vi))
+        (if (proj_span_eq (read p) (get v net) net_sp)
+          (then
+            (if (ltf64 (dist_pt_pt_mm (nm_to_mm (get pc x)) (nm_to_mm (get pc y)) (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm))) 1.65)
+              (then (assign near_v true))))))
+      (if near_v (then (continue)))
+
+      ; Search rings of candidate fanout stitch sites (radii 1.0, 1.5, 2.0 mm in 8 octilinear directions)
+      (var placed Bool false)
+      (for (ring 0..3)
+        (if placed (then (break)))
+        (var dist_nm I64 1100000)
+        (if (eq32 ring 1) (then (assign dist_nm 1550000)))
+        (if (eq32 ring 2) (then (assign dist_nm 2100000)))
+        (for (dir 0..8)
+          (var ox I64 0)
+          (var oy I64 0)
+          (if (eq32 dir 0) (then (assign ox dist_nm)))
+          (if (eq32 dir 1) (then (assign ox (subi64 0 dist_nm))))
+          (if (eq32 dir 2) (then (assign oy (subi64 0 dist_nm))))
+          (if (eq32 dir 3) (then (assign oy dist_nm)))
+          (let (w d45) (divi64 (muli64 dist_nm 707) 1000))
+          (if (eq32 dir 4) (then (assign ox d45) (assign oy d45)))
+          (if (eq32 dir 5) (then (assign ox d45) (assign oy (subi64 0 d45))))
+          (if (eq32 dir 6) (then (assign ox (subi64 0 d45)) (assign oy d45)))
+          (if (eq32 dir 7) (then (assign ox (subi64 0 d45)) (assign oy (subi64 0 d45))))
+          (let (w vx) (addi64 (get pc x) ox))
+          (let (w vy) (addi64 (get pc y) oy))
+          (if (andb (router_via_site_safe (read p) vx vy net_sp 0.06)
+              (router_stub_safe (read p) pad_l (get pc x) (get pc y) vx vy tw net_sp))
+            (then
+              (proj_add_trace (inout p) pad_l (get pc x) (get pc y) vx vy tw net_sp)
+              (proj_add_stitch_via (inout p) vx vy vdr vdi net_sp)
+              (assign added (add32 added 1))
+              (assign placed true)
+              (break))))))
+
+    ; Phase B: Board-wide stitching via lattice for pours requesting stitching (e.g. GND)
+    (if add_grid_lattice
+      (then
+        (for (pi 0..npo)
+          (let (w po) (dbuf_get (field p pours) pi))
+          (if (andb (get po stitch_enabled) (gti64 (get po stitch_pitch_nm) 2000000))
+            (then
+              ; Only stitch once per unique net
+              (var dup Bool false)
+              (for (pj 0..pi)
+                (let (w po2) (dbuf_get (field p pours) pj))
+                (if (andb (get po2 stitch_enabled) (proj_span_eq (read p) (get po2 net) (get po net)))
+                  (then (assign dup true))))
+              (if dup (then (continue)))
+              (let (w pitch) (get po stitch_pitch_nm))
+              (var y I64 5000000)
+              (while (lti64 y (subi64 (get p outline_h_nm) 4500000))
+                (var x I64 6000000)
+                (while (lti64 x (subi64 (get p outline_w_nm) 5500000))
+                  ; Require generous clearance (0.65 mm extra air) so lattice vias sit cleanly in open copper
+                  (if (router_via_site_safe (read p) x y (get po net) 0.65)
+                    (then
+                      (proj_add_stitch_via (inout p) x y vdr vdi (get po net))
+                      (assign added (add32 added 1))))
+                  (assign x (addi64 x pitch)))
+                (assign y (addi64 y pitch))))))))
+    (return added)))
+
+; ---- Per-net routing & Full Multilayer Autorouter ---------------------------
+
+(fn router_route_single_net (params (inout p Project) (w net_idx U32) (w nlayers U32) (w gw U32) (w gh U32) (inout obs_all (DynBuf U8)) (inout obs_v (DynBuf U8))) (ret Bool)
   (body
     (let (w nt) (dbuf_get (field p nets) net_idx))
     (let (w net_sp) (get nt name))
-    ; Cap routing trace width to 0.25 mm on 0.50 mm grid so adjacent tracks guarantee >= 0.25 mm air gap
+    (if (drc_net_is_routed (read p) net_idx) (then (return true)))
+
     (var tw_nm I64 (get nt trace_w_nm))
     (if (gti64 tw_nm 250000) (then (assign tw_nm 250000)))
     (if (lti64 tw_nm (get (get p rules) min_trace_w_nm))
@@ -662,10 +889,8 @@
     (let (w k) (dbuf_len pad_ids))
     (if (lt32 k 2) (then (return true)))
 
-    ; Build obstacle map once for this net (same-net traces don't block this net)
-    (router_build_obstacles (read p) net_sp tw_nm gw gh (inout obs_f) (inout obs_b) (inout obs_v))
+    (router_build_obstacles (read p) net_sp tw_nm nlayers gw gh (inout obs_all) (inout obs_v))
 
-    ; Prim's MST over pads of this net
     (let (1 in_tree) (dbuf_new U8 k))
     (defer (dbuf_free in_tree))
     (for (i 0..k) (dbuf_push in_tree 0))
@@ -695,11 +920,10 @@
                       (assign best_u u)
                       (assign best_v v)))))))))
       (dbuf_set in_tree best_v 1)
-      (let (w ok) (router_astar_pair (inout p) net_sp tw_nm (dbuf_get pad_ids best_u) (dbuf_get pad_ids best_v) gw gh (read obs_f) (read obs_b) (read obs_v)))
+      (let (w ok) (router_astar_pair (inout p) net_sp tw_nm (dbuf_get pad_ids best_u) (dbuf_get pad_ids best_v) nlayers gw gh (read obs_all) (read obs_v)))
       (if (notb ok) (then (assign all_ok false))))
     (return all_ok)))
 
-; Computes deterministic bounding-box half-perimeter of a net (for routing order).
 (fn router_net_span_nm (params (read p Project) (w net_idx U32)) (ret I64)
   (body
     (let (w nt) (dbuf_get (field p nets) net_idx))
@@ -723,28 +947,27 @@
     (if (lt32 cnt 2) (then (return 0)))
     (return (addi64 (subi64 max_x min_x) (subi64 max_y min_y)))))
 
-; Runs deterministic 2-layer autorouting on all nets with automatic rip-up & retry.
+; Runs deterministic N-layer 45-deg autorouting + plane stitching + board GND stitch lattice.
 (fn router_auto_route (params (inout p Project)) (ret RouteStats)
   (body
     (let (w nnets) (dbuf_len (field p nets)))
-    (if (eq32 nnets 0) (then (return (RouteStats 0 0 0 0))))
+    (if (eq32 nnets 0) (then (return (RouteStats 0 0 0 0 0))))
+    (let (w nlayers) (proj_copper_count (read p)))
     (let (w gw) (add32 (cast U32 (divi64 (get p outline_w_nm) GRID_STEP_NM)) 1))
     (let (w gh) (add32 (cast U32 (divi64 (get p outline_h_nm) GRID_STEP_NM)) 1))
-    (let (w cells) (mul32 gw gh))
+    (let (w plane) (mul32 gw gh))
+    (let (w total_obs) (mul32 nlayers plane))
 
-    (let (1 obs_f) (dbuf_new U8 cells))
-    (let (1 obs_b) (dbuf_new U8 cells))
-    (let (1 obs_v) (dbuf_new U8 cells))
+    (let (1 obs_all) (dbuf_new U8 total_obs))
+    (let (1 obs_v) (dbuf_new U8 plane))
     (let (1 order) (dbuf_new U32 nnets))
     (let (1 spans) (dbuf_new I64 nnets))
     (let (1 failed) (dbuf_new U32 nnets))
-    (defer (dbuf_free failed) (dbuf_free spans) (dbuf_free order) (dbuf_free obs_v) (dbuf_free obs_b) (dbuf_free obs_f))
+    (defer (dbuf_free failed) (dbuf_free spans) (dbuf_free order) (dbuf_free obs_v) (dbuf_free obs_all))
 
-    (buf_push_repeat (inout obs_f) 0 cells)
-    (buf_push_repeat (inout obs_b) 0 cells)
-    (buf_push_repeat (inout obs_v) 0 cells)
+    (buf_push_repeat (inout obs_all) 0 total_obs)
+    (buf_push_repeat (inout obs_v) 0 plane)
 
-    ; Sort nets by shortest span first (deterministic insertion sort)
     (for (i 0..nnets)
       (dbuf_push order i)
       (dbuf_push spans (router_net_span_nm (read p) i)))
@@ -760,16 +983,29 @@
             (assign j (sub32 j 1)))
           (else (break)))))
 
-    ; Up to 3 deterministic rip-up-and-retry passes (failed nets promoted to front)
+    (var stitch_cnt U32 0)
     (for (_pass 0..3)
       (proj_clear_routing (inout p))
       (dbuf_clear failed)
+      ; 1. Route non-poured signal nets first via N-layer 45-deg A*
       (for (oi 0..nnets)
         (let (w ni) (dbuf_get order oi))
-        (let (w ok) (router_route_single_net (inout p) ni gw gh (inout obs_f) (inout obs_b) (inout obs_v)))
-        (if (notb ok) (then (dbuf_push failed ni))))
+        (let (w nt) (dbuf_get (field p nets) ni))
+        (if (notb (proj_net_has_pour (read p) (get nt name)))
+          (then
+            (let (w ok) (router_route_single_net (inout p) ni nlayers gw gh (inout obs_all) (inout obs_v)))
+            (if (notb ok) (then (dbuf_push failed ni))))))
+      ; 2. Drop pad-local plane stitching vias & thermal pad via arrays for poured nets
+      (assign stitch_cnt (router_stitch_pours (inout p) false))
+      ; 3. Finish any poured net that still has an isolated pad via A*
+      (for (oi 0..nnets)
+        (let (w ni) (dbuf_get order oi))
+        (if (notb (drc_net_is_routed (read p) ni))
+          (then
+            (let (w ok) (router_route_single_net (inout p) ni nlayers gw gh (inout obs_all) (inout obs_v)))
+            (if (notb ok) (then (dbuf_push failed ni))))))
       (if (eq32 (dbuf_len failed) 0) (then (break)))
-      ; Promote failed nets to front of order for next pass
+      ; Promote failed nets for next RR&R pass
       (let (1 next_ord) (dbuf_new U32 nnets))
       (let (w nf) (dbuf_len failed))
       (for (fi 0..nf) (dbuf_push next_ord (dbuf_get failed fi)))
@@ -782,5 +1018,8 @@
       (for (oi 0..nnets) (dbuf_set order oi (dbuf_get next_ord oi)))
       (dbuf_free next_ord))
 
+    ; 4. Add board-wide GND/pour stitching via lattice cleanly in open copper
+    (assign stitch_cnt (add32 stitch_cnt (router_stitch_pours (inout p) true)))
+
     (let (w routed) (drc_count_routed_nets (read p)))
-    (return (RouteStats nnets routed (dbuf_len (field p traces)) (dbuf_len (field p vias))))))
+    (return (RouteStats nnets routed (dbuf_len (field p traces)) (dbuf_len (field p vias)) stitch_cnt))))
