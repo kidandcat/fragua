@@ -97,6 +97,16 @@
     (if (ne32 (get rs nets_routed) 15) (then (return false)))
     (if (lt32 (get rs traces_added) 40) (then (return false)))
     (if (eq32 (get rs vias_added) 0) (then (return false)))
+    ; Verify octilinear 45-degree diagonal routing is active (>= 20 real 45-deg traces)
+    (var diag45 U32 0)
+    (let (w ntr) (dbuf_len (field p traces)))
+    (for (i 0..ntr)
+      (let (w tr) (dbuf_get (field p traces) i))
+      (let (w adx) (i64_abs (subi64 (get tr x2_nm) (get tr x1_nm))))
+      (let (w ady) (i64_abs (subi64 (get tr y2_nm) (get tr y1_nm))))
+      (if (andb (gei64 adx 450000) (eqi64 adx ady))
+        (then (assign diag45 (add32 diag45 1)))))
+    (if (lt32 diag45 20) (then (return false)))
     (return (andb (eq32 errs 0) (andb (eq32 (get p drc_errors) 0) (eq32 (get p erc_errors) 0))))))
 
 ; 4. Fab-ready manufacturing pack: Gerber RS-274X/X2, Excellon, BOM CSV, CPL CSV & PKZIP.

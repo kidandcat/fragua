@@ -284,15 +284,81 @@
           (mark_circle_blocked (inout obs_b) gw gh (get v x_nm) (get v y_nm) (addi64 safe_tr ovr) 1)
           (mark_circle_blocked (inout obs_v) gw gh (get v x_nm) (get v y_nm) (addi64 safe_via ovr) 1))))))
 
-; ---- 2-Layer A* Point-to-Point Router ---------------------------------------
+; ---- 2-Layer 8-Direction Octilinear (45-deg) A* Point-to-Point Router -----
 
 (struct GridPt
   (layer U32)
   (gx U32)
   (gy U32))
 
-; Routes one connection between pad A and pad B on the 2-layer grid.
-; Appends merged traces and layer-transition vias to `p`. Returns true on success.
+(fn octile_h (params (w ax U32) (w ay U32) (w bx U32) (w by U32)) (ret U32)
+  (body
+    (let (w dx) (u32_abs_diff ax bx))
+    (let (w dy) (u32_abs_diff ay by))
+    (var mn U32 dx)
+    (var mx U32 dy)
+    (if (lt32 dy dx)
+      (then
+        (assign mn dy)
+        (assign mx dx)))
+    (return (add32 (mul32 mn 141) (mul32 (sub32 mx mn) 100)))))
+
+(fn obs_is_blocked (params (w layer U32) (w cell U32) (read obs_f (DynBuf U8)) (read obs_b (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 layer LAYER_FCU)
+      (then (return (ne8 (dbuf_get obs_f cell) 0)))
+      (else (return (ne8 (dbuf_get obs_b cell) 0))))))
+
+; Post-A* 45-degree corner chamfer pass: replaces any remaining 90-degree unit
+; corner (a -> b -> c) with a direct 45-degree diagonal (a -> c) when all 4
+; corners of the unit square are obstacle-free on that layer.
+(fn router_chamfer_path (params (read src (DynBuf GridPt)) (inout dst (DynBuf GridPt)) (w gw U32) (read obs_f (DynBuf U8)) (read obs_b (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear dst)
+    (let (w n) (dbuf_len src))
+    (if (lt32 n 3)
+      (then
+        (for (i 0..n) (dbuf_push dst (dbuf_get src i)))
+        (return)))
+    (dbuf_push dst (dbuf_get src 0))
+    (var i U32 1)
+    (while (lt32 i (sub32 n 1))
+      (let (w a) (dbuf_get dst (sub32 (dbuf_len dst) 1)))
+      (let (w b) (dbuf_get src i))
+      (let (w c) (dbuf_get src (add32 i 1)))
+      (var skip_b Bool false)
+      (if (andb (eq32 (get a layer) (get b layer)) (eq32 (get b layer) (get c layer)))
+        (then
+          (let (w dx1) (subi32 (cast I32 (get b gx)) (cast I32 (get a gx))))
+          (let (w dy1) (subi32 (cast I32 (get b gy)) (cast I32 (get a gy))))
+          (let (w dx2) (subi32 (cast I32 (get c gx)) (cast I32 (get b gx))))
+          (let (w dy2) (subi32 (cast I32 (get c gy)) (cast I32 (get b gy))))
+          (let (w len1) (addi32 (muli32 dx1 dx1) (muli32 dy1 dy1)))
+          (let (w len2) (addi32 (muli32 dx2 dx2) (muli32 dy2 dy2)))
+          (let (w dot) (addi32 (muli32 dx1 dx2) (muli32 dy1 dy2)))
+          ; Exact 90-degree orthogonal corner (unit + unit, dot == 0)
+          (if (andb (eqi32 len1 1) (andb (eqi32 len2 1) (eqi32 dot 0)))
+            (then
+              ; Opposite corner d = a + (c - b)
+              (let (w dx_u) (cast U32 (addi32 (cast I32 (get a gx)) dx2)))
+              (let (w dy_u) (cast U32 (addi32 (cast I32 (get a gy)) dy2)))
+              (let (w lay) (get a layer))
+              (let (w cell_a) (add32 (mul32 (get a gy) gw) (get a gx)))
+              (let (w cell_b) (add32 (mul32 (get b gy) gw) (get b gx)))
+              (let (w cell_c) (add32 (mul32 (get c gy) gw) (get c gx)))
+              (let (w cell_d) (add32 (mul32 dy_u gw) dx_u))
+              (if (andb (andb (notb (obs_is_blocked lay cell_a (read obs_f) (read obs_b)))
+                    (notb (obs_is_blocked lay cell_b (read obs_f) (read obs_b))))
+                  (andb (notb (obs_is_blocked lay cell_c (read obs_f) (read obs_b)))
+                    (notb (obs_is_blocked lay cell_d (read obs_f) (read obs_b)))))
+                (then (assign skip_b true)))))))
+      (if (notb skip_b)
+        (then (dbuf_push dst b)))
+      (assign i (add32 i 1)))
+    (dbuf_push dst (dbuf_get src (sub32 n 1)))))
+
+; Routes one connection between pad A and pad B on the 2-layer octilinear (45-deg) grid.
+; Appends merged traces (orthogonal & 45-deg) and layer-transition vias to `p`.
 (fn router_astar_pair (params (inout p Project) (w net_sp StrSpan) (w tw_nm I64) (w pad_a_idx U32) (w pad_b_idx U32) (w gw U32) (w gh U32) (read obs_f (DynBuf U8)) (read obs_b (DynBuf U8)) (read obs_v (DynBuf U8))) (ret Bool)
   (body
     (let (w pa) (dbuf_get (field p pads) pad_a_idx))
@@ -324,7 +390,7 @@
     (let (w t_cell) (add32 (mul32 ty gw) tx))
 
     ; Seed start node(s) on the layer(s) occupied by pad A
-    (let (w h0) (mul32 (add32 (u32_abs_diff sx tx) (u32_abs_diff sy ty)) 10))
+    (let (w h0) (octile_h sx sy tx ty))
     (if (pad_occupies_layer pa LAYER_FCU)
       (then
         (dbuf_set gcost s_cell 0)
@@ -363,57 +429,107 @@
       (let (w uy) (div32 ucell gw))
       (let (w upar) (dbuf_get parent u))
 
-      ; 4 cardinal neighbors
-      (for (dir 0..4)
+      ; 8 octilinear neighbors: 0..3 cardinal, 4..7 45-degree diagonal
+      (for (dir 0..8)
         (var nx U32 ux)
         (var ny U32 uy)
         (var valid Bool true)
+        (var is_diag Bool false)
         (if (eq32 dir 0)
-          (then
-            (if (lt32 (add32 ux 1) gw) (then (assign nx (add32 ux 1))) (else (assign valid false)))))
+          (then (if (lt32 (add32 ux 1) gw) (then (assign nx (add32 ux 1))) (else (assign valid false)))))
         (if (eq32 dir 1)
-          (then
-            (if (gt32 ux 0) (then (assign nx (sub32 ux 1))) (else (assign valid false)))))
+          (then (if (gt32 ux 0) (then (assign nx (sub32 ux 1))) (else (assign valid false)))))
         (if (eq32 dir 2)
-          (then
-            (if (lt32 (add32 uy 1) gh) (then (assign ny (add32 uy 1))) (else (assign valid false)))))
+          (then (if (lt32 (add32 uy 1) gh) (then (assign ny (add32 uy 1))) (else (assign valid false)))))
         (if (eq32 dir 3)
+          (then (if (gt32 uy 0) (then (assign ny (sub32 uy 1))) (else (assign valid false)))))
+        (if (eq32 dir 4)
           (then
-            (if (gt32 uy 0) (then (assign ny (sub32 uy 1))) (else (assign valid false)))))
+            (assign is_diag true)
+            (if (andb (lt32 (add32 ux 1) gw) (lt32 (add32 uy 1) gh))
+              (then (assign nx (add32 ux 1)) (assign ny (add32 uy 1)))
+              (else (assign valid false)))))
+        (if (eq32 dir 5)
+          (then
+            (assign is_diag true)
+            (if (andb (lt32 (add32 ux 1) gw) (gt32 uy 0))
+              (then (assign nx (add32 ux 1)) (assign ny (sub32 uy 1)))
+              (else (assign valid false)))))
+        (if (eq32 dir 6)
+          (then
+            (assign is_diag true)
+            (if (andb (gt32 ux 0) (lt32 (add32 uy 1) gh))
+              (then (assign nx (sub32 ux 1)) (assign ny (add32 uy 1)))
+              (else (assign valid false)))))
+        (if (eq32 dir 7)
+          (then
+            (assign is_diag true)
+            (if (andb (gt32 ux 0) (gt32 uy 0))
+              (then (assign nx (sub32 ux 1)) (assign ny (sub32 uy 1)))
+              (else (assign valid false)))))
         (if (notb valid) (then (continue)))
 
         (let (w ncell) (add32 (mul32 ny gw) nx))
         (var blocked Bool false)
         (if (andb (ne32 ncell t_cell) (ne32 ncell s_cell))
+          (then (assign blocked (obs_is_blocked ul ncell (read obs_f) (read obs_b)))))
+        ; For 45-deg moves, all 4 corners of the unit cell must be clear on `ul`:
+        ; guarantees zero diagonal X-crossings and exact >= 0.45mm clearance.
+        (if (andb (notb blocked) is_diag)
           (then
-            (if (eq32 ul LAYER_FCU)
-              (then (assign blocked (ne8 (dbuf_get obs_f ncell) 0)))
-              (else (assign blocked (ne8 (dbuf_get obs_b ncell) 0))))))
+            (let (w flank_a) (add32 (mul32 uy gw) nx))
+            (let (w flank_b) (add32 (mul32 ny gw) ux))
+            (if (orb (obs_is_blocked ul flank_a (read obs_f) (read obs_b))
+                (obs_is_blocked ul flank_b (read obs_f) (read obs_b)))
+              (then (assign blocked true)))
+            (if (andb (notb blocked) (andb (ne32 ucell s_cell) (obs_is_blocked ul ucell (read obs_f) (read obs_b))))
+              (then (assign blocked true)))))
         (if blocked (then (continue)))
 
         (let (w v) (add32 (mul32 ul plane) ncell))
         (if (ne8 (dbuf_get closed v) 0) (then (continue)))
 
-        ; Preferred routing direction: F.Cu horizontal (dir 0,1), B.Cu vertical (dir 2,3)
-        (var step_cost U32 10)
-        (if (andb (eq32 ul LAYER_FCU) (ge32 dir 2)) (then (assign step_cost 12)))
-        (if (andb (eq32 ul LAYER_BCU) (lt32 dir 2)) (then (assign step_cost 12)))
-        ; Small bend penalty for cleaner straighter traces
+        ; Octilinear movement cost: 100 cardinal (108 cross-grain), 141 diagonal (sqrt(2))
+        (var step_cost U32 100)
+        (if is_diag
+          (then (assign step_cost 141))
+          (else
+            (if (andb (eq32 ul LAYER_FCU) (ge32 dir 2)) (then (assign step_cost 108)))
+            (if (andb (eq32 ul LAYER_BCU) (lt32 dir 2)) (then (assign step_cost 108)))))
+
+        ; Angle-aware bend penalty: straight +0, 45-deg +12, 90-deg +38, 135-deg +90
         (if (ne32 upar FRAGUA_NONE)
           (then
             (var pcell U32 upar)
-            (if (ge32 upar plane) (then (assign pcell (sub32 upar plane))))
-            (let (w px) (mod32 pcell gw))
-            (let (w py) (div32 pcell gw))
-            (if (andb (ne32 px nx) (ne32 py ny))
-              (then (assign step_cost (add32 step_cost 3))))))
+            (var pl U32 LAYER_FCU)
+            (if (ge32 upar plane)
+              (then
+                (assign pl LAYER_BCU)
+                (assign pcell (sub32 upar plane))))
+            (if (eq32 pl ul)
+              (then
+                (let (w px) (mod32 pcell gw))
+                (let (w py) (div32 pcell gw))
+                (let (w pdx) (subi32 (cast I32 ux) (cast I32 px)))
+                (let (w pdy) (subi32 (cast I32 uy) (cast I32 py)))
+                (let (w ndx) (subi32 (cast I32 nx) (cast I32 ux)))
+                (let (w ndy) (subi32 (cast I32 ny) (cast I32 uy)))
+                (if (orb (nei32 pdx ndx) (nei32 pdy ndy))
+                  (then
+                    (let (w dot) (addi32 (muli32 pdx ndx) (muli32 pdy ndy)))
+                    (if (gti32 dot 0)
+                      (then (assign step_cost (add32 step_cost 12)))
+                      (else
+                        (if (eqi32 dot 0)
+                          (then (assign step_cost (add32 step_cost 38)))
+                          (else (assign step_cost (add32 step_cost 90))))))))))))
 
         (let (w ng) (add32 ug step_cost))
         (if (lt32 ng (dbuf_get gcost v))
           (then
             (dbuf_set gcost v ng)
             (dbuf_set parent v u)
-            (let (w hv) (mul32 (add32 (u32_abs_diff nx tx) (u32_abs_diff ny ty)) 10))
+            (let (w hv) (octile_h nx ny tx ty))
             (heap_push (inout open) (HeapItem (add32 ng hv) v)))))
 
       ; Layer switch via (only if not via-blocked and target layer cell is free)
@@ -422,32 +538,27 @@
           (if (eq8 (dbuf_get obs_v ucell) 0)
             (then
               (var nl U32 LAYER_BCU)
-              (var nblk Bool false)
-              (if (eq32 ul LAYER_BCU)
-                (then
-                  (assign nl LAYER_FCU)
-                  (assign nblk (ne8 (dbuf_get obs_f ucell) 0)))
-                (else
-                  (assign nblk (ne8 (dbuf_get obs_b ucell) 0))))
-              (if (notb nblk)
+              (if (eq32 ul LAYER_BCU) (then (assign nl LAYER_FCU)))
+              (if (notb (obs_is_blocked nl ucell (read obs_f) (read obs_b)))
                 (then
                   (let (w v) (add32 (mul32 nl plane) ucell))
                   (if (eq8 (dbuf_get closed v) 0)
                     (then
-                      (let (w ng) (add32 ug 45))
+                      (let (w ng) (add32 ug 450))
                       (if (lt32 ng (dbuf_get gcost v))
                         (then
                           (dbuf_set gcost v ng)
                           (dbuf_set parent v u)
-                          (let (w hv) (mul32 (add32 (u32_abs_diff ux tx) (u32_abs_diff uy ty)) 10))
+                          (let (w hv) (octile_h ux uy tx ty))
                           (heap_push (inout open) (HeapItem (add32 ng hv) v)))))))))))))
 
     (if (eq32 found_node FRAGUA_NONE) (then (return false)))
 
-    ; Reconstruct path (from goal back to start), then reverse into `pts`
+    ; Reconstruct path (goal -> start), reverse into `raw_pts`, then smooth 90-deg corners to 45-deg
     (let (1 rev) (dbuf_new GridPt 128))
+    (let (1 raw_pts) (dbuf_new GridPt 128))
     (let (1 pts) (dbuf_new GridPt 128))
-    (defer (dbuf_free pts) (dbuf_free rev))
+    (defer (dbuf_free pts) (dbuf_free raw_pts) (dbuf_free rev))
     (var cur U32 found_node)
     (while (ne32 cur FRAGUA_NONE)
       (var cl U32 LAYER_FCU)
@@ -461,7 +572,9 @@
     (var ri U32 (dbuf_len rev))
     (while (gt32 ri 0)
       (assign ri (sub32 ri 1))
-      (dbuf_push pts (dbuf_get rev ri)))
+      (dbuf_push raw_pts (dbuf_get rev ri)))
+
+    (router_chamfer_path (read raw_pts) (inout pts) gw (read obs_f) (read obs_b))
 
     (let (w npts) (dbuf_len pts))
     (if (lt32 npts 1) (then (return false)))
@@ -473,7 +586,7 @@
     (if (orb (nei64 (get ca x) gx0) (nei64 (get ca y) gy0))
       (then (proj_add_trace (inout p) (get p0 layer) (get ca x) (get ca y) gx0 gy0 tw_nm net_sp)))
 
-    ; Emit merged collinear trace segments & plated vias at layer transitions
+    ; Emit merged collinear trace segments (both orthogonal & 45-deg diagonal) + plated vias
     (let (w rules) (get p rules))
     (var seg_start U32 0)
     (var idx U32 1)
@@ -482,7 +595,6 @@
       (let (w curr) (dbuf_get pts idx))
       (if (ne32 (get prev layer) (get curr layer))
         (then
-          ; Flush segment on prev.layer before via
           (let (w ps) (dbuf_get pts seg_start))
           (if (orb (ne32 (get ps gx) (get prev gx)) (ne32 (get ps gy) (get prev gy)))
             (then
@@ -490,16 +602,19 @@
                 (grid_to_nm (get ps gx)) (grid_to_nm (get ps gy))
                 (grid_to_nm (get prev gx)) (grid_to_nm (get prev gy))
                 tw_nm net_sp)))
-          ; Place plated through-hole via
           (proj_add_via (inout p) (grid_to_nm (get prev gx)) (grid_to_nm (get prev gy))
             (get rules default_via_drill_nm) (get rules default_via_diam_nm) net_sp)
           (assign seg_start idx))
         (else
-          ; Check if direction changed relative to seg_start
+          ; General collinearity test for orthogonal & 45-deg vectors: cross == 0 && dot > 0
           (let (w ps) (dbuf_get pts seg_start))
-          (let (w col_x) (andb (eq32 (get ps gx) (get prev gx)) (eq32 (get prev gx) (get curr gx))))
-          (let (w col_y) (andb (eq32 (get ps gy) (get prev gy)) (eq32 (get prev gy) (get curr gy))))
-          (if (notb (orb col_x col_y))
+          (let (w dx1) (subi32 (cast I32 (get prev gx)) (cast I32 (get ps gx))))
+          (let (w dy1) (subi32 (cast I32 (get prev gy)) (cast I32 (get ps gy))))
+          (let (w dx2) (subi32 (cast I32 (get curr gx)) (cast I32 (get prev gx))))
+          (let (w dy2) (subi32 (cast I32 (get curr gy)) (cast I32 (get prev gy))))
+          (let (w cross) (subi32 (muli32 dx1 dy2) (muli32 dy1 dx2)))
+          (let (w dot) (addi32 (muli32 dx1 dx2) (muli32 dy1 dy2)))
+          (if (andb (gt32 (sub32 idx 1) seg_start) (notb (andb (eqi32 cross 0) (gti32 dot 0))))
             (then
               (proj_add_trace (inout p) (get prev layer)
                 (grid_to_nm (get ps gx)) (grid_to_nm (get ps gy))

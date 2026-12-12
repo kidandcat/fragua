@@ -8,7 +8,7 @@ AI-native PCB design engine & desktop CAD application rewritten **100% in [Kerni
 - **`src/model.kn`**: Fixed-point nanometre (`I64`, 1 mm = 1,000,000 nm) schematic + multilayer PCB model (`F.Cu`, `B.Cu`, `Edge.Cuts`, `Silk`, `Mask`, `Paste`), linear arena ownership (`Project linear`), and `.fragua` JSON serialization/deserialization.
 - **`src/library.kn`**: Built-in IPC-7351B footprint & symbol library (`r_0603`, `c_0603`, `r_0805`, `c_0805`, `r_1206`, `led_0603`, `sot23`, `soic8`, `header_1x04_2.54mm`, `header_1x06_2.54mm`, `screw_term_5mm`, `esp32_s3_zero`, `lora_sx1262`) + realistic 11-part, 15-net **ESP32-S3 LoRa + BME280 Sensor Carrier** demo board.
 - **`src/drc.kn`**: Deterministic geometric DRC & schematic ERC — pad/trace/via clearances, short circuits, narrow traces, minimum drill & annular rings, board edge clearances, component body overlaps, NPTH keepouts, and Union-Find net connectivity (`unconnected_pad` / `net_split`).
-- **`src/router.kn`**: Deterministic legalizing auto-placer + 2-layer (`F.Cu`/`B.Cu`) A* grid autorouter with Prim MST multi-pin decomposition, clearance-inflated obstacle bitmaps, automatic plated vias, collinear segment merging, and rip-up-and-retry.
+- **`src/router.kn`**: Deterministic legalizing auto-placer + 2-layer (`F.Cu`/`B.Cu`) 8-direction octilinear (45°) A* grid autorouter with Prim MST multi-pin decomposition, clearance-inflated obstacle bitmaps, automatic plated vias, collinear segment merging, and rip-up-and-retry.
 - **`src/fab.kn`**: Fab-ready manufacturing exporter (100% pure Kernite):
   - Gerber RS-274X / X2 (`F_Cu`, `B_Cu`, `F_Mask`, `B_Mask`, `F_SilkS`, `B_SilkS`, `F_Paste`, `B_Paste`, `Edge_Cuts`)
   - Excellon drill (`PTH.drl`, `NPTH.drl`, `METRIC,LZ,000.000`)
