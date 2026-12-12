@@ -1,0 +1,264 @@
+; Fragua MCP (Model Context Protocol) JSON-RPC 2.0 stdio server in pure Kernite.
+; Exposes: fragua_script, fragua_help, fragua_status, fragua_state,
+; fragua_drc, fragua_route, fragua_pack, fragua_save.
+
+(import "github.com/kidandcat/kernite/std/io.kn")
+(import "github.com/kidandcat/kernite/std/json.kn")
+(import "script.kn")
+
+(fn mcp_push_json_escaped_buf (params (read s (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_push out '"')
+    (let (w n) (dbuf_len s))
+    (for (i 0..n)
+      (let (w ch) (dbuf_get s i))
+      (if (eq8 ch '"') (then (buf_push_str (inout out) "\\\""))
+        (else
+          (if (eq8 ch '\\') (then (buf_push_str (inout out) "\\\\"))
+            (else
+              (if (eq8 ch '\n') (then (buf_push_str (inout out) "\\n"))
+                (else
+                  (if (eq8 ch '\r') (then (buf_push_str (inout out) "\\r"))
+                    (else
+                      (if (eq8 ch '\t') (then (buf_push_str (inout out) "\\t"))
+                        (else (dbuf_push out ch))))))))))))
+    (dbuf_push out '"')))
+
+(fn mcp_extract_id_raw (params (read doc JsonDoc) (w root U32) (inout id_buf (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear id_buf)
+    (match (json_obj_get_str (read doc) root "id")
+      (None (return false))
+      ((Some id_node)
+        (if (json_is_str (read doc) id_node)
+          (then
+            (let (1 tmp) (dbuf_new U8 32))
+            (let (w _ok) (json_str_push (read doc) id_node (inout tmp)))
+            (mcp_push_json_escaped_buf (read tmp) (inout id_buf))
+            (dbuf_free tmp)
+            (return true)))
+        (match (json_as_u32 (read doc) id_node)
+          ((Some n)
+            (buf_push_u32 (inout id_buf) n)
+            (return true))
+          (None
+            (buf_push_str (inout id_buf) "null")
+            (return true)))))))
+
+(fn mcp_wrap_tool_text (params (read id_raw (DynBuf U8)) (read text_b (DynBuf U8)) (w is_error Bool) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+    (buf_push_buf (inout out) (read id_raw))
+    (buf_push_str (inout out) ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    (mcp_push_json_escaped_buf (read text_b) (inout out))
+    (buf_push_str (inout out) "}]")
+    (if is_error (then (buf_push_str (inout out) ",\"isError\":true")))
+    (buf_push_str (inout out) "}}")))
+
+(fn mcp_handle_doc (params (inout p Project) (read doc JsonDoc) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear out)
+    (let (w root) (get doc root))
+    (let (1 id_raw) (dbuf_new U8 64))
+    (let (1 method) (dbuf_new U8 64))
+    (let (1 reply) (dbuf_new U8 512))
+    (defer (dbuf_free reply) (dbuf_free method) (dbuf_free id_raw))
+
+    (let (w has_id) (mcp_extract_id_raw (read doc) root (inout id_raw)))
+    (match (json_obj_get_str (read doc) root "method")
+      (None (return false))
+      ((Some mn) (let (w _ok) (json_str_push (read doc) mn (inout method)))))
+
+    ; Notifications carry no id and expect no reply
+    (if (notb has_id) (then (return false)))
+
+    (if (buf_eq_str (read method) "initialize")
+      (then
+        (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+        (buf_push_buf (inout out) (read id_raw))
+        (buf_push_str (inout out) ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fragua\",\"version\":\"2.0.0-kernite\"}}}")
+        (return true)))
+
+    (if (buf_eq_str (read method) "ping")
+      (then
+        (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+        (buf_push_buf (inout out) (read id_raw))
+        (buf_push_str (inout out) ",\"result\":{}}")
+        (return true)))
+
+    (if (buf_eq_str (read method) "tools/list")
+      (then
+        (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+        (buf_push_buf (inout out) (read id_raw))
+        (buf_push_str (inout out) ",\"result\":{\"tools\":[")
+        (buf_push_str (inout out) "{\"name\":\"fragua_script\",\"description\":\"Run Fragua DSL lines (outline, part, place, net, pour, hole, auto-place, route, drc, pack, save).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_help\",\"description\":\"Return the Fragua script verb reference.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_status\",\"description\":\"Return concise board summary (outline, parts, routed nets, DRC).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_state\",\"description\":\"Return the full board project JSON snapshot.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_drc\",\"description\":\"Run deterministic DRC and ERC checks and list findings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Run deterministic 2-layer A* autorouter and DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_pack\",\"description\":\"Export fab-ready ZIP (Gerbers RS-274X, Excellon, BOM, CPL).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_save\",\"description\":\"Save the project JSON (.fragua) to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}")
+        (buf_push_str (inout out) "]}}")
+        (return true)))
+
+    (if (buf_eq_str (read method) "tools/call")
+      (then
+        (let (1 tname) (dbuf_new U8 64))
+        (defer (dbuf_free tname))
+        (var args_node U32 FRAGUA_NONE)
+        (match (json_obj_get_str (read doc) root "params")
+          (None)
+          ((Some prm)
+            (match (json_obj_get_str (read doc) prm "name")
+              (None)
+              ((Some tn) (let (w _ok) (json_str_push (read doc) tn (inout tname)))))
+            (match (json_obj_get_str (read doc) prm "arguments")
+              (None)
+              ((Some an) (assign args_node an)))))
+
+        (if (buf_eq_str (read tname) "fragua_help")
+          (then
+            (buf_push_str (inout reply) (script_usage_text))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_status")
+          (then
+            (script_status_str (read p) (inout reply))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_state")
+          (then
+            (project_to_json (read p) (inout reply))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_drc")
+          (then
+            (let (w _e) (drc_run_all (inout p)))
+            (drc_format_detail (read p) (inout reply))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_route")
+          (then
+            (let (w rs) (router_auto_route (inout p)))
+            (let (w _e) (drc_run_all (inout p)))
+            (buf_push_str (inout reply) "routed ")
+            (buf_push_u32 (inout reply) (get rs nets_routed))
+            (dbuf_push reply '/')
+            (buf_push_u32 (inout reply) (get rs nets_total))
+            (buf_push_str (inout reply) " nets, ")
+            (buf_push_u32 (inout reply) (get rs traces_added))
+            (buf_push_str (inout reply) " traces, ")
+            (buf_push_u32 (inout reply) (get rs vias_added))
+            (buf_push_str (inout reply) " vias\n")
+            (drc_format_detail (read p) (inout reply))
+            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_script")
+          (then
+            (let (1 sc) (dbuf_new U8 256))
+            (defer (dbuf_free sc))
+            (if (ne32 args_node FRAGUA_NONE)
+              (then
+                (match (json_obj_get_str (read doc) args_node "script")
+                  (None)
+                  ((Some sn) (let (w _ok) (json_str_push (read doc) sn (inout sc)))))))
+            (let (w ok) (script_run (inout p) (read sc) (inout reply)))
+            (mcp_wrap_tool_text (read id_raw) (read reply) (notb ok) (inout out))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_pack")
+          (then
+            (let (1 pth) (dbuf_new U8 128))
+            (defer (dbuf_free pth))
+            (if (ne32 args_node FRAGUA_NONE)
+              (then
+                (match (json_obj_get_str (read doc) args_node "path")
+                  (None)
+                  ((Some pn) (let (w _ok) (json_str_push (read doc) pn (inout pth)))))))
+            (if (eq32 (dbuf_len pth) 0)
+              (then (buf_push_str (inout pth) "/tmp/fragua-fab.zip")))
+            (let (1 zb) (fab_build_zip (read p)))
+            (let (w zlen) (dbuf_len zb))
+            (let (w wr) (fs_write_file_all_buf (read pth) (read zb)))
+            (dbuf_free zb)
+            (if (res_unit_is_ok wr)
+              (then
+                (buf_push_str (inout reply) "wrote fab-ready ZIP ")
+                (buf_push_buf (inout reply) (read pth))
+                (buf_push_str (inout reply) " (")
+                (buf_push_u32 (inout reply) zlen)
+                (buf_push_str (inout reply) " bytes, 15 files)")
+                (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out)))
+              (else
+                (buf_push_str (inout reply) "failed to write ZIP")
+                (mcp_wrap_tool_text (read id_raw) (read reply) true (inout out))))
+            (return true)))
+
+        (if (buf_eq_str (read tname) "fragua_save")
+          (then
+            (let (1 pth) (dbuf_new U8 128))
+            (let (1 jb) (dbuf_new U8 2048))
+            (defer (dbuf_free jb) (dbuf_free pth))
+            (if (ne32 args_node FRAGUA_NONE)
+              (then
+                (match (json_obj_get_str (read doc) args_node "path")
+                  (None)
+                  ((Some pn) (let (w _ok) (json_str_push (read doc) pn (inout pth)))))))
+            (project_to_json (read p) (inout jb))
+            (if (andb (gt32 (dbuf_len pth) 0) (res_unit_is_ok (fs_write_file_all_buf (read pth) (read jb))))
+              (then
+                (buf_push_str (inout reply) "saved ")
+                (buf_push_buf (inout reply) (read pth))
+                (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out)))
+              (else
+                (buf_push_str (inout reply) "save failed (provide valid path)")
+                (mcp_wrap_tool_text (read id_raw) (read reply) true (inout out))))
+            (return true)))
+
+        (buf_push_str (inout reply) "unknown tool: ")
+        (buf_push_buf (inout reply) (read tname))
+        (mcp_wrap_tool_text (read id_raw) (read reply) true (inout out))
+        (return true)))
+
+    (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+    (buf_push_buf (inout out) (read id_raw))
+    (buf_push_str (inout out) ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    (return true)))
+
+; Handles one JSON-RPC 2.0 request buffer. Returns true if `out` contains a response.
+(fn mcp_handle_request (params (inout p Project) (read req (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (match (json_parse_buf (read req))
+      ((ErrJson _ _)
+        (dbuf_clear out)
+        (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+        (return true))
+      ((OkJson doc)
+        (let (w has_resp) (mcp_handle_doc (inout p) (read doc) (inout out)))
+        (json_doc_free doc)
+        (return has_resp)))))
+
+; Runs the MCP JSON-RPC 2.0 server loop over stdin/stdout (newline-delimited JSON).
+(fn mcp_serve_stdio (params (inout p Project)) (ret Unit)
+  (body
+    (let (1 line) (dbuf_new U8 1024))
+    (let (1 resp) (dbuf_new U8 2048))
+    (defer (dbuf_free resp) (dbuf_free line))
+    (while true
+      (dbuf_clear line)
+      (match (stdin_read_line (inout line))
+        ((Err _) (break))
+        ((Ok got)
+          (if (notb got) (then (break)))
+          (if (gt32 (dbuf_len line) 0)
+            (then
+              (if (mcp_handle_request (inout p) (read line) (inout resp))
+                (then
+                  (stdout_writeln_buf (read resp))
+                  (stdout_flush))))))))))

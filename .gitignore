@@ -16,3 +16,4 @@
 # also hides the committed BENCH.md.
 /bench.json
 *.kicad_pcb
+build/

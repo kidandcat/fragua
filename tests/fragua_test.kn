@@ -1,0 +1,218 @@
+; Fragua 2.0 (100% Pure Kernite) — Unit & End-to-End Test Suite.
+; Verifies: Model/JSON, DRC negative detection, 2-layer A* Autorouter,
+; Gerber/Excellon/BOM/CPL/ZIP fab pack, Script DSL, MCP JSON-RPC, and std/ui Desktop UI.
+
+(import "github.com/kidandcat/kernite/std/ui_sw.kn")
+(import "../src/model.kn")
+(import "../src/library.kn")
+(import "../src/drc.kn")
+(import "../src/router.kn")
+(import "../src/fab.kn")
+(import "../src/script.kn")
+(import "../src/mcp.kn")
+(import "../src/ui_app.kn")
+
+; 1. Core model & JSON serialization roundtrip.
+(fn test_model_and_json_roundtrip (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "roundtrip-pcb"))
+    (proj_set_outline (inout p) 50000000 30000000 1500000)
+    (let (w _r1) (lib_place_part (inout p) "R1" "r_0603" "10k" "C25804" "RC0603-10K" 15000000 15000000 0))
+    (let (w _r2) (lib_place_part (inout p) "R2" "r_0603" "10k" "C25804" "RC0603-10K" 35000000 15000000 90))
+    (let (w _c1) (proj_connect_str (inout p) "SIG" "R1" "2"))
+    (let (w _c2) (proj_connect_str (inout p) "SIG" "R2" "1"))
+    (proj_add_hole (inout p) 4000000 4000000 3200000 500000 "H1")
+    (let (w _rs) (router_auto_route (inout p)))
+
+    (let (1 jbuf) (dbuf_new U8 2048))
+    (project_to_json (read p) (inout jbuf))
+    (let (w orig_tr) (dbuf_len (field p traces)))
+    (project_free p)
+
+    (match (project_from_json (read jbuf))
+      ((Err _) (dbuf_free jbuf) (return false))
+      ((Ok p2)
+        (dbuf_free jbuf)
+        (let (w ok1) (andb (eqi64 (get p2 outline_w_nm) 50000000) (eqi64 (get p2 outline_h_nm) 30000000)))
+        (let (w ok2) (andb (eq32 (dbuf_len (field p2 footprints)) 2) (eq32 (dbuf_len (field p2 traces)) orig_tr)))
+        (let (w ok3) (andb (eq32 (dbuf_len (field p2 holes)) 1) (eq32 (dbuf_len (field p2 nets)) 1)))
+        (project_free p2)
+        (return (andb ok1 (andb ok2 ok3)))))))
+
+; 2. Deterministic DRC catches shorts, narrow traces, small drills, annular ring, edge, overlap & unrouted nets.
+(fn test_drc_negative_violations (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "drc-neg"))
+    (defer (project_free p))
+    (proj_set_outline (inout p) 40000000 30000000 0)
+    ; Overlapping footprints R1 & R2
+    (let (w _r1) (lib_place_part (inout p) "R1" "r_0805" "1k" "" "" 10000000 10000000 0))
+    (let (w _r2) (lib_place_part (inout p) "R2" "r_0805" "1k" "" "" 10500000 10000000 0))
+    ; Unrouted net between R1.1 and R3.1
+    (let (w _r3) (lib_place_part (inout p) "R3" "r_0603" "10k" "" "" 30000000 20000000 0))
+    (let (w _c1) (proj_connect_str (inout p) "NET_A" "R1" "1"))
+    (let (w _c2) (proj_connect_str (inout p) "NET_A" "R3" "1"))
+
+    ; Short-circuiting crossing traces on F.Cu
+    (let (w na) (proj_intern_str (inout p) "NET_A"))
+    (let (w nb) (proj_intern_str (inout p) "NET_B"))
+    (proj_add_trace (inout p) LAYER_FCU 20000000 10000000 20000000 20000000 250000 na)
+    (proj_add_trace (inout p) LAYER_FCU 15000000 15000000 25000000 15000000 250000 nb)
+    ; Narrow trace (0.08 mm < 0.15 mm) + edge violation (y = 0.1 mm < 0.3 mm)
+    (proj_add_trace (inout p) LAYER_BCU 15000000 100000 25000000 100000 80000 nb)
+    ; Via with too-small drill (0.15 mm < 0.30 mm) and tiny annular ring (0.05 mm < 0.15 mm)
+    (proj_add_via (inout p) 28000000 10000000 150000 250000 nb)
+
+    (let (w errs) (drc_run_all (inout p)))
+    (if (lt32 errs 6) (then (return false)))
+
+    (var saw_short Bool false)
+    (var saw_narrow Bool false)
+    (var saw_drill Bool false)
+    (var saw_annular Bool false)
+    (var saw_edge Bool false)
+    (var saw_overlap Bool false)
+    (var saw_unconn Bool false)
+    (let (w n) (dbuf_len (field p drc_items)))
+    (for (i 0..n)
+      (let (w k) (get (dbuf_get (field p drc_items) i) kind))
+      (if (eq32 k DRC_TRACE_TRACE) (then (assign saw_short true)))
+      (if (eq32 k DRC_NARROW_TRACE) (then (assign saw_narrow true)))
+      (if (eq32 k DRC_SMALL_DRILL) (then (assign saw_drill true)))
+      (if (eq32 k DRC_ANNULAR_RING) (then (assign saw_annular true)))
+      (if (eq32 k DRC_EDGE) (then (assign saw_edge true)))
+      (if (eq32 k DRC_BODY_OVERLAP) (then (assign saw_overlap true)))
+      (if (eq32 k DRC_UNCONNECTED) (then (assign saw_unconn true))))
+    (return (andb (andb (andb saw_short saw_narrow) (andb saw_drill saw_annular))
+        (andb (andb saw_edge saw_overlap) saw_unconn)))))
+
+; 3. E2E real board: ESP32-S3 LoRa Carrier routes 15/15 nets with 0 DRC & 0 ERC errors.
+(fn test_demo_board_route_and_drc_clean (params) (ret Bool)
+  (body
+    (let (1 p) (fragua_build_demo_board))
+    (defer (project_free p))
+    (let (w rs) (router_auto_route (inout p)))
+    (let (w errs) (drc_run_all (inout p)))
+    (if (ne32 (get rs nets_total) 15) (then (return false)))
+    (if (ne32 (get rs nets_routed) 15) (then (return false)))
+    (if (lt32 (get rs traces_added) 40) (then (return false)))
+    (if (eq32 (get rs vias_added) 0) (then (return false)))
+    (return (andb (eq32 errs 0) (andb (eq32 (get p drc_errors) 0) (eq32 (get p erc_errors) 0))))))
+
+; 4. Fab-ready manufacturing pack: Gerber RS-274X/X2, Excellon, BOM CSV, CPL CSV & PKZIP.
+(fn test_fab_pack_gerber_excellon_bom_cpl_zip (params) (ret Bool)
+  (body
+    (let (1 p) (fragua_build_demo_board))
+    (defer (project_free p))
+    (let (w _rs) (router_auto_route (inout p)))
+
+    (let (1 fcu) (dbuf_new U8 2048))
+    (let (1 edge) (dbuf_new U8 512))
+    (let (1 pth) (dbuf_new U8 512))
+    (let (1 npth) (dbuf_new U8 256))
+    (let (1 bom) (dbuf_new U8 512))
+    (let (1 cpl) (dbuf_new U8 512))
+    (defer (dbuf_free cpl) (dbuf_free bom) (dbuf_free npth) (dbuf_free pth) (dbuf_free edge) (dbuf_free fcu))
+
+    (fab_write_copper_gerber (read p) LAYER_FCU (inout fcu))
+    (fab_write_edge_cuts_gerber (read p) (inout edge))
+    (fab_write_excellon (read p) true (inout pth))
+    (fab_write_excellon (read p) false (inout npth))
+    (fab_write_bom_csv (read p) (inout bom))
+    (fab_write_cpl_csv (read p) (inout cpl))
+
+    (if (notb (opt_u32_is_some (buf_find_str (read fcu) "%FSLAX46Y46*%" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read fcu) "%MOMM*%" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read fcu) "M02*" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read edge) "X88000000Y38000000D01*" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read pth) "METRIC,LZ,000.000" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read npth) "T1C3.200" 0))) (then (return false)))
+    (if (notb (buf_starts_with_str (read bom) "Comment,Designator,Footprint,LCSC Part #")) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read bom) "C5365008" 0))) (then (return false)))
+    (if (notb (buf_starts_with_str (read cpl) "Designator,Val,Package,Mid X,Mid Y,Rotation,Layer")) (then (return false)))
+
+    ; Build PKZIP archive and check local header + EOCD signatures
+    (let (1 zbuf) (fab_build_zip (read p)))
+    (defer (dbuf_free zbuf))
+    (let (w zlen) (dbuf_len zbuf))
+    (if (lt32 zlen 500) (then (return false)))
+    ; PK\x03\x04 at offset 0
+    (if (notb (andb (andb (eq8 (dbuf_get zbuf 0) 0x50) (eq8 (dbuf_get zbuf 1) 0x4B))
+          (andb (eq8 (dbuf_get zbuf 2) 0x03) (eq8 (dbuf_get zbuf 3) 0x04))))
+      (then (return false)))
+    ; EOCD PK\x05\x06 at offset zlen - 22 with 15 entries
+    (let (w eocd) (sub32 zlen 22))
+    (if (notb (andb (andb (eq8 (dbuf_get zbuf eocd) 0x50) (eq8 (dbuf_get zbuf (add32 eocd 1)) 0x4B))
+          (andb (eq8 (dbuf_get zbuf (add32 eocd 2)) 0x05) (eq8 (dbuf_get zbuf (add32 eocd 3)) 0x06))))
+      (then (return false)))
+    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 15))))
+
+; 5. Agent Script DSL end-to-end: design, place, wire, route, and DRC clean.
+(fn test_script_dsl_e2e (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "dsl-board"))
+    (let (1 sc) (buf_from_str "outline 45 25 radius=1.5\npart U1 soic8 x=14 y=12 value=Sensor\npart R1 r_0603 x=28 y=16 value=4.7k\npart R2 r_0603 x=28 y=10 value=4.7k\npart J1 header_1x04_2.54mm x=36 y=12 rot=90 value=BUS\nnet +3V3 U1.VDD R1.1 R2.1 J1.1\nnet GND U1.GND U1.ADDR J1.4\nnet SDA U1.SDA R1.2 J1.2\nnet SCL U1.SCL R2.2 J1.3\nroute\ndrc\nstatus\n"))
+    (let (1 out) (dbuf_new U8 1024))
+    (defer (dbuf_free out) (dbuf_free sc) (project_free p))
+    (let (w ok) (script_run (inout p) (read sc) (inout out)))
+    (if (notb ok) (then (return false)))
+    (if (ne32 (drc_count_routed_nets (read p)) 4) (then (return false)))
+    (return (eq32 (get p drc_errors) 0))))
+
+; 6. MCP JSON-RPC 2.0 server handles initialize, tools/list, and tools/call.
+(fn test_mcp_jsonrpc_session (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "mcp-board"))
+    (let (1 req) (dbuf_new U8 256))
+    (let (1 resp) (dbuf_new U8 1024))
+    (defer (dbuf_free resp) (dbuf_free req) (project_free p))
+
+    ; 1. initialize
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "2.0.0-kernite" 0))) (then (return false)))
+
+    ; 2. tools/list
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_route" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua_pack" 0))) (then (return false)))
+
+    ; 3. tools/call fragua_script + fragua_route + fragua_drc
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_script\",\"arguments\":{\"script\":\"outline 40 20\\npart R1 r_0603 x=10 y=10 value=10k\\npart R2 r_0603 x=30 y=10 value=10k\\nnet SIG R1.2 R2.1\\n\"}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_route\",\"arguments\":{}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "routed 1/1 nets" 0))) (then (return false)))
+    (return (eq32 (get p drc_errors) 0))))
+
+; 7. Fragua Desktop UI: renders Board & Schematic views, handles tabs/pan/zoom, exports valid PNG.
+(fn test_ui_desktop_board_and_schematic_png (params) (ret Bool)
+  (body
+    (let (1 app) (fragua_ui_init_demo 960 600))
+    (defer (fragua_ui_free app))
+
+    ; Frame 1 + 2: Board view
+    (fragua_ui_frame (inout app))
+    (set! app cam_fitted false)
+    (fragua_ui_frame (inout app))
+    (if (lt32 (fragua_ui_cmd_count (read app)) 200) (then (return false)))
+
+    ; Software rasterize Board view & encode PNG
+    (let (1 fb) (ui_sw_fb_new 960 600))
+    (let (1 png) (dbuf_new U8 32768))
+    (defer (dbuf_free png) (ui_sw_fb_free fb))
+    (ui_sw_render (read (field app ctx)) (inout fb))
+    (ui_sw_encode_png (read fb) (inout png))
+    (if (lt32 (dbuf_len png) 2000) (then (return false)))
+    (if (notb (andb (eq8 (dbuf_get png 0) 137) (eq8 (dbuf_get png 1) 80))) (then (return false)))
+
+    ; Switch to Schematic tab & render cleanly
+    (set! app active_view 1)
+    (fragua_ui_frame (inout app))
+    (ui_sw_render (read (field app ctx)) (inout fb))
+    (return (gt32 (fragua_ui_cmd_count (read app)) 100))))

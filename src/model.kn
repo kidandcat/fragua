@@ -1,0 +1,1055 @@
+; Fragua core data model: Schematic, Netlist, Footprints, Multilayer PCB,
+; fixed-point nanometre geometry (1 mm = 1,000,000 nm), and JSON persistence.
+; 100% pure Kernite, zero GC/RC, deterministic linear ownership (0 leaks).
+
+(import "github.com/kidandcat/kernite/std/result.kn")
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "github.com/kidandcat/kernite/std/json.kn")
+
+; ---- Constants --------------------------------------------------------------
+
+(const FRAGUA_VERSION Str "2.0.0-kernite")
+(const FRAGUA_NONE U32 0xFFFFFFFF)
+(const NM_PER_MM I64 1000000)
+
+; Copper / board layer indices
+(const LAYER_FCU U32 0)
+(const LAYER_BCU U32 1)
+(const LAYER_BOTH U32 2)
+
+; Schematic symbol kinds
+(const SYM_RESISTOR U32 0)
+(const SYM_CAPACITOR U32 1)
+(const SYM_INDUCTOR U32 2)
+(const SYM_LED U32 3)
+(const SYM_IC U32 4)
+(const SYM_CONNECTOR U32 5)
+
+; Schematic pin sides
+(const PIN_LEFT U32 0)
+(const PIN_RIGHT U32 1)
+(const PIN_TOP U32 2)
+(const PIN_BOTTOM U32 3)
+
+; Schematic pin electrical roles (for ERC)
+(const ROLE_PASSIVE U32 0)
+(const ROLE_INPUT U32 1)
+(const ROLE_OUTPUT U32 2)
+(const ROLE_BIDIR U32 3)
+(const ROLE_POWER_IN U32 4)
+(const ROLE_POWER_OUT U32 5)
+(const ROLE_NC U32 6)
+
+; DRC / ERC severity and violation codes
+(const SEV_ERROR U32 1)
+(const SEV_WARN U32 2)
+
+(const DRC_PAD_PAD U32 1)
+(const DRC_TRACE_TRACE U32 2)
+(const DRC_TRACE_PAD U32 3)
+(const DRC_VIA_PAD U32 4)
+(const DRC_VIA_TRACE U32 5)
+(const DRC_EDGE U32 6)
+(const DRC_UNCONNECTED U32 7)
+(const DRC_NET_SPLIT U32 8)
+(const DRC_NARROW_TRACE U32 9)
+(const DRC_SMALL_DRILL U32 10)
+(const DRC_ANNULAR_RING U32 11)
+(const DRC_BODY_OVERLAP U32 12)
+(const DRC_COPPER_HOLE U32 13)
+(const ERC_UNCONNECTED_PIN U32 20)
+(const ERC_SINGLE_PIN_NET U32 21)
+(const ERC_POWER_CONFLICT U32 22)
+
+; ---- Fixed-point & math helpers ---------------------------------------------
+
+(fn i64_abs (params (w v I64)) (ret I64)
+  (body
+    (if (lti64 v 0) (then (return (subi64 0 v))))
+    (return v)))
+
+(fn i64_min (params (w a I64) (w b I64)) (ret I64)
+  (body
+    (if (lti64 a b) (then (return a)))
+    (return b)))
+
+(fn i64_max (params (w a I64) (w b I64)) (ret I64)
+  (body
+    (if (gti64 a b) (then (return a)))
+    (return b)))
+
+(fn f64_abs_v (params (w v F64)) (ret F64)
+  (body
+    (if (ltf64 v 0.0) (then (return (subf64 0.0 v))))
+    (return v)))
+
+(fn mm_to_nm (params (w mm F64)) (ret I64)
+  (body
+    (let (w scaled) (mulf64 mm 1000000.0))
+    (if (gef64 scaled 0.0)
+      (then (return (cast I64 (addf64 scaled 0.5))))
+      (else (return (cast I64 (subf64 scaled 0.5)))))))
+
+(fn nm_to_mm (params (w nm I64)) (ret F64)
+  (body
+    (return (divf64 (cast F64 nm) 1000000.0))))
+
+(fn norm_rot_deg (params (w deg I32)) (ret I32)
+  (body
+    (var r I32 (modi32 deg 360))
+    (if (lti32 r 0) (then (assign r (addi32 r 360))))
+    (return r)))
+
+(fn layer_name_str (params (w l U32)) (ret Str)
+  (body
+    (if (eq32 l LAYER_FCU) (then (return "F.Cu")))
+    (if (eq32 l LAYER_BCU) (then (return "B.Cu")))
+    (return "Both")))
+
+(fn drc_kind_str (params (w k U32)) (ret Str)
+  (body
+    (if (eq32 k DRC_PAD_PAD) (then (return "pad_pad_clearance")))
+    (if (eq32 k DRC_TRACE_TRACE) (then (return "trace_trace_clearance")))
+    (if (eq32 k DRC_TRACE_PAD) (then (return "trace_pad_clearance")))
+    (if (eq32 k DRC_VIA_PAD) (then (return "via_pad_clearance")))
+    (if (eq32 k DRC_VIA_TRACE) (then (return "via_trace_clearance")))
+    (if (eq32 k DRC_EDGE) (then (return "edge_clearance")))
+    (if (eq32 k DRC_UNCONNECTED) (then (return "unconnected_pad")))
+    (if (eq32 k DRC_NET_SPLIT) (then (return "net_split")))
+    (if (eq32 k DRC_NARROW_TRACE) (then (return "narrow_trace")))
+    (if (eq32 k DRC_SMALL_DRILL) (then (return "small_drill")))
+    (if (eq32 k DRC_ANNULAR_RING) (then (return "annular_ring")))
+    (if (eq32 k DRC_BODY_OVERLAP) (then (return "body_overlap")))
+    (if (eq32 k DRC_COPPER_HOLE) (then (return "copper_to_hole")))
+    (if (eq32 k ERC_UNCONNECTED_PIN) (then (return "erc_unconnected_pin")))
+    (if (eq32 k ERC_SINGLE_PIN_NET) (then (return "erc_single_pin_net")))
+    (if (eq32 k ERC_POWER_CONFLICT) (then (return "erc_power_conflict")))
+    (return "unknown")))
+
+(fn buf_push_i64 (params (inout out (DynBuf U8)) (w v I64)) (ret Unit)
+  (body
+    (var u U64 0)
+    (if (lti64 v 0)
+      (then
+        (dbuf_push out '-')
+        (assign u (cast U64 (subi64 0 v))))
+      (else
+        (assign u (cast U64 v))))
+    (if (eq64 u 0)
+      (then
+        (dbuf_push out '0')
+        (return)))
+    (let (1 tmp) (dbuf_new U8 24))
+    (defer (dbuf_free tmp))
+    (while (gt64 u 0)
+      (let (w d) (mod64 u 10))
+      (dbuf_push tmp (add8 '0' (cast U8 d)))
+      (assign u (div64 u 10)))
+    (var i U32 (dbuf_len tmp))
+    (while (gt32 i 0)
+      (assign i (sub32 i 1))
+      (dbuf_push out (dbuf_get tmp i)))))
+
+; Formats nanometres as fixed-point mm with `dec` decimal places (1..6).
+(fn buf_push_nm_mm (params (inout out (DynBuf U8)) (w nm I64) (w dec U32)) (ret Unit)
+  (body
+    (var mag I64 nm)
+    (if (lti64 mag 0)
+      (then
+        (dbuf_push out '-')
+        (assign mag (subi64 0 mag))))
+    (var scale I64 1000000)
+    (var div_rem I64 1)
+    (if (eq32 dec 1) (then (assign div_rem 100000)))
+    (if (eq32 dec 2) (then (assign div_rem 10000)))
+    (if (eq32 dec 3) (then (assign div_rem 1000)))
+    (if (eq32 dec 4) (then (assign div_rem 100)))
+    (if (eq32 dec 5) (then (assign div_rem 10)))
+    (let (w rounded) (divi64 (addi64 mag (divi64 div_rem 2)) div_rem))
+    (let (w frac_mod) (divi64 scale div_rem))
+    (let (w whole) (divi64 rounded frac_mod))
+    (let (w frac) (modi64 rounded frac_mod))
+    (buf_push_i64 (inout out) whole)
+    (if (gt32 dec 0)
+      (then
+        (dbuf_push out '.')
+        (var p I64 (divi64 frac_mod 10))
+        (var f I64 frac)
+        (for (_i 0..dec)
+          (let (w dig) (divi64 f p))
+          (dbuf_push out (add8 '0' (cast U8 dig)))
+          (assign f (modi64 f p))
+          (if (gti64 p 1) (then (assign p (divi64 p 10)))))))))
+
+; Parses a decimal number (optional '-', optional '.') from a byte span into nanometres.
+(fn span_parse_mm_nm (params (read b (DynBuf U8)) (w sp StrSpan)) (ret (Res I64))
+  (body
+    (let (w t) (buf_trim_span (read b) sp))
+    (let (w n) (get t len))
+    (if (eq32 n 0) (then (return (Err ErrInvalid))))
+    (var i U32 0)
+    (var neg Bool false)
+    (let (w first) (dbuf_get b (get t off)))
+    (if (eq8 first '-')
+      (then
+        (assign neg true)
+        (assign i 1))
+      (else
+        (if (eq8 first '+') (then (assign i 1)))))
+    (if (ge32 i n) (then (return (Err ErrInvalid))))
+    (var whole I64 0)
+    (var frac I64 0)
+    (var frac_scale I64 100000)
+    (var in_frac Bool false)
+    (var saw_digit Bool false)
+    (while (lt32 i n)
+      (let (w ch) (dbuf_get b (add32 (get t off) i)))
+      (if (eq8 ch '.')
+        (then
+          (if in_frac (then (return (Err ErrInvalid))))
+          (assign in_frac true))
+        (else
+          (if (andb (ge8 ch '0') (le8 ch '9'))
+            (then
+              (assign saw_digit true)
+              (let (w d) (cast I64 (sub8 ch '0')))
+              (if in_frac
+                (then
+                  (if (gei64 frac_scale 1)
+                    (then
+                      (assign frac (addi64 frac (muli64 d frac_scale)))
+                      (assign frac_scale (divi64 frac_scale 10)))))
+                (else
+                  (assign whole (addi64 (muli64 whole 10) d)))))
+            (else (return (Err ErrInvalid))))))
+      (assign i (add32 i 1)))
+    (if (notb saw_digit) (then (return (Err ErrInvalid))))
+    (var total I64 (addi64 (muli64 whole NM_PER_MM) frac))
+    (if neg (then (assign total (subi64 0 total))))
+    (return (Ok total))))
+
+; ---- Core POD structs -------------------------------------------------------
+
+(struct PointNm
+  (x I64)
+  (y I64))
+
+(struct RectNm
+  (min_x I64)
+  (min_y I64)
+  (max_x I64)
+  (max_y I64))
+
+(struct DesignRules
+  (min_clearance_nm I64)
+  (edge_clearance_nm I64)
+  (min_trace_w_nm I64)
+  (min_drill_nm I64)
+  (min_annular_nm I64)
+  (default_trace_w_nm I64)
+  (default_via_drill_nm I64)
+  (default_via_diam_nm I64))
+
+; JLCPCB 2-layer standard manufacturing rules (all in nanometres).
+(fn design_rules_default (params) (ret DesignRules)
+  (body
+    (return (DesignRules
+        :min_clearance_nm 200000
+        :edge_clearance_nm 300000
+        :min_trace_w_nm 150000
+        :min_drill_nm 300000
+        :min_annular_nm 150000
+        :default_trace_w_nm 250000
+        :default_via_drill_nm 300000
+        :default_via_diam_nm 600000))))
+
+(struct Footprint
+  (ref StrSpan)
+  (value StrSpan)
+  (key StrSpan)
+  (lcsc StrSpan)
+  (mpn StrSpan)
+  (x_nm I64)
+  (y_nm I64)
+  (rot_deg I32)
+  (layer U32)
+  (body_w_nm I64)
+  (body_h_nm I64)
+  (pinned Bool)
+  (fiducial Bool))
+
+(struct Pad
+  (fp_idx U32)
+  (num StrSpan)
+  (name StrSpan)
+  (ox_nm I64)
+  (oy_nm I64)
+  (w_nm I64)
+  (h_nm I64)
+  (layer U32)
+  (drill_nm I64)
+  (net StrSpan))
+
+(struct Trace
+  (layer U32)
+  (x1_nm I64)
+  (y1_nm I64)
+  (x2_nm I64)
+  (y2_nm I64)
+  (width_nm I64)
+  (net StrSpan))
+
+(struct Via
+  (x_nm I64)
+  (y_nm I64)
+  (drill_nm I64)
+  (diam_nm I64)
+  (net StrSpan))
+
+(struct Pour
+  (layer U32)
+  (net StrSpan)
+  (min_x_nm I64)
+  (min_y_nm I64)
+  (max_x_nm I64)
+  (max_y_nm I64))
+
+(struct MountHole
+  (x_nm I64)
+  (y_nm I64)
+  (diam_nm I64)
+  (keepout_nm I64)
+  (label StrSpan))
+
+(struct Symbol
+  (ref StrSpan)
+  (value StrSpan)
+  (key StrSpan)
+  (kind U32)
+  (lcsc StrSpan)
+  (mpn StrSpan)
+  (x_nm I64)
+  (y_nm I64))
+
+(struct SchPin
+  (sym_idx U32)
+  (num StrSpan)
+  (name StrSpan)
+  (side U32)
+  (role U32)
+  (net StrSpan))
+
+(struct Net
+  (name StrSpan)
+  (trace_w_nm I64)
+  (clearance_nm I64)
+  (is_power Bool)
+  (is_gnd Bool))
+
+(struct DrcItem
+  (kind U32)
+  (severity U32)
+  (net StrSpan)
+  (msg StrSpan)
+  (x_nm I64)
+  (y_nm I64))
+
+; Linear Project owning the complete schematic, netlist, PCB, and DRC state.
+(struct Project linear
+  (pool (DynBuf U8))
+  (name StrSpan)
+  (outline_w_nm I64)
+  (outline_h_nm I64)
+  (corner_r_nm I64)
+  (rules DesignRules)
+  (footprints (DynBuf Footprint))
+  (pads (DynBuf Pad))
+  (traces (DynBuf Trace))
+  (vias (DynBuf Via))
+  (pours (DynBuf Pour))
+  (holes (DynBuf MountHole))
+  (symbols (DynBuf Symbol))
+  (pins (DynBuf SchPin))
+  (nets (DynBuf Net))
+  (drc_items (DynBuf DrcItem))
+  (erc_errors U32)
+  (erc_warnings U32)
+  (drc_errors U32)
+  (drc_warnings U32))
+
+(fn project_new (params (w name Str)) (ret Project)
+  (body
+    (let (1 pool) (dbuf_new U8 1024))
+    (let (w n_off) (dbuf_len pool))
+    (buf_push_str (inout pool) name)
+    (let (w n_sp) (StrSpan n_off (sub32 (dbuf_len pool) n_off)))
+    (return (Project
+        :pool pool
+        :name n_sp
+        :outline_w_nm 60000000
+        :outline_h_nm 40000000
+        :corner_r_nm 2000000
+        :rules (design_rules_default)
+        :footprints (dbuf_new Footprint 32)
+        :pads (dbuf_new Pad 128)
+        :traces (dbuf_new Trace 256)
+        :vias (dbuf_new Via 64)
+        :pours (dbuf_new Pour 4)
+        :holes (dbuf_new MountHole 8)
+        :symbols (dbuf_new Symbol 32)
+        :pins (dbuf_new SchPin 128)
+        :nets (dbuf_new Net 64)
+        :drc_items (dbuf_new DrcItem 64)
+        :erc_errors 0
+        :erc_warnings 0
+        :drc_errors 0
+        :drc_warnings 0))))
+
+(fn project_free (params (1 p Project)) (ret Unit)
+  (body
+    (unpack p (:pool pool :footprints fps :pads pads :traces traces :vias vias :pours pours :holes holes :symbols syms :pins pins :nets nets :drc_items drc))
+    (dbuf_free pool)
+    (dbuf_free fps)
+    (dbuf_free pads)
+    (dbuf_free traces)
+    (dbuf_free vias)
+    (dbuf_free pours)
+    (dbuf_free holes)
+    (dbuf_free syms)
+    (dbuf_free pins)
+    (dbuf_free nets)
+    (dbuf_free drc)))
+
+; ---- String pool helpers ----------------------------------------------------
+
+(fn proj_intern_str (params (inout p Project) (w s Str)) (ret StrSpan)
+  (body
+    (let (w n) (str_len s))
+    (if (eq32 n 0) (then (return (StrSpan 0 0))))
+    (let (w off) (dbuf_len (field p pool)))
+    (buf_push_str (inout (field p pool)) s)
+    (return (StrSpan off (sub32 (dbuf_len (field p pool)) off)))))
+
+(fn proj_intern_buf (params (inout p Project) (read b (DynBuf U8))) (ret StrSpan)
+  (body
+    (let (w n) (dbuf_len b))
+    (if (eq32 n 0) (then (return (StrSpan 0 0))))
+    (let (w off) (dbuf_len (field p pool)))
+    (buf_push_buf (inout (field p pool)) (read b))
+    (return (StrSpan off (sub32 (dbuf_len (field p pool)) off)))))
+
+(fn proj_intern_slice (params (inout p Project) (read src (DynBuf U8)) (w sp StrSpan)) (ret StrSpan)
+  (body
+    (let (w n) (get sp len))
+    (if (eq32 n 0) (then (return (StrSpan 0 0))))
+    (let (w off) (dbuf_len (field p pool)))
+    (buf_push_span (inout (field p pool)) (read src) sp)
+    (return (StrSpan off n))))
+
+(fn proj_span_push (params (read p Project) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_span (inout out) (read (field p pool)) sp)))
+
+(fn proj_span_eq_str (params (read p Project) (w sp StrSpan) (w s Str)) (ret Bool)
+  (body
+    (let (w n) (get sp len))
+    (if (ne32 n (str_len s)) (then (return false)))
+    (for (i 0..n)
+      (if (ne8 (dbuf_get (field p pool) (add32 (get sp off) i)) (str_get s i))
+        (then (return false))))
+    (return true)))
+
+(fn proj_span_eq_buf (params (read p Project) (w sp StrSpan) (read b (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (get sp len))
+    (if (ne32 n (dbuf_len b)) (then (return false)))
+    (for (i 0..n)
+      (if (ne8 (dbuf_get (field p pool) (add32 (get sp off) i)) (dbuf_get b i))
+        (then (return false))))
+    (return true)))
+
+(fn proj_span_eq (params (read p Project) (w a StrSpan) (w b StrSpan)) (ret Bool)
+  (body
+    (let (w na) (get a len))
+    (if (ne32 na (get b len)) (then (return false)))
+    (for (i 0..na)
+      (if (ne8 (dbuf_get (field p pool) (add32 (get a off) i)) (dbuf_get (field p pool) (add32 (get b off) i)))
+        (then (return false))))
+    (return true)))
+
+(fn proj_span_cmp (params (read p Project) (w a StrSpan) (w b StrSpan)) (ret I32)
+  (body
+    (let (w na) (get a len))
+    (let (w nb) (get b len))
+    (var m U32 na)
+    (if (lt32 nb m) (then (assign m nb)))
+    (for (i 0..m)
+      (let (w ca) (dbuf_get (field p pool) (add32 (get a off) i)))
+      (let (w cb) (dbuf_get (field p pool) (add32 (get b off) i)))
+      (if (lt8 ca cb) (then (return -1)))
+      (if (gt8 ca cb) (then (return 1))))
+    (if (lt32 na nb) (then (return -1)))
+    (if (gt32 na nb) (then (return 1)))
+    (return 0)))
+
+; ---- Geometry helpers -------------------------------------------------------
+
+(fn pad_world_center (params (w fp Footprint) (w pad Pad)) (ret PointNm)
+  (body
+    (let (w rot) (norm_rot_deg (get fp rot_deg)))
+    (let (w ox) (get pad ox_nm))
+    (let (w oy) (get pad oy_nm))
+    (var rx I64 ox)
+    (var ry I64 oy)
+    (if (eqi32 rot 90)
+      (then
+        (assign rx (subi64 0 oy))
+        (assign ry ox))
+      (else
+        (if (eqi32 rot 180)
+          (then
+            (assign rx (subi64 0 ox))
+            (assign ry (subi64 0 oy)))
+          (else
+            (if (eqi32 rot 270)
+              (then
+                (assign rx oy)
+                (assign ry (subi64 0 ox)))
+              (else
+                (if (nei32 rot 0)
+                  (then
+                    (let (w rad) (divf64 (mulf64 (cast F64 rot) 3.141592653589793) 180.0))
+                    (let (w cs) (cosf64 rad))
+                    (let (w sn) (sinf64 rad))
+                    (let (w fx) (cast F64 ox))
+                    (let (w fy) (cast F64 oy))
+                    (assign rx (cast I64 (subf64 (mulf64 fx cs) (mulf64 fy sn))))
+                    (assign ry (cast I64 (addf64 (mulf64 fx sn) (mulf64 fy cs))))))))))))
+    (return (PointNm (addi64 (get fp x_nm) rx) (addi64 (get fp y_nm) ry)))))
+
+(fn pad_world_rect (params (w fp Footprint) (w pad Pad)) (ret RectNm)
+  (body
+    (let (w c) (pad_world_center fp pad))
+    (let (w rot) (norm_rot_deg (get fp rot_deg)))
+    (var pw I64 (get pad w_nm))
+    (var ph I64 (get pad h_nm))
+    (if (orb (eqi32 rot 90) (eqi32 rot 270))
+      (then
+        (let (w tmp) pw)
+        (assign pw ph)
+        (assign ph tmp)))
+    (let (w hw) (divi64 pw 2))
+    (let (w hh) (divi64 ph 2))
+    (return (RectNm (subi64 (get c x) hw) (subi64 (get c y) hh) (addi64 (get c x) hw) (addi64 (get c y) hh)))))
+
+(fn fp_world_body_rect (params (w fp Footprint)) (ret RectNm)
+  (body
+    (let (w rot) (norm_rot_deg (get fp rot_deg)))
+    (var bw I64 (get fp body_w_nm))
+    (var bh I64 (get fp body_h_nm))
+    (if (orb (eqi32 rot 90) (eqi32 rot 270))
+      (then
+        (let (w tmp) bw)
+        (assign bw bh)
+        (assign bh tmp)))
+    (let (w hw) (divi64 bw 2))
+    (let (w hh) (divi64 bh 2))
+    (return (RectNm (subi64 (get fp x_nm) hw) (subi64 (get fp y_nm) hh) (addi64 (get fp x_nm) hw) (addi64 (get fp y_nm) hh)))))
+
+(fn pad_occupies_layer (params (w pad Pad) (w layer U32)) (ret Bool)
+  (body
+    (if (gti64 (get pad drill_nm) 0) (then (return true)))
+    (if (eq32 (get pad layer) LAYER_BOTH) (then (return true)))
+    (return (eq32 (get pad layer) layer))))
+
+(fn pads_share_layer (params (w a Pad) (w b Pad)) (ret Bool)
+  (body
+    (if (orb (gti64 (get a drill_nm) 0) (gti64 (get b drill_nm) 0)) (then (return true)))
+    (if (orb (eq32 (get a layer) LAYER_BOTH) (eq32 (get b layer) LAYER_BOTH)) (then (return true)))
+    (return (eq32 (get a layer) (get b layer)))))
+
+; ---- Project lookup & mutation helpers --------------------------------------
+
+(fn proj_set_outline (params (inout p Project) (w w_nm I64) (w h_nm I64) (w corner_r_nm I64)) (ret Unit)
+  (body
+    (set! p outline_w_nm (i64_max w_nm 1000000))
+    (set! p outline_h_nm (i64_max h_nm 1000000))
+    (set! p corner_r_nm (i64_max corner_r_nm 0))))
+
+(fn proj_find_fp_str (params (read p Project) (w ref Str)) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p footprints)))
+    (for (i 0..n)
+      (let (w fp) (dbuf_get (field p footprints) i))
+      (if (proj_span_eq_str (read p) (get fp ref) ref) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_find_fp_buf (params (read p Project) (read ref (DynBuf U8))) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p footprints)))
+    (for (i 0..n)
+      (let (w fp) (dbuf_get (field p footprints) i))
+      (if (proj_span_eq_buf (read p) (get fp ref) (read ref)) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_find_sym_str (params (read p Project) (w ref Str)) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p symbols)))
+    (for (i 0..n)
+      (let (w s) (dbuf_get (field p symbols) i))
+      (if (proj_span_eq_str (read p) (get s ref) ref) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_find_sym_buf (params (read p Project) (read ref (DynBuf U8))) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p symbols)))
+    (for (i 0..n)
+      (let (w s) (dbuf_get (field p symbols) i))
+      (if (proj_span_eq_buf (read p) (get s ref) (read ref)) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_find_net_str (params (read p Project) (w name Str)) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p nets)))
+    (for (i 0..n)
+      (let (w nt) (dbuf_get (field p nets) i))
+      (if (proj_span_eq_str (read p) (get nt name) name) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_find_net_buf (params (read p Project) (read name (DynBuf U8))) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p nets)))
+    (for (i 0..n)
+      (let (w nt) (dbuf_get (field p nets) i))
+      (if (proj_span_eq_buf (read p) (get nt name) (read name)) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_find_net_span (params (read p Project) (w name StrSpan)) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field p nets)))
+    (for (i 0..n)
+      (let (w nt) (dbuf_get (field p nets) i))
+      (if (proj_span_eq (read p) (get nt name) name) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn proj_is_gnd_name (params (read p Project) (w sp StrSpan)) (ret Bool)
+  (body
+    (return (orb (proj_span_eq_str (read p) sp "GND") (proj_span_eq_str (read p) sp "AGND")))))
+
+(fn proj_is_power_name (params (read p Project) (w sp StrSpan)) (ret Bool)
+  (body
+    (if (proj_is_gnd_name (read p) sp) (then (return true)))
+    (if (orb (proj_span_eq_str (read p) sp "VCC") (proj_span_eq_str (read p) sp "VDD")) (then (return true)))
+    (if (gt32 (get sp len) 0)
+      (then
+        (let (w c0) (dbuf_get (field p pool) (get sp off)))
+        (if (orb (eq8 c0 '+') (eq8 c0 '-')) (then (return true)))))
+    (return (orb (proj_span_eq_str (read p) sp "3V3") (proj_span_eq_str (read p) sp "5V")))))
+
+(fn proj_ensure_net_buf (params (inout p Project) (read name (DynBuf U8))) (ret U32)
+  (body
+    (let (w existing) (proj_find_net_buf (read p) (read name)))
+    (if (ne32 existing FRAGUA_NONE) (then (return existing)))
+    (let (w nsp) (proj_intern_buf (inout p) (read name)))
+    (let (w is_g) (proj_is_gnd_name (read p) nsp))
+    (let (w is_p) (proj_is_power_name (read p) nsp))
+    (var tw I64 (get (get p rules) default_trace_w_nm))
+    (if is_p (then (assign tw 400000)))
+    (let (w cl) (get (get p rules) min_clearance_nm))
+    (let (w idx) (dbuf_len (field p nets)))
+    (dbuf_push (field p nets) (Net nsp tw cl is_p is_g))
+    (return idx)))
+
+(fn proj_ensure_net_str (params (inout p Project) (w name Str)) (ret U32)
+  (body
+    (let (1 nb) (buf_from_str name))
+    (defer (dbuf_free nb))
+    (return (proj_ensure_net_buf (inout p) (read nb)))))
+
+; Connects symbol pin and matching footprint pad (by pin number or pin name) to `net_name`.
+(fn proj_connect_buf (params (inout p Project) (read net_name (DynBuf U8)) (read ref (DynBuf U8)) (read pin_tok (DynBuf U8))) (ret Bool)
+  (body
+    (let (w nidx) (proj_ensure_net_buf (inout p) (read net_name)))
+    (let (w nt) (dbuf_get (field p nets) nidx))
+    (let (w nsp) (get nt name))
+    (var matched Bool false)
+    ; 1. Connect schematic pin if symbol exists
+    (let (w sidx) (proj_find_sym_buf (read p) (read ref)))
+    (if (ne32 sidx FRAGUA_NONE)
+      (then
+        (let (w np) (dbuf_len (field p pins)))
+        (for (i 0..np)
+          (let (w pin) (dbuf_get (field p pins) i))
+          (if (eq32 (get pin sym_idx) sidx)
+            (then
+              (if (orb (proj_span_eq_buf (read p) (get pin num) (read pin_tok))
+                  (proj_span_eq_buf (read p) (get pin name) (read pin_tok)))
+                (then
+                  (dbuf_set (field p pins) i (setf pin net nsp))
+                  (assign matched true))))))))
+    ; 2. Connect board pad if footprint exists
+    (let (w fidx) (proj_find_fp_buf (read p) (read ref)))
+    (if (ne32 fidx FRAGUA_NONE)
+      (then
+        (let (w np) (dbuf_len (field p pads)))
+        (for (i 0..np)
+          (let (w pad) (dbuf_get (field p pads) i))
+          (if (eq32 (get pad fp_idx) fidx)
+            (then
+              (if (orb (proj_span_eq_buf (read p) (get pad num) (read pin_tok))
+                  (proj_span_eq_buf (read p) (get pad name) (read pin_tok)))
+                (then
+                  (dbuf_set (field p pads) i (setf pad net nsp))
+                  (assign matched true))))))))
+    (return matched)))
+
+(fn proj_connect_str (params (inout p Project) (w net_name Str) (w ref Str) (w pin_tok Str)) (ret Bool)
+  (body
+    (let (1 nb) (buf_from_str net_name))
+    (let (1 rb) (buf_from_str ref))
+    (let (1 pb) (buf_from_str pin_tok))
+    (defer (dbuf_free pb) (dbuf_free rb) (dbuf_free nb))
+    (return (proj_connect_buf (inout p) (read nb) (read rb) (read pb)))))
+
+(fn proj_add_trace (params (inout p Project) (w layer U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w width I64) (w net StrSpan)) (ret Unit)
+  (body
+    (dbuf_push (field p traces) (Trace layer x1 y1 x2 y2 width net))))
+
+(fn proj_add_via (params (inout p Project) (w x I64) (w y I64) (w drill I64) (w diam I64) (w net StrSpan)) (ret Unit)
+  (body
+    (dbuf_push (field p vias) (Via x y drill diam net))))
+
+(fn proj_add_pour (params (inout p Project) (w layer U32) (w net StrSpan)) (ret Unit)
+  (body
+    (dbuf_push (field p pours) (Pour layer net 0 0 0 0))))
+
+(fn proj_add_hole (params (inout p Project) (w x I64) (w y I64) (w diam I64) (w keepout I64) (w label Str)) (ret Unit)
+  (body
+    (let (w lsp) (proj_intern_str (inout p) label))
+    (dbuf_push (field p holes) (MountHole x y diam keepout lsp))))
+
+(fn proj_clear_routing (params (inout p Project)) (ret Unit)
+  (body
+    (dbuf_clear (field p traces))
+    (dbuf_clear (field p vias))))
+
+; ---- JSON persistence (.fragua format) --------------------------------------
+
+(fn json_push_escaped_span (params (read p Project) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_push out '"')
+    (let (w n) (get sp len))
+    (for (i 0..n)
+      (let (w ch) (dbuf_get (field p pool) (add32 (get sp off) i)))
+      (if (eq8 ch '"')
+        (then (buf_push_str (inout out) "\\\""))
+        (else
+          (if (eq8 ch '\\')
+            (then (buf_push_str (inout out) "\\\\"))
+            (else
+              (if (eq8 ch '\n')
+                (then (buf_push_str (inout out) "\\n"))
+                (else (dbuf_push out ch))))))))
+    (dbuf_push out '"')))
+
+(fn project_to_json (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "{\"name\":")
+    (json_push_escaped_span (read p) (get p name) (inout out))
+    (buf_push_str (inout out) ",\"version\":\"2.0.0-kernite\",\"board\":{\"outline_w_nm\":")
+    (buf_push_i64 (inout out) (get p outline_w_nm))
+    (buf_push_str (inout out) ",\"outline_h_nm\":")
+    (buf_push_i64 (inout out) (get p outline_h_nm))
+    (buf_push_str (inout out) ",\"corner_r_nm\":")
+    (buf_push_i64 (inout out) (get p corner_r_nm))
+    (buf_push_str (inout out) ",\"footprints\":[")
+    (let (w nfp) (dbuf_len (field p footprints)))
+    (for (i 0..nfp)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (let (w fp) (dbuf_get (field p footprints) i))
+      (buf_push_str (inout out) "{\"ref\":")
+      (json_push_escaped_span (read p) (get fp ref) (inout out))
+      (buf_push_str (inout out) ",\"value\":")
+      (json_push_escaped_span (read p) (get fp value) (inout out))
+      (buf_push_str (inout out) ",\"key\":")
+      (json_push_escaped_span (read p) (get fp key) (inout out))
+      (buf_push_str (inout out) ",\"lcsc\":")
+      (json_push_escaped_span (read p) (get fp lcsc) (inout out))
+      (buf_push_str (inout out) ",\"mpn\":")
+      (json_push_escaped_span (read p) (get fp mpn) (inout out))
+      (buf_push_str (inout out) ",\"x_nm\":")
+      (buf_push_i64 (inout out) (get fp x_nm))
+      (buf_push_str (inout out) ",\"y_nm\":")
+      (buf_push_i64 (inout out) (get fp y_nm))
+      (buf_push_str (inout out) ",\"rot_deg\":")
+      (buf_push_i64 (inout out) (cast I64 (get fp rot_deg)))
+      (buf_push_str (inout out) ",\"layer\":")
+      (buf_push_u32 (inout out) (get fp layer))
+      (buf_push_str (inout out) ",\"body_w_nm\":")
+      (buf_push_i64 (inout out) (get fp body_w_nm))
+      (buf_push_str (inout out) ",\"body_h_nm\":")
+      (buf_push_i64 (inout out) (get fp body_h_nm))
+      (buf_push_str (inout out) ",\"pads\":[")
+      (var pfirst Bool true)
+      (let (w np) (dbuf_len (field p pads)))
+      (for (j 0..np)
+        (let (w pd) (dbuf_get (field p pads) j))
+        (if (eq32 (get pd fp_idx) i)
+          (then
+            (if (notb pfirst) (then (dbuf_push out ',')))
+            (assign pfirst false)
+            (buf_push_str (inout out) "{\"num\":")
+            (json_push_escaped_span (read p) (get pd num) (inout out))
+            (buf_push_str (inout out) ",\"name\":")
+            (json_push_escaped_span (read p) (get pd name) (inout out))
+            (buf_push_str (inout out) ",\"ox_nm\":")
+            (buf_push_i64 (inout out) (get pd ox_nm))
+            (buf_push_str (inout out) ",\"oy_nm\":")
+            (buf_push_i64 (inout out) (get pd oy_nm))
+            (buf_push_str (inout out) ",\"w_nm\":")
+            (buf_push_i64 (inout out) (get pd w_nm))
+            (buf_push_str (inout out) ",\"h_nm\":")
+            (buf_push_i64 (inout out) (get pd h_nm))
+            (buf_push_str (inout out) ",\"layer\":")
+            (buf_push_u32 (inout out) (get pd layer))
+            (buf_push_str (inout out) ",\"drill_nm\":")
+            (buf_push_i64 (inout out) (get pd drill_nm))
+            (buf_push_str (inout out) ",\"net\":")
+            (json_push_escaped_span (read p) (get pd net) (inout out))
+            (dbuf_push out '}'))))
+      (buf_push_str (inout out) "]}"))
+    (buf_push_str (inout out) "],\"traces\":[")
+    (let (w ntr) (dbuf_len (field p traces)))
+    (for (i 0..ntr)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (let (w tr) (dbuf_get (field p traces) i))
+      (buf_push_str (inout out) "{\"layer\":")
+      (buf_push_u32 (inout out) (get tr layer))
+      (buf_push_str (inout out) ",\"x1_nm\":")
+      (buf_push_i64 (inout out) (get tr x1_nm))
+      (buf_push_str (inout out) ",\"y1_nm\":")
+      (buf_push_i64 (inout out) (get tr y1_nm))
+      (buf_push_str (inout out) ",\"x2_nm\":")
+      (buf_push_i64 (inout out) (get tr x2_nm))
+      (buf_push_str (inout out) ",\"y2_nm\":")
+      (buf_push_i64 (inout out) (get tr y2_nm))
+      (buf_push_str (inout out) ",\"width_nm\":")
+      (buf_push_i64 (inout out) (get tr width_nm))
+      (buf_push_str (inout out) ",\"net\":")
+      (json_push_escaped_span (read p) (get tr net) (inout out))
+      (dbuf_push out '}'))
+    (buf_push_str (inout out) "],\"vias\":[")
+    (let (w nvi) (dbuf_len (field p vias)))
+    (for (i 0..nvi)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (let (w v) (dbuf_get (field p vias) i))
+      (buf_push_str (inout out) "{\"x_nm\":")
+      (buf_push_i64 (inout out) (get v x_nm))
+      (buf_push_str (inout out) ",\"y_nm\":")
+      (buf_push_i64 (inout out) (get v y_nm))
+      (buf_push_str (inout out) ",\"drill_nm\":")
+      (buf_push_i64 (inout out) (get v drill_nm))
+      (buf_push_str (inout out) ",\"diam_nm\":")
+      (buf_push_i64 (inout out) (get v diam_nm))
+      (buf_push_str (inout out) ",\"net\":")
+      (json_push_escaped_span (read p) (get v net) (inout out))
+      (dbuf_push out '}'))
+    (buf_push_str (inout out) "],\"pours\":[")
+    (let (w npo) (dbuf_len (field p pours)))
+    (for (i 0..npo)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (let (w po) (dbuf_get (field p pours) i))
+      (buf_push_str (inout out) "{\"layer\":")
+      (buf_push_u32 (inout out) (get po layer))
+      (buf_push_str (inout out) ",\"net\":")
+      (json_push_escaped_span (read p) (get po net) (inout out))
+      (dbuf_push out '}'))
+    (buf_push_str (inout out) "],\"holes\":[")
+    (let (w nho) (dbuf_len (field p holes)))
+    (for (i 0..nho)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (let (w h) (dbuf_get (field p holes) i))
+      (buf_push_str (inout out) "{\"x_nm\":")
+      (buf_push_i64 (inout out) (get h x_nm))
+      (buf_push_str (inout out) ",\"y_nm\":")
+      (buf_push_i64 (inout out) (get h y_nm))
+      (buf_push_str (inout out) ",\"diam_nm\":")
+      (buf_push_i64 (inout out) (get h diam_nm))
+      (buf_push_str (inout out) ",\"keepout_nm\":")
+      (buf_push_i64 (inout out) (get h keepout_nm))
+      (buf_push_str (inout out) ",\"label\":")
+      (json_push_escaped_span (read p) (get h label) (inout out))
+      (dbuf_push out '}'))
+    (buf_push_str (inout out) "]},\"nets\":[")
+    (let (w nnt) (dbuf_len (field p nets)))
+    (for (i 0..nnt)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (let (w nt) (dbuf_get (field p nets) i))
+      (buf_push_str (inout out) "{\"name\":")
+      (json_push_escaped_span (read p) (get nt name) (inout out))
+      (buf_push_str (inout out) ",\"trace_w_nm\":")
+      (buf_push_i64 (inout out) (get nt trace_w_nm))
+      (buf_push_str (inout out) ",\"clearance_nm\":")
+      (buf_push_i64 (inout out) (get nt clearance_nm))
+      (dbuf_push out '}'))
+    (buf_push_str (inout out) "],\"drc\":{\"errors\":")
+    (buf_push_u32 (inout out) (get p drc_errors))
+    (buf_push_str (inout out) ",\"warnings\":")
+    (buf_push_u32 (inout out) (get p drc_warnings))
+    (buf_push_str (inout out) ",\"erc_errors\":")
+    (buf_push_u32 (inout out) (get p erc_errors))
+    (buf_push_str (inout out) ",\"erc_warnings\":")
+    (buf_push_u32 (inout out) (get p erc_warnings))
+    (buf_push_str (inout out) "}}")))
+
+(fn jget_i64_def (params (read doc JsonDoc) (w obj U32) (w key Str) (w def_v I64)) (ret I64)
+  (body
+    (match (json_obj_get_str (read doc) obj key)
+      (None (return def_v))
+      ((Some idx)
+        (match (json_as_f64 (read doc) idx)
+          ((Some f) (return (cast I64 f)))
+          (None (return def_v)))))))
+
+(fn jget_str_intern (params (read doc JsonDoc) (w obj U32) (w key Str) (inout p Project)) (ret StrSpan)
+  (body
+    (match (json_obj_get_str (read doc) obj key)
+      (None (return (StrSpan 0 0)))
+      ((Some idx)
+        (let (1 tmp) (dbuf_new U8 64))
+        (defer (dbuf_free tmp))
+        (if (json_str_push (read doc) idx (inout tmp))
+          (then (return (proj_intern_buf (inout p) (read tmp))))
+          (else (return (StrSpan 0 0))))))))
+
+(fn project_from_doc (params (read doc JsonDoc)) (ret Project)
+  (body
+    (let (w root) (get doc root))
+    (let (1 p) (project_new "untitled"))
+    (let (w nsp) (jget_str_intern (read doc) root "name" (inout p)))
+    (if (gt32 (get nsp len) 0) (then (set! p name nsp)))
+    (match (json_obj_get_str (read doc) root "board")
+      (None)
+      ((Some brd)
+        (set! p outline_w_nm (jget_i64_def (read doc) brd "outline_w_nm" 60000000))
+        (set! p outline_h_nm (jget_i64_def (read doc) brd "outline_h_nm" 40000000))
+        (set! p corner_r_nm (jget_i64_def (read doc) brd "corner_r_nm" 2000000))
+        (match (json_obj_get_str (read doc) brd "footprints")
+          (None)
+          ((Some arr)
+            (let (w n) (json_arr_len (read doc) arr))
+            (for (i 0..n)
+              (match (json_arr_get (read doc) arr i)
+                (None)
+                ((Some fobj)
+                  (let (w fp_idx) (dbuf_len (field p footprints)))
+                  (let (w r_sp) (jget_str_intern (read doc) fobj "ref" (inout p)))
+                  (let (w v_sp) (jget_str_intern (read doc) fobj "value" (inout p)))
+                  (let (w k_sp) (jget_str_intern (read doc) fobj "key" (inout p)))
+                  (let (w l_sp) (jget_str_intern (read doc) fobj "lcsc" (inout p)))
+                  (let (w m_sp) (jget_str_intern (read doc) fobj "mpn" (inout p)))
+                  (let (w fx) (jget_i64_def (read doc) fobj "x_nm" 0))
+                  (let (w fy) (jget_i64_def (read doc) fobj "y_nm" 0))
+                  (let (w frot) (cast I32 (jget_i64_def (read doc) fobj "rot_deg" 0)))
+                  (let (w flay) (cast U32 (jget_i64_def (read doc) fobj "layer" 0)))
+                  (let (w fbw) (jget_i64_def (read doc) fobj "body_w_nm" 2000000))
+                  (let (w fbh) (jget_i64_def (read doc) fobj "body_h_nm" 1500000))
+                  (dbuf_push (field p footprints) (Footprint r_sp v_sp k_sp l_sp m_sp fx fy frot flay fbw fbh true false))
+                  (match (json_obj_get_str (read doc) fobj "pads")
+                    (None)
+                    ((Some parr)
+                      (let (w np) (json_arr_len (read doc) parr))
+                      (for (j 0..np)
+                        (match (json_arr_get (read doc) parr j)
+                          (None)
+                          ((Some pobj)
+                            (let (w pnum) (jget_str_intern (read doc) pobj "num" (inout p)))
+                            (let (w pname) (jget_str_intern (read doc) pobj "name" (inout p)))
+                            (let (w pox) (jget_i64_def (read doc) pobj "ox_nm" 0))
+                            (let (w poy) (jget_i64_def (read doc) pobj "oy_nm" 0))
+                            (let (w pw) (jget_i64_def (read doc) pobj "w_nm" 1000000))
+                            (let (w ph) (jget_i64_def (read doc) pobj "h_nm" 1000000))
+                            (let (w play) (cast U32 (jget_i64_def (read doc) pobj "layer" 0)))
+                            (let (w pdr) (jget_i64_def (read doc) pobj "drill_nm" 0))
+                            (let (w pnet) (jget_str_intern (read doc) pobj "net" (inout p)))
+                            (dbuf_push (field p pads) (Pad fp_idx pnum pname pox poy pw ph play pdr pnet))))))))))))
+        (match (json_obj_get_str (read doc) brd "traces")
+          (None)
+          ((Some arr)
+            (let (w n) (json_arr_len (read doc) arr))
+            (for (i 0..n)
+              (match (json_arr_get (read doc) arr i)
+                (None)
+                ((Some tobj)
+                  (let (w tl) (cast U32 (jget_i64_def (read doc) tobj "layer" 0)))
+                  (let (w x1) (jget_i64_def (read doc) tobj "x1_nm" 0))
+                  (let (w y1) (jget_i64_def (read doc) tobj "y1_nm" 0))
+                  (let (w x2) (jget_i64_def (read doc) tobj "x2_nm" 0))
+                  (let (w y2) (jget_i64_def (read doc) tobj "y2_nm" 0))
+                  (let (w tw) (jget_i64_def (read doc) tobj "width_nm" 250000))
+                  (let (w tnet) (jget_str_intern (read doc) tobj "net" (inout p)))
+                  (dbuf_push (field p traces) (Trace tl x1 y1 x2 y2 tw tnet)))))))
+        (match (json_obj_get_str (read doc) brd "vias")
+          (None)
+          ((Some arr)
+            (let (w n) (json_arr_len (read doc) arr))
+            (for (i 0..n)
+              (match (json_arr_get (read doc) arr i)
+                (None)
+                ((Some vobj)
+                  (let (w vx) (jget_i64_def (read doc) vobj "x_nm" 0))
+                  (let (w vy) (jget_i64_def (read doc) vobj "y_nm" 0))
+                  (let (w vdr) (jget_i64_def (read doc) vobj "drill_nm" 300000))
+                  (let (w vdi) (jget_i64_def (read doc) vobj "diam_nm" 600000))
+                  (let (w vnet) (jget_str_intern (read doc) vobj "net" (inout p)))
+                  (dbuf_push (field p vias) (Via vx vy vdr vdi vnet)))))))
+        (match (json_obj_get_str (read doc) brd "pours")
+          (None)
+          ((Some arr)
+            (let (w n) (json_arr_len (read doc) arr))
+            (for (i 0..n)
+              (match (json_arr_get (read doc) arr i)
+                (None)
+                ((Some pobj)
+                  (let (w pl) (cast U32 (jget_i64_def (read doc) pobj "layer" 1)))
+                  (let (w pnet) (jget_str_intern (read doc) pobj "net" (inout p)))
+                  (dbuf_push (field p pours) (Pour pl pnet 0 0 0 0)))))))
+        (match (json_obj_get_str (read doc) brd "holes")
+          (None)
+          ((Some arr)
+            (let (w n) (json_arr_len (read doc) arr))
+            (for (i 0..n)
+              (match (json_arr_get (read doc) arr i)
+                (None)
+                ((Some hobj)
+                  (let (w hx) (jget_i64_def (read doc) hobj "x_nm" 0))
+                  (let (w hy) (jget_i64_def (read doc) hobj "y_nm" 0))
+                  (let (w hd) (jget_i64_def (read doc) hobj "diam_nm" 3200000))
+                  (let (w hk) (jget_i64_def (read doc) hobj "keepout_nm" 500000))
+                  (let (w hlbl) (jget_str_intern (read doc) hobj "label" (inout p)))
+                  (dbuf_push (field p holes) (MountHole hx hy hd hk hlbl)))))))))
+    (match (json_obj_get_str (read doc) root "nets")
+      (None)
+      ((Some arr)
+        (let (w n) (json_arr_len (read doc) arr))
+        (for (i 0..n)
+          (match (json_arr_get (read doc) arr i)
+            (None)
+            ((Some nobj)
+              (let (w nsp2) (jget_str_intern (read doc) nobj "name" (inout p)))
+              (let (w ntw) (jget_i64_def (read doc) nobj "trace_w_nm" 250000))
+              (let (w ncl) (jget_i64_def (read doc) nobj "clearance_nm" 200000))
+              (let (w is_g) (proj_is_gnd_name (read p) nsp2))
+              (let (w is_p) (proj_is_power_name (read p) nsp2))
+              (dbuf_push (field p nets) (Net nsp2 ntw ncl is_p is_g)))))))
+    (return p)))
+
+; Parses a Fragua v2 JSON project back into a Project.
+(fn project_from_json (params (read src (DynBuf U8))) (ret (Res Project))
+  (body
+    (match (json_parse_buf (read src))
+      ((ErrJson e _) (return (Err e)))
+      ((OkJson doc)
+        (let (1 p) (project_from_doc (read doc)))
+        (json_doc_free doc)
+        (return (Ok p))))))

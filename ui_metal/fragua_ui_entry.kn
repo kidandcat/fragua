@@ -1,0 +1,4 @@
+; Pure Kernite UI entrypoint for Fragua Desktop Metal app.
+; Re-exports src/ui_app.kn (0 backend dependencies, 0 extern).
+
+(import "../src/ui_app.kn")

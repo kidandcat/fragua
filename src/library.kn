@@ -1,0 +1,317 @@
+; Fragua built-in IPC-7351B footprint & schematic symbol library,
+; plus realistic demo board builder (ESP32-S3 LoRa Sensor Carrier).
+
+(import "model.kn")
+
+(fn lib_add_pad (params (inout p Project) (w fp_idx U32) (w num Str) (w name Str) (w ox_nm I64) (w oy_nm I64) (w w_nm I64) (w h_nm I64) (w layer U32) (w drill_nm I64)) (ret Unit)
+  (body
+    (let (w nsp) (proj_intern_str (inout p) num))
+    (let (w nmsp) (proj_intern_str (inout p) name))
+    (dbuf_push (field p pads) (Pad fp_idx nsp nmsp ox_nm oy_nm w_nm h_nm layer drill_nm (StrSpan 0 0)))))
+
+(fn lib_add_pad_u32 (params (inout p Project) (w fp_idx U32) (w idx U32) (w name Str) (w ox_nm I64) (w oy_nm I64) (w w_nm I64) (w h_nm I64) (w layer U32) (w drill_nm I64)) (ret Unit)
+  (body
+    (let (1 nb) (dbuf_new U8 12))
+    (defer (dbuf_free nb))
+    (buf_push_u32 (inout nb) idx)
+    (let (w nsp) (proj_intern_buf (inout p) (read nb)))
+    (var nmsp StrSpan nsp)
+    (if (gt32 (str_len name) 0)
+      (then (assign nmsp (proj_intern_str (inout p) name))))
+    (dbuf_push (field p pads) (Pad fp_idx nsp nmsp ox_nm oy_nm w_nm h_nm layer drill_nm (StrSpan 0 0)))))
+
+(fn lib_add_sch_pin (params (inout p Project) (w sym_idx U32) (w num Str) (w name Str) (w side U32) (w role U32)) (ret Unit)
+  (body
+    (let (w nsp) (proj_intern_str (inout p) num))
+    (let (w nmsp) (proj_intern_str (inout p) name))
+    (dbuf_push (field p pins) (SchPin sym_idx nsp nmsp side role (StrSpan 0 0)))))
+
+(fn lib_add_sch_pin_u32 (params (inout p Project) (w sym_idx U32) (w idx U32) (w name Str) (w side U32) (w role U32)) (ret Unit)
+  (body
+    (let (1 nb) (dbuf_new U8 12))
+    (defer (dbuf_free nb))
+    (buf_push_u32 (inout nb) idx)
+    (let (w nsp) (proj_intern_buf (inout p) (read nb)))
+    (var nmsp StrSpan nsp)
+    (if (gt32 (str_len name) 0)
+      (then (assign nmsp (proj_intern_str (inout p) name))))
+    (dbuf_push (field p pins) (SchPin sym_idx nsp nmsp side role (StrSpan 0 0)))))
+
+; Instantiates a library part (both schematic symbol + PCB footprint) at (x_nm, y_nm).
+; Returns the created footprint index.
+(fn lib_place_part (params (inout p Project) (w ref Str) (w key Str) (w value Str) (w lcsc Str) (w mpn Str) (w x_nm I64) (w y_nm I64) (w rot_deg I32)) (ret U32)
+  (body
+    (let (w rsp) (proj_intern_str (inout p) ref))
+    (let (w vsp) (proj_intern_str (inout p) value))
+    (let (w ksp) (proj_intern_str (inout p) key))
+    (let (w lsp) (proj_intern_str (inout p) lcsc))
+    (let (w msp) (proj_intern_str (inout p) mpn))
+    (let (w fp_idx) (dbuf_len (field p footprints)))
+    (let (w sym_idx) (dbuf_len (field p symbols)))
+    (var bw I64 3200000)
+    (var bh I64 1600000)
+    (var skind U32 SYM_RESISTOR)
+
+    ; Determine body geometry & symbol kind by footprint key
+    (if (str_eq key "r_0603") (then (assign bw 3000000) (assign bh 1500000) (assign skind SYM_RESISTOR)))
+    (if (str_eq key "c_0603") (then (assign bw 3000000) (assign bh 1500000) (assign skind SYM_CAPACITOR)))
+    (if (str_eq key "led_0603") (then (assign bw 3000000) (assign bh 1500000) (assign skind SYM_LED)))
+    (if (str_eq key "r_0805") (then (assign bw 3600000) (assign bh 1900000) (assign skind SYM_RESISTOR)))
+    (if (str_eq key "c_0805") (then (assign bw 3600000) (assign bh 1900000) (assign skind SYM_CAPACITOR)))
+    (if (str_eq key "r_1206") (then (assign bw 4600000) (assign bh 2200000) (assign skind SYM_RESISTOR)))
+    (if (str_eq key "sot23") (then (assign bw 3400000) (assign bh 3200000) (assign skind SYM_IC)))
+    (if (str_eq key "soic8") (then (assign bw 7400000) (assign bh 5400000) (assign skind SYM_IC)))
+    (if (str_eq key "header_1x04_2.54mm") (then (assign bw 10400000) (assign bh 2800000) (assign skind SYM_CONNECTOR)))
+    (if (str_eq key "header_1x06_2.54mm") (then (assign bw 15400000) (assign bh 2800000) (assign skind SYM_CONNECTOR)))
+    (if (str_eq key "screw_term_5mm") (then (assign bw 10000000) (assign bh 7000000) (assign skind SYM_CONNECTOR)))
+    (if (str_eq key "esp32_s3_zero") (then (assign bw 20500000) (assign bh 17500000) (assign skind SYM_IC)))
+    (if (str_eq key "lora_sx1262") (then (assign bw 15500000) (assign bh 16500000) (assign skind SYM_IC)))
+
+    (dbuf_push (field p footprints) (Footprint rsp vsp ksp lsp msp x_nm y_nm (norm_rot_deg rot_deg) LAYER_FCU bw bh true false))
+    (dbuf_push (field p symbols) (Symbol rsp vsp ksp skind lsp msp 0 0))
+
+    ; Add pads & schematic pins
+    (if (orb (str_eq key "r_0603") (orb (str_eq key "c_0603") (str_eq key "led_0603")))
+      (then
+        (lib_add_pad (inout p) fp_idx "1" "1" -800000 0 900000 1000000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "2" 800000 0 900000 1000000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "1" "1" PIN_LEFT ROLE_PASSIVE)
+        (lib_add_sch_pin (inout p) sym_idx "2" "2" PIN_RIGHT ROLE_PASSIVE)
+        (return fp_idx)))
+
+    (if (orb (str_eq key "r_0805") (str_eq key "c_0805"))
+      (then
+        (lib_add_pad (inout p) fp_idx "1" "1" -1000000 0 1100000 1300000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "2" 1000000 0 1100000 1300000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "1" "1" PIN_LEFT ROLE_PASSIVE)
+        (lib_add_sch_pin (inout p) sym_idx "2" "2" PIN_RIGHT ROLE_PASSIVE)
+        (return fp_idx)))
+
+    (if (str_eq key "r_1206")
+      (then
+        (lib_add_pad (inout p) fp_idx "1" "1" -1500000 0 1200000 1600000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "2" 1500000 0 1200000 1600000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "1" "1" PIN_LEFT ROLE_PASSIVE)
+        (lib_add_sch_pin (inout p) sym_idx "2" "2" PIN_RIGHT ROLE_PASSIVE)
+        (return fp_idx)))
+
+    (if (str_eq key "sot23")
+      (then
+        (lib_add_pad (inout p) fp_idx "1" "IN" -950000 -1000000 800000 900000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "GND" 950000 -1000000 800000 900000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "3" "OUT" 0 1000000 800000 900000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "1" "IN" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "2" "GND" PIN_BOTTOM ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "3" "OUT" PIN_RIGHT ROLE_POWER_OUT)
+        (return fp_idx)))
+
+    (if (str_eq key "soic8")
+      (then
+        ; 4 pins on left (1..4), 4 pins on right (5..8), pitch 1.27 mm, span 5.4 mm
+        (lib_add_pad (inout p) fp_idx "1" "VDD" -2700000 1905000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "SDA" -2700000 635000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "3" "SCL" -2700000 -635000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "4" "GND" -2700000 -1905000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "5" "INT" 2700000 -1905000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "6" "ADDR" 2700000 -635000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "7" "NC1" 2700000 635000 1500000 650000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "8" "NC2" 2700000 1905000 1500000 650000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "1" "VDD" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "2" "SDA" PIN_LEFT ROLE_BIDIR)
+        (lib_add_sch_pin (inout p) sym_idx "3" "SCL" PIN_LEFT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "4" "GND" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "5" "INT" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "6" "ADDR" PIN_RIGHT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "7" "NC1" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "8" "NC2" PIN_RIGHT ROLE_NC)
+        (return fp_idx)))
+
+    (if (str_eq key "header_1x04_2.54mm")
+      (then
+        (for (i 0..4)
+          (let (w ox) (subi64 (muli64 (cast I64 i) 2540000) 3810000))
+          (lib_add_pad_u32 (inout p) fp_idx (add32 i 1) "" ox 0 1700000 1700000 LAYER_BOTH 1000000)
+          (lib_add_sch_pin_u32 (inout p) sym_idx (add32 i 1) "" PIN_LEFT ROLE_PASSIVE))
+        (return fp_idx)))
+
+    (if (str_eq key "header_1x06_2.54mm")
+      (then
+        (for (i 0..6)
+          (let (w ox) (subi64 (muli64 (cast I64 i) 2540000) 6350000))
+          (lib_add_pad_u32 (inout p) fp_idx (add32 i 1) "" ox 0 1700000 1700000 LAYER_BOTH 1000000)
+          (lib_add_sch_pin_u32 (inout p) sym_idx (add32 i 1) "" PIN_LEFT ROLE_PASSIVE))
+        (return fp_idx)))
+
+    (if (str_eq key "screw_term_5mm")
+      (then
+        (lib_add_pad (inout p) fp_idx "1" "VIN" -2500000 0 2400000 2400000 LAYER_BOTH 1300000)
+        (lib_add_pad (inout p) fp_idx "2" "GND" 2500000 0 2400000 2400000 LAYER_BOTH 1300000)
+        (lib_add_sch_pin (inout p) sym_idx "1" "VIN" PIN_RIGHT ROLE_POWER_OUT)
+        (lib_add_sch_pin (inout p) sym_idx "2" "GND" PIN_RIGHT ROLE_POWER_OUT)
+        (return fp_idx)))
+
+    (if (str_eq key "esp32_s3_zero")
+      (then
+        ; Bottom row: pins 1..8 (x from -8.89 to +8.89 mm, y = -7.62 mm), pitch 2.54 mm
+        (lib_add_pad (inout p) fp_idx "1" "5V" -8890000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "2" "GND" -6350000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "3" "3V3" -3810000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "4" "TX" -1270000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "5" "RX" 1270000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "6" "SDA" 3810000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "7" "SCL" 6350000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "8" "LED" 8890000 -7620000 1600000 1600000 LAYER_BOTH 900000)
+        ; Top row: pins 9..16 (x from +8.89 to -8.89 mm, y = +7.62 mm)
+        (lib_add_pad (inout p) fp_idx "9" "MOSI" 8890000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "10" "MISO" 6350000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "11" "SCK" 3810000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "12" "CS" 1270000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "13" "RST" -1270000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "14" "IRQ" -3810000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "15" "IO1" -6350000 7620000 1600000 1600000 LAYER_BOTH 900000)
+        (lib_add_pad (inout p) fp_idx "16" "IO2" -8890000 7620000 1600000 1600000 LAYER_BOTH 900000)
+
+        (lib_add_sch_pin (inout p) sym_idx "1" "5V" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "2" "GND" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "3" "3V3" PIN_LEFT ROLE_POWER_OUT)
+        (lib_add_sch_pin (inout p) sym_idx "4" "TX" PIN_LEFT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "5" "RX" PIN_LEFT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "6" "SDA" PIN_LEFT ROLE_BIDIR)
+        (lib_add_sch_pin (inout p) sym_idx "7" "SCL" PIN_LEFT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "8" "LED" PIN_LEFT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "9" "MOSI" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "10" "MISO" PIN_RIGHT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "11" "SCK" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "12" "CS" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "13" "RST" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "14" "IRQ" PIN_RIGHT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "15" "IO1" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "16" "IO2" PIN_RIGHT ROLE_NC)
+        (return fp_idx)))
+
+    (if (str_eq key "lora_sx1262")
+      (then
+        ; Left column: pins 1..6 (x = -6.35 mm, y = -6.35 .. +6.35 mm, pitch 2.54 mm)
+        (lib_add_pad (inout p) fp_idx "1" "GND" -6350000 -6350000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "3V3" -6350000 -3810000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "3" "RST" -6350000 -1270000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "4" "CS" -6350000 1270000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "5" "SCK" -6350000 3810000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "6" "MOSI" -6350000 6350000 1600000 1400000 LAYER_FCU 0)
+        ; Right column: pins 7..12 (x = +6.35 mm, y = +6.35 .. -6.35 mm)
+        (lib_add_pad (inout p) fp_idx "7" "MISO" 6350000 6350000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "8" "IRQ" 6350000 3810000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "9" "BUSY" 6350000 1270000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "10" "ANT" 6350000 -1270000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "11" "GND2" 6350000 -3810000 1600000 1400000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "12" "NC" 6350000 -6350000 1600000 1400000 LAYER_FCU 0)
+
+        (lib_add_sch_pin (inout p) sym_idx "1" "GND" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "2" "3V3" PIN_LEFT ROLE_POWER_IN)
+        (lib_add_sch_pin (inout p) sym_idx "3" "RST" PIN_LEFT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "4" "CS" PIN_LEFT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "5" "SCK" PIN_LEFT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "6" "MOSI" PIN_LEFT ROLE_INPUT)
+        (lib_add_sch_pin (inout p) sym_idx "7" "MISO" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "8" "IRQ" PIN_RIGHT ROLE_OUTPUT)
+        (lib_add_sch_pin (inout p) sym_idx "9" "BUSY" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "10" "ANT" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "11" "GND2" PIN_RIGHT ROLE_NC)
+        (lib_add_sch_pin (inout p) sym_idx "12" "NC" PIN_RIGHT ROLE_NC)
+        (return fp_idx)))
+
+    ; Default generic 2-pad passive
+    (lib_add_pad (inout p) fp_idx "1" "1" -1000000 0 1000000 1200000 LAYER_FCU 0)
+    (lib_add_pad (inout p) fp_idx "2" "2" 1000000 0 1000000 1200000 LAYER_FCU 0)
+    (lib_add_sch_pin (inout p) sym_idx "1" "1" PIN_LEFT ROLE_PASSIVE)
+    (lib_add_sch_pin (inout p) sym_idx "2" "2" PIN_RIGHT ROLE_PASSIVE)
+    (return fp_idx)))
+
+; Builds a realistic ESP32-S3 LoRa + I2C Sensor Carrier PCB (88 x 38 mm, 2-layer).
+(fn fragua_build_demo_board (params) (ret Project)
+  (body
+    (let (1 p) (project_new "esp32-lora-node"))
+    (proj_set_outline (inout p) 88000000 38000000 2000000)
+
+    ; Corner M3 mounting holes (NPTH, 3.2 mm drill, 0.5 mm keepout)
+    (proj_add_hole (inout p) 3500000 3500000 3200000 500000 "H1")
+    (proj_add_hole (inout p) 84500000 3500000 3200000 500000 "H2")
+    (proj_add_hole (inout p) 3500000 34500000 3200000 500000 "H3")
+    (proj_add_hole (inout p) 84500000 34500000 3200000 500000 "H4")
+
+    ; Place real parts with clean spacing for deterministic routing
+    (let (w _u1) (lib_place_part (inout p) "U1" "esp32_s3_zero" "ESP32-S3-Zero" "C5365008" "ESP32-S3FH4R2" 17500000 19000000 0))
+    (let (w _u2) (lib_place_part (inout p) "U2" "lora_sx1262" "SX1262-868" "C2909060" "XL1262-D01" 43500000 20500000 0))
+    (let (w _u3) (lib_place_part (inout p) "U3" "soic8" "BME280-I2C" "C92489" "BME280" 64500000 18500000 0))
+    (let (w _j1) (lib_place_part (inout p) "J1" "header_1x04_2.54mm" "UART/I2C" "C492401" "PH-1x04" 64500000 32000000 0))
+    (let (w _j2) (lib_place_part (inout p) "J2" "screw_term_5mm" "5V-IN" "C8465" "KF301-2P" 78500000 19000000 90))
+    (let (w _c1) (lib_place_part (inout p) "C1" "c_0603" "100nF" "C14663" "CL10B104KB8" 32500000 8000000 0))
+    (let (w _c2) (lib_place_part (inout p) "C2" "c_0603" "10uF" "C19702" "CL10A106KP8" 56500000 8000000 0))
+    (let (w _r1) (lib_place_part (inout p) "R1" "r_0603" "4.7k" "C23162" "RC0603FR-4K7" 56500000 26500000 0))
+    (let (w _r2) (lib_place_part (inout p) "R2" "r_0603" "4.7k" "C23162" "RC0603FR-4K7" 56500000 23000000 0))
+    (let (w _r3) (lib_place_part (inout p) "R3" "r_0805" "1k" "C17513" "RC0805FR-1K" 31000000 33000000 0))
+    (let (w _d1) (lib_place_part (inout p) "D1" "led_0603" "LED-GRN" "C72043" "KT-0603G" 42500000 33000000 0))
+
+    ; Power rails
+    (let (w _n1) (proj_connect_str (inout p) "+5V" "J2" "VIN"))
+    (let (w _n2) (proj_connect_str (inout p) "+5V" "U1" "5V"))
+
+    (let (w _n3) (proj_connect_str (inout p) "GND" "J2" "GND"))
+    (let (w _n4) (proj_connect_str (inout p) "GND" "U1" "GND"))
+    (let (w _n5) (proj_connect_str (inout p) "GND" "U2" "GND"))
+    (let (w _n6) (proj_connect_str (inout p) "GND" "U3" "GND"))
+    (let (w _n7) (proj_connect_str (inout p) "GND" "U3" "ADDR"))
+    (let (w _n8) (proj_connect_str (inout p) "GND" "C1" "2"))
+    (let (w _n9) (proj_connect_str (inout p) "GND" "C2" "2"))
+    (let (w _n10) (proj_connect_str (inout p) "GND" "D1" "2"))
+    (let (w _n11) (proj_connect_str (inout p) "GND" "J1" "4"))
+
+    (let (w _n12) (proj_connect_str (inout p) "+3V3" "U1" "3V3"))
+    (let (w _n13) (proj_connect_str (inout p) "+3V3" "U2" "3V3"))
+    (let (w _n14) (proj_connect_str (inout p) "+3V3" "U3" "VDD"))
+    (let (w _n15) (proj_connect_str (inout p) "+3V3" "C1" "1"))
+    (let (w _n16) (proj_connect_str (inout p) "+3V3" "C2" "1"))
+    (let (w _n17) (proj_connect_str (inout p) "+3V3" "R1" "1"))
+    (let (w _n18) (proj_connect_str (inout p) "+3V3" "R2" "1"))
+    (let (w _n19) (proj_connect_str (inout p) "+3V3" "J1" "1"))
+
+    ; SPI bus: ESP32-S3 <-> LoRa SX1262
+    (let (w _s1) (proj_connect_str (inout p) "SPI_MOSI" "U1" "MOSI"))
+    (let (w _s2) (proj_connect_str (inout p) "SPI_MOSI" "U2" "MOSI"))
+    (let (w _s3) (proj_connect_str (inout p) "SPI_MISO" "U1" "MISO"))
+    (let (w _s4) (proj_connect_str (inout p) "SPI_MISO" "U2" "MISO"))
+    (let (w _s5) (proj_connect_str (inout p) "SPI_SCK" "U1" "SCK"))
+    (let (w _s6) (proj_connect_str (inout p) "SPI_SCK" "U2" "SCK"))
+    (let (w _s7) (proj_connect_str (inout p) "SPI_CS" "U1" "CS"))
+    (let (w _s8) (proj_connect_str (inout p) "SPI_CS" "U2" "CS"))
+    (let (w _s9) (proj_connect_str (inout p) "LORA_RST" "U1" "RST"))
+    (let (w _s10) (proj_connect_str (inout p) "LORA_RST" "U2" "RST"))
+    (let (w _s11) (proj_connect_str (inout p) "LORA_IRQ" "U1" "IRQ"))
+    (let (w _s12) (proj_connect_str (inout p) "LORA_IRQ" "U2" "IRQ"))
+
+    ; I2C bus: ESP32-S3 <-> BME280 + pull-ups
+    (let (w _i1) (proj_connect_str (inout p) "I2C_SDA" "U1" "SDA"))
+    (let (w _i2) (proj_connect_str (inout p) "I2C_SDA" "U3" "SDA"))
+    (let (w _i3) (proj_connect_str (inout p) "I2C_SDA" "R1" "2"))
+    (let (w _i4) (proj_connect_str (inout p) "I2C_SCL" "U1" "SCL"))
+    (let (w _i5) (proj_connect_str (inout p) "I2C_SCL" "U3" "SCL"))
+    (let (w _i6) (proj_connect_str (inout p) "I2C_SCL" "R2" "2"))
+
+    ; UART header + Status LED
+    (let (w _u4) (proj_connect_str (inout p) "UART_TX" "U1" "TX"))
+    (let (w _u5) (proj_connect_str (inout p) "UART_TX" "J1" "2"))
+    (let (w _u6) (proj_connect_str (inout p) "UART_RX" "U1" "RX"))
+    (let (w _u7) (proj_connect_str (inout p) "UART_RX" "J1" "3"))
+    (let (w _l1) (proj_connect_str (inout p) "LED_SIG" "U1" "LED"))
+    (let (w _l2) (proj_connect_str (inout p) "LED_SIG" "R3" "1"))
+    (let (w _l3) (proj_connect_str (inout p) "LED_A" "R3" "2"))
+    (let (w _l4) (proj_connect_str (inout p) "LED_A" "D1" "1"))
+
+    ; Mark unused BME280 INT pin or connect it so ERC stays clean
+    (let (w _int1) (proj_connect_str (inout p) "UART_RX" "U3" "INT"))
+
+    ; Bottom-side GND copper pour
+    (let (w gnd_sp) (proj_intern_str (inout p) "GND"))
+    (proj_add_pour (inout p) LAYER_BCU gnd_sp)
+
+    (return p)))
