@@ -70,7 +70,7 @@
     (if (str_eq key "esp32_s3_zero") (then (assign bw 20500000) (assign bh 17500000) (assign skind SYM_IC)))
     (if (str_eq key "lora_sx1262") (then (assign bw 15500000) (assign bh 16500000) (assign skind SYM_IC)))
 
-    (dbuf_push (field p footprints) (Footprint rsp vsp ksp lsp msp x_nm y_nm (norm_rot_deg rot_deg) LAYER_FCU bw bh true false))
+    (dbuf_push (field p footprints) (Footprint rsp vsp ksp lsp msp x_nm y_nm (norm_rot_deg rot_deg) LAYER_FCU bw bh 0 0 true false))
     (dbuf_push (field p symbols) (Symbol rsp vsp ksp skind lsp msp 0 0))
 
     (if (orb (str_eq key "r_0603") (orb (str_eq key "c_0603") (str_eq key "led_0603")))

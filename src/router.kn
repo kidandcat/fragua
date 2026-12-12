@@ -373,7 +373,7 @@
       (assign i (add32 i 1)))
     (dbuf_push dst (dbuf_get src (sub32 n 1)))))
 
-(fn router_astar_pair (params (inout p Project) (w net_sp StrSpan) (w tw_nm I64) (w pad_a_idx U32) (w pad_b_idx U32) (w nlayers U32) (w gw U32) (w gh U32) (read obs_all (DynBuf U8)) (read obs_v (DynBuf U8))) (ret Bool)
+(fn router_astar_pair (params (inout p Project) (w net_sp StrSpan) (w tw_nm I64) (w pad_a_idx U32) (w pad_b_idx U32) (w nlayers U32) (w gw U32) (w gh U32) (read obs_all (DynBuf U8)) (inout obs_v (DynBuf U8))) (ret Bool)
   (body
     (let (w pa) (dbuf_get (field p pads) pad_a_idx))
     (let (w fa) (dbuf_get (field p footprints) (get pa fp_idx)))
@@ -589,8 +589,20 @@
                 (grid_to_nm (get ps gx)) (grid_to_nm (get ps gy))
                 (grid_to_nm (get prev gx)) (grid_to_nm (get prev gy))
                 tw_nm net_sp)))
-          (proj_add_via (inout p) (grid_to_nm (get prev gx)) (grid_to_nm (get prev gy))
-            (get rules default_via_drill_nm) (get rules default_via_diam_nm) net_sp)
+          (let (w vx_nm) (grid_to_nm (get prev gx)))
+          (let (w vy_nm) (grid_to_nm (get prev gy)))
+          (var dup_v Bool false)
+          (let (w nvi_cur) (dbuf_len (field p vias)))
+          (for (vi 0..nvi_cur)
+            (let (w ev) (dbuf_get (field p vias) vi))
+            (if (andb (eqi64 (get ev x_nm) vx_nm) (eqi64 (get ev y_nm) vy_nm))
+              (then (assign dup_v true))))
+          (if (notb dup_v)
+            (then
+              (proj_add_via (inout p) vx_nm vy_nm
+                (get rules default_via_drill_nm) (get rules default_via_diam_nm) net_sp)
+              (let (w hh_upd) (addi64 (addi64 (get rules min_hole_to_hole_nm) (get rules default_via_drill_nm)) 40000))
+              (mark_circle_blocked_off (inout obs_v) 0 gw gh vx_nm vy_nm hh_upd 1)))
           (assign seg_start idx))
         (else
           (let (w ps) (dbuf_get pts seg_start))
@@ -797,24 +809,36 @@
                   (assign added (add32 added 1))))))
           (continue)))
 
-      ; Skip if a same-net via already exists within 1.6 mm of this SMD pad
-      (var near_v Bool false)
+      ; If a same-net via already exists within 1.8 mm of this SMD pad, tie into it cleanly!
+      (var tied_near Bool false)
       (let (w nvi) (dbuf_len (field p vias)))
       (for (vi 0..nvi)
         (let (w v) (dbuf_get (field p vias) vi))
         (if (proj_span_eq (read p) (get v net) net_sp)
           (then
-            (if (ltf64 (dist_pt_pt_mm (nm_to_mm (get pc x)) (nm_to_mm (get pc y)) (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm))) 1.65)
-              (then (assign near_v true))))))
-      (if near_v (then (continue)))
+            (let (w dv) (dist_pt_pt_mm (nm_to_mm (get pc x)) (nm_to_mm (get pc y)) (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm))))
+            (if (ltf64 dv 0.15)
+              (then
+                (assign tied_near true)
+                (break))
+              (else
+                (if (ltf64 dv 1.85)
+                  (then
+                    (if (router_stub_safe (read p) pad_l (get pc x) (get pc y) (get v x_nm) (get v y_nm) tw net_sp)
+                      (then
+                        (proj_add_trace (inout p) pad_l (get pc x) (get pc y) (get v x_nm) (get v y_nm) tw net_sp)
+                        (assign tied_near true)
+                        (break))))))))))
+      (if tied_near (then (continue)))
 
-      ; Search rings of candidate fanout stitch sites (radii 1.0, 1.5, 2.0 mm in 8 octilinear directions)
+      ; Search rings of candidate fanout stitch sites (radii 1.1, 1.55, 2.1, 2.75 mm in 8 octilinear directions)
       (var placed Bool false)
-      (for (ring 0..3)
+      (for (ring 0..4)
         (if placed (then (break)))
         (var dist_nm I64 1100000)
         (if (eq32 ring 1) (then (assign dist_nm 1550000)))
         (if (eq32 ring 2) (then (assign dist_nm 2100000)))
+        (if (eq32 ring 3) (then (assign dist_nm 2750000)))
         (for (dir 0..8)
           (var ox I64 0)
           (var oy I64 0)
@@ -920,7 +944,7 @@
                       (assign best_u u)
                       (assign best_v v)))))))))
       (dbuf_set in_tree best_v 1)
-      (let (w ok) (router_astar_pair (inout p) net_sp tw_nm (dbuf_get pad_ids best_u) (dbuf_get pad_ids best_v) nlayers gw gh (read obs_all) (read obs_v)))
+      (let (w ok) (router_astar_pair (inout p) net_sp tw_nm (dbuf_get pad_ids best_u) (dbuf_get pad_ids best_v) nlayers gw gh (read obs_all) (inout obs_v)))
       (if (notb ok) (then (assign all_ok false))))
     (return all_ok)))
 
@@ -987,7 +1011,9 @@
     (for (_pass 0..3)
       (proj_clear_routing (inout p))
       (dbuf_clear failed)
-      ; 1. Route non-poured signal nets first via N-layer 45-deg A*
+      ; 1. Fanout first: drop pad-local plane stitching vias & thermal via arrays before signals crowd pads
+      (assign stitch_cnt (router_stitch_pours (inout p) false))
+      ; 2. Route non-poured signal nets via N-layer 45-deg A* around fanout vias
       (for (oi 0..nnets)
         (let (w ni) (dbuf_get order oi))
         (let (w nt) (dbuf_get (field p nets) ni))
@@ -995,8 +1021,6 @@
           (then
             (let (w ok) (router_route_single_net (inout p) ni nlayers gw gh (inout obs_all) (inout obs_v)))
             (if (notb ok) (then (dbuf_push failed ni))))))
-      ; 2. Drop pad-local plane stitching vias & thermal pad via arrays for poured nets
-      (assign stitch_cnt (router_stitch_pours (inout p) false))
       ; 3. Finish any poured net that still has an isolated pad via A*
       (for (oi 0..nnets)
         (let (w ni) (dbuf_get order oi))
