@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Something fragua does that it shouldn't, or doesn't do that it should.
+about: Something Fragua does that it shouldn't, or doesn't do that it should.
 labels: bug
 ---
 
@@ -10,14 +10,14 @@ labels: bug
 
 **Reproduce it**
 
-A minimal script that triggers the bug:
+A minimal Fragua DSL script that triggers the bug:
 
 ```
 # paste here
 ```
 
 If the bug depends on a specific board layout, please attach the
-`.fragua` file (drag it onto the comment box).
+`.fragua` file.
 
 **Expected vs actual**
 
@@ -26,10 +26,10 @@ If the bug depends on a specific board layout, please attach the
 
 **Environment**
 
-- OS:                              <!-- macOS / Linux distro / Windows -->
+- OS:                              <!-- macOS / Linux -->
 - Fragua git rev:                  <!-- `git rev-parse HEAD` -->
-- Go version:                      <!-- `go version` -->
+- Compiler / Kernite rev:          <!-- `clang --version` -->
 
 **Anything else**
 
-Logs, screenshots, related issues — whatever helps.
+Logs, screenshots, DRC output, related issues — whatever helps.

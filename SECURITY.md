@@ -1,10 +1,6 @@
 # Security
 
-Fragua is a desktop app that runs locally. It opens an HTTP server on
-`127.0.0.1:7878` for the agent to drive the project. The server is
-**loopback only** and stateless — it never authenticates, because it
-never accepts non-loopback connections. If you reverse-proxy or
-expose it past the local machine, you become the threat model.
+Fragua runs entirely locally as a native CLI, a stdio MCP JSON-RPC 2.0 server, and a macOS Metal desktop application. It does not open network listening sockets, phone home, or invoke external EDA binaries.
 
 ## Reporting a vulnerability
 
@@ -20,18 +16,10 @@ public issue is fine.
 
 ## What we worry about
 
-- Crafted `.fragua` project files producing arbitrary file writes
-  outside the chosen path.
-- The script API accepting commands from a network attacker who
-  somehow gets a request onto the loopback interface (e.g. via a
-  CSRF on a website the user visits while fragua is running).
-- The loopback HTTP API being abused via CSRF from a page the user
-  has open while fragua is running.
+- Crafted `.fragua` project files or DSL scripts causing out-of-bounds memory access, crashes, or arbitrary file writes outside the requested output path.
+- Malformed JSON-RPC 2.0 requests on stdio causing undefined behaviour or memory leaks.
 
 ## What we don't worry about
 
-- Anyone with shell access to the machine running fragua. They could
-  have edited the binary directly.
-- Compute amplification (DoS) on the local API. Fragua is a single
-  user's tool; locking the loop with a long script is the user's
-  problem.
+- Anyone with shell access to the machine running Fragua. They already control the local environment.
+- Compute amplification (DoS) from deliberately huge boards or scripts on the local machine.
