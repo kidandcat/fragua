@@ -13,6 +13,7 @@
 (import "model.kn")
 (import "drc.kn")
 (import "fab.kn")
+(import "schematic.kn")
 
 ; ---- Options ----------------------------------------------------------------
 
@@ -20,6 +21,7 @@
 (const RD_BOTTOM U32 1)
 (const RD_COPPER U32 2)
 (const RD_ALL U32 3)
+(const RD_SCHEMATIC U32 4)
 (const RD_LAYER0 U32 16) ; RD_LAYER0 + n = copper layer n
 
 (const RD_MAX_SIDE F64 16000.0)
@@ -86,6 +88,8 @@
         (if (span_eq_str (read line) v "bottom") (then (set! o view RD_BOTTOM) (return true)))
         (if (span_eq_str (read line) v "copper") (then (set! o view RD_COPPER) (return true)))
         (if (span_eq_str (read line) v "all") (then (set! o view RD_ALL) (return true)))
+        (if (span_eq_str (read line) v "schematic") (then (set! o view RD_SCHEMATIC) (return true)))
+        (if (span_eq_str (read line) v "board") (then (set! o view RD_TOP) (return true)))
         (let (1 nm) (dbuf_new U8 16))
         (defer (dbuf_free nm))
         (buf_push_span (inout nm) (read line) v)
@@ -1366,6 +1370,7 @@
 ; Returns false when the requested size is too large.
 (fn render_board (params (inout p Project) (w o RenderOpts) (w as_svg Bool) (inout out (DynBuf U8))) (ret Bool)
   (body
+    (if (eq32 (get o view) RD_SCHEMATIC) (then (return (render_schematic (read p) (get o width) (get o scale) as_svg (inout out)))))
     (if (get o marks) (then (let (w _e) (drc_run_all (inout p)))))
     (let (w view) (get o view))
     (if (eq32 view RD_ALL) (then (return false)))

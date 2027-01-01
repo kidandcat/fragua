@@ -1,0 +1,469 @@
+; Fragua schematic sheet: every part as a box, or its usual symbol, with its pins and the
+; name of the net each one is on. Names and not wires, which on a sheet laid out by rows
+; would cross everywhere. Parts go in order: chips and connectors first, then R, C, L, LED.
+;
+; The sheet is measured in units of about 1 mm and drawn with the shapes of render.kn.
+
+(import "font.kn")
+(import "model.kn")
+(import "render.kn")
+
+(const SH_PITCH F64 3.2) ; between pins
+(const SH_LEAD F64 3.2) ; from the body to the net name
+(const SH_TU F64 0.17) ; glyph unit: a letter is 6 wide and 6 tall
+(const SH_TU_REF F64 0.25)
+(const SH_GUTTER F64 5.0)
+(const SH_MARGIN F64 4.0)
+
+; Everything of one colour is drawn in one go
+(const SH_BODY U32 0)
+(const SH_BODY_EDGE U32 1)
+(const SH_WIRE U32 2)
+(const SH_WIRE_POWER U32 3)
+(const SH_FLAG U32 4)
+(const SH_FLAG_OPEN U32 5)
+(const SH_FLAG_POWER U32 6)
+(const SH_GLYPH U32 7)
+(const SH_TXT U32 8)
+(const SH_TXT_NC U32 9)
+(const SH_TXT_OPEN U32 10)
+(const SH_TXT_POWER U32 11)
+(const SH_TXT_REF U32 12)
+(const SH_TXT_DIM U32 13)
+(const SH_PASSES U32 14)
+
+(struct SheetCell
+  (sidx U32)
+  (x F64) ; centre of the body
+  (y F64)
+  (cw F64) ; whole cell
+  (ch F64)
+  (bw F64) ; body
+  (bh F64)
+  (cx F64) ; centre of the body inside the cell
+  (cy F64)
+  (glyph Bool))
+
+(fn sheet_color (params (w pass U32)) (ret U32)
+  (body
+    (if (eq32 pass SH_BODY) (then (return 0x151A22)))
+    (if (eq32 pass SH_BODY_EDGE) (then (return 0x8B949E)))
+    (if (eq32 pass SH_WIRE) (then (return 0x8B949E)))
+    (if (eq32 pass SH_WIRE_POWER) (then (return 0xD6905B)))
+    (if (eq32 pass SH_FLAG) (then (return 0x252D39)))
+    (if (eq32 pass SH_FLAG_OPEN) (then (return 0x5A1A20)))
+    (if (eq32 pass SH_FLAG_POWER) (then (return 0x4A2F17)))
+    (if (eq32 pass SH_TXT_NC) (then (return 0x7D8590)))
+    (if (eq32 pass SH_TXT_OPEN) (then (return 0xFFB0B0)))
+    (if (eq32 pass SH_TXT_POWER) (then (return 0xFFD2A6)))
+    (if (eq32 pass SH_TXT_REF) (then (return 0xF0A868)))
+    (if (eq32 pass SH_TXT_DIM) (then (return 0xA9B3C1)))
+    (return 0xE6EDF3)))
+
+(fn sheet_len (params (read p Project) (w sp StrSpan)) (ret F64)
+  (body (return (cast F64 (rd_text_chars (read (field p pool)) (get sp off) (get sp len))))))
+
+; The name of a pin if it has one, else its number.
+(fn sheet_pin_label (params (w pn SchPin)) (ret StrSpan)
+  (body
+    (if (gt32 (get (get pn name) len) 0) (then (return (get pn name))))
+    (return (get pn num))))
+
+(fn sheet_flag_len (params (read p Project) (w pn SchPin)) (ret F64)
+  (body
+    (if (gt32 (get (get pn net) len) 0) (then (return (sheet_len (read p) (get pn net)))))
+    (if (eq32 (get pn role) ROLE_NC) (then (return 2.0)))
+    (return 1.0)))
+
+(fn sheet_is_passive (params (w k U32)) (ret Bool)
+  (body (return (orb (orb (eq32 k SYM_RESISTOR) (eq32 k SYM_CAPACITOR)) (orb (eq32 k SYM_INDUCTOR) (eq32 k SYM_LED))))))
+
+; Number at the end of a reference, and where it starts.
+(struct RefNum
+  (stem U32)
+  (num I64))
+
+(fn ref_num (params (read p Project) (w sp StrSpan)) (ret RefNum)
+  (body
+    (var k U32 (get sp len))
+    (while (gt32 k 0)
+      (let (w c) (dbuf_get (field p pool) (add32 (get sp off) (sub32 k 1))))
+      (if (orb (lt8 c '0') (gt8 c '9')) (then (break)))
+      (assign k (sub32 k 1)))
+    (var v I64 -1)
+    (for (i k (get sp len))
+      (if (lti64 v 0) (then (assign v 0)))
+      (if (lti64 v 1000000000) (then (assign v (addi64 (muli64 v 10) (u8_to_i64 (dbuf_get (field p pool) (add32 (get sp off) i))))))))
+    (return (RefNum k v))))
+
+; Natural order of references: R2 before R10.
+(fn ref_before (params (read p Project) (w a StrSpan) (w b StrSpan)) (ret Bool)
+  (body
+    (let (w na) (ref_num (read p) a))
+    (let (w nb) (ref_num (read p) b))
+    (let (w n) (if_u32 (lt32 (get na stem) (get nb stem)) (get na stem) (get nb stem)))
+    (for (i 0..n)
+      (let (w ca) (dbuf_get (field p pool) (add32 (get a off) i)))
+      (let (w cb) (dbuf_get (field p pool) (add32 (get b off) i)))
+      (if (ne8 ca cb) (then (return (lt8 ca cb)))))
+    (if (ne32 (get na stem) (get nb stem)) (then (return (lt32 (get na stem) (get nb stem)))))
+    (return (lti64 (get na num) (get nb num)))))
+
+(fn sheet_order (params (read p Project) (inout order (DynBuf U32))) (ret Unit)
+  (body
+    (for (i 0.. (dbuf_len (field p symbols)))
+      (dbuf_push order i)
+      (let (w a) (dbuf_get (field p symbols) i))
+      (let (w ra) (sheet_is_passive (get a kind)))
+      (var j U32 i)
+      (while (gt32 j 0)
+        (let (w o) (dbuf_get order (sub32 j 1)))
+        (let (w b) (dbuf_get (field p symbols) o))
+        (let (w rb) (sheet_is_passive (get b kind)))
+        (var before Bool false)
+        (if (eq32 (if_u32 ra 1 0) (if_u32 rb 1 0))
+          (then (assign before (ref_before (read p) (get a ref) (get b ref))))
+          (else (assign before rb)))
+        (if (notb before) (then (break)))
+        (dbuf_set order j o)
+        (dbuf_set order (sub32 j 1) i)
+        (assign j (sub32 j 1))))))
+
+(struct SheetSide
+  (n U32)
+  (flag F64) ; longest net name, in letters
+  (label F64)) ; longest pin name, in letters
+
+(fn sheet_side (params (read p Project) (w sidx U32) (w side U32)) (ret SheetSide)
+  (body
+    (var s SheetSide (SheetSide 0 0.0 0.0))
+    (for (i 0.. (dbuf_len (field p pins)))
+      (let (w pn) (dbuf_get (field p pins) i))
+      (if (orb (ne32 (get pn sym_idx) sidx) (ne32 (get pn side) side)) (then (continue)))
+      (assign s (SheetSide (add32 (get s n) 1) (maxf64 (get s flag) (sheet_flag_len (read p) pn)) (maxf64 (get s label) (sheet_len (read p) (sheet_pin_label pn))))))
+    (return s)))
+
+(fn sheet_cell (params (read p Project) (w sidx U32)) (ret SheetCell)
+  (body
+    (let (w sy) (dbuf_get (field p symbols) sidx))
+    (let (w ch1) (mulf64 6.0 SH_TU))
+    (let (w sl) (sheet_side (read p) sidx PIN_LEFT))
+    (let (w sr) (sheet_side (read p) sidx PIN_RIGHT))
+    (let (w st) (sheet_side (read p) sidx PIN_TOP))
+    (let (w sb) (sheet_side (read p) sidx PIN_BOTTOM))
+    (let (w glyph) (andb (sheet_is_passive (get sy kind)) (andb (andb (eq32 (get sl n) 1) (eq32 (get sr n) 1)) (eq32 (add32 (get st n) (get sb n)) 0))))
+    (var bw F64 4.6)
+    (var bh F64 3.6)
+    (if (notb glyph)
+      (then
+        (assign bw (maxf64 7.0 (addf64 (mulf64 ch1 (addf64 (get sl label) (get sr label))) 3.0)))
+        (assign bw (maxf64 bw (addf64 (mulf64 (maxf64 (cast F64 (get st n)) (cast F64 (get sb n))) SH_PITCH) 2.0)))
+        (assign bh (addf64 (mulf64 (maxf64 (cast F64 (get sl n)) (cast F64 (get sr n))) SH_PITCH) 1.6))
+        (if (gt32 (get st n) 0) (then (assign bh (addf64 bh (addf64 (mulf64 ch1 (get st label)) 1.0)))))
+        (if (gt32 (get sb n) 0) (then (assign bh (addf64 bh (addf64 (mulf64 ch1 (get sb label)) 1.0)))))
+        (assign bh (maxf64 6.0 bh))))
+    (var ml F64 0.0)
+    (var mr F64 0.0)
+    (var mt F64 3.0) ; room for the reference
+    (var mb F64 2.4) ; and for the value
+    (if (gt32 (get sl n) 0) (then (assign ml (addf64 SH_LEAD (addf64 (mulf64 ch1 (get sl flag)) 1.0)))))
+    (if (gt32 (get sr n) 0) (then (assign mr (addf64 SH_LEAD (addf64 (mulf64 ch1 (get sr flag)) 1.0)))))
+    (if (gt32 (get st n) 0) (then (assign mt (addf64 mt (addf64 SH_LEAD (addf64 (mulf64 ch1 (get st flag)) 1.0))))))
+    (if (gt32 (get sb n) 0) (then (assign mb (addf64 mb (addf64 SH_LEAD (addf64 (mulf64 ch1 (get sb flag)) 1.0))))))
+    ; The reference and the value may be wider than everything else
+    (let (w tw) (divf64 (maxf64 (mulf64 (mulf64 6.0 SH_TU_REF) (sheet_len (read p) (get sy ref))) (mulf64 ch1 (sheet_len (read p) (sheet_value sy)))) 2.0))
+    (assign ml (maxf64 ml (subf64 tw (divf64 bw 2.0))))
+    (assign mr (maxf64 mr (subf64 tw (divf64 bw 2.0))))
+    (return (SheetCell
+        :sidx sidx
+        :x 0.0
+        :y 0.0
+        :cw (addf64 bw (addf64 ml mr))
+        :ch (addf64 bh (addf64 mt mb))
+        :bw bw
+        :bh bh
+        :cx (addf64 ml (divf64 bw 2.0))
+        :cy (addf64 mt (divf64 bh 2.0))
+        :glyph glyph))))
+
+(fn sheet_value (params (w sy Symbol)) (ret StrSpan)
+  (body
+    (if (gt32 (get (get sy value) len) 0) (then (return (get sy value))))
+    (return (get sy key))))
+
+; Puts the cells in rows, and gives the size of the sheet.
+(fn sheet_layout (params (read p Project) (inout cells (DynBuf SheetCell))) (ret RdPt)
+  (body
+    (let (1 order) (dbuf_new U32 64))
+    (defer (dbuf_free order))
+    (sheet_order (read p) (inout order))
+    (var area F64 0.0)
+    (var widest F64 0.0)
+    (for (i 0.. (dbuf_len order))
+      (let (w c) (sheet_cell (read p) (dbuf_get order i)))
+      (assign area (addf64 area (mulf64 (addf64 (get c cw) SH_GUTTER) (addf64 (get c ch) SH_GUTTER))))
+      (assign widest (maxf64 widest (get c cw)))
+      (dbuf_push cells c))
+    (let (w shelf) (maxf64 widest (sqrtf64 (mulf64 area 1.6))))
+    (var x F64 SH_MARGIN)
+    (var y F64 SH_MARGIN)
+    (var row F64 0.0)
+    (var total F64 0.0)
+    (for (i 0.. (dbuf_len cells))
+      (let (w c) (dbuf_get cells i))
+      (if (andb (gtf64 x SH_MARGIN) (gtf64 (addf64 x (get c cw)) (addf64 shelf SH_MARGIN)))
+        (then
+          (assign x SH_MARGIN)
+          (assign y (addf64 y (addf64 row SH_GUTTER)))
+          (assign row 0.0)))
+      (assign row (maxf64 row (get c ch)))
+      (dbuf_set cells i (setf (setf c x (addf64 x (get c cx))) y (addf64 y (get c cy))))
+      (assign x (addf64 x (addf64 (get c cw) SH_GUTTER)))
+      (assign total (maxf64 total (subf64 x SH_GUTTER))))
+    (return (RdPt (addf64 total SH_MARGIN) (addf64 y (addf64 row (addf64 SH_MARGIN 3.0)))))))
+
+(fn sh_line (params (inout sc RdScene) (w x1 F64) (w y1 F64) (w x2 F64) (w y2 F64) (w width F64)) (ret Unit)
+  (body
+    (let (w s) (get sc s))
+    (rd_line (inout sc) (mulf64 x1 s) (mulf64 y1 s) (mulf64 x2 s) (mulf64 y2 s) (maxf64 1.0 (mulf64 width s)))))
+
+(fn sh_rect (params (inout sc RdScene) (w x1 F64) (w y1 F64) (w x2 F64) (w y2 F64)) (ret Unit)
+  (body
+    (let (w s) (get sc s))
+    (rd_rect (inout sc) (mulf64 x1 s) (mulf64 y1 s) (mulf64 x2 s) (mulf64 y2 s))))
+
+; Text centred on x,y; `vert` reads upwards. `at` moves it: -1 starts there, 0 centre, 1 ends there.
+(fn sh_text (params (inout sc RdScene) (read t (DynBuf U8)) (w x F64) (w y F64) (w tu F64) (w vert Bool) (w at F64)) (ret Unit)
+  (body
+    (let (w s) (get sc s))
+    (let (w len) (mulf64 tu (subf64 (mulf64 6.0 (cast F64 (rd_text_chars (read t) 0 (dbuf_len t)))) 2.0)))
+    (let (w back) (mulf64 len (divf64 (addf64 at 1.0) 2.0)))
+    (let (w half) (mulf64 tu 3.0))
+    (if vert
+      (then (rd_text (inout sc) (mulf64 (subf64 x half) s) (mulf64 (addf64 y back) s) (mulf64 tu s) true (read t)))
+      (else (rd_text (inout sc) (mulf64 (subf64 x back) s) (mulf64 (subf64 y half) s) (mulf64 tu s) false (read t))))))
+
+(fn sh_span (params (read p Project) (inout sc RdScene) (w sp StrSpan) (w x F64) (w y F64) (w tu F64) (w vert Bool) (w at F64)) (ret Unit)
+  (body
+    (let (1 t) (dbuf_new U8 32))
+    (proj_span_push (read p) sp (inout t))
+    (sh_text (inout sc) (read t) x y tu vert at)
+    (dbuf_free t)))
+
+; The pin `k` of `n` on a side of the body.
+(fn sheet_pin (params (read p Project) (inout sc RdScene) (w c SheetCell) (w pn SchPin) (w k U32) (w n U32) (w pass U32) (w shift F64)) (ret Unit)
+  (body
+    (let (w off) (mulf64 (subf64 (cast F64 k) (divf64 (cast F64 (sub32 n 1)) 2.0)) SH_PITCH))
+    (let (w hw) (divf64 (get c bw) 2.0))
+    (let (w hh) (divf64 (get c bh) 2.0))
+    (let (w side) (get pn side))
+    (let (w vert) (orb (eq32 side PIN_TOP) (eq32 side PIN_BOTTOM)))
+    ; Where the pin leaves the body, and the way it goes
+    (var bx F64 (addf64 (get c x) off))
+    (var by F64 (addf64 (get c y) hh))
+    (var dx F64 0.0)
+    (var dy F64 1.0)
+    (if (eq32 side PIN_TOP)
+      (then
+        (assign by (subf64 (get c y) hh))
+        (assign dy -1.0)))
+    (if (notb vert)
+      (then
+        (assign by (addf64 (get c y) (addf64 off shift)))
+        (assign dy 0.0)
+        (assign dx 1.0)
+        (assign bx (addf64 (get c x) hw))
+        (if (eq32 side PIN_LEFT)
+          (then
+            (assign bx (subf64 (get c x) hw))
+            (assign dx -1.0)))))
+    (let (w ex) (addf64 bx (mulf64 dx SH_LEAD)))
+    (let (w ey) (addf64 by (mulf64 dy SH_LEAD)))
+    (var open Bool (eq32 (get (get pn net) len) 0))
+    (let (w nc) (andb open (eq32 (get pn role) ROLE_NC)))
+    (if nc (then (assign open false)))
+    (var power Bool false)
+    (if (gt32 (get (get pn net) len) 0)
+      (then
+        (let (w ni) (proj_find_net_span (read p) (get pn net)))
+        (if (ne32 ni FRAGUA_NONE)
+          (then
+            (let (w nt) (dbuf_get (field p nets) ni))
+            (assign power (orb (get nt is_power) (get nt is_gnd)))))))
+    (if (eq32 pass (if_u32 power SH_WIRE_POWER SH_WIRE))
+      (then
+        (var ix F64 bx)
+        (if (get c glyph) (then (assign ix (subf64 bx (mulf64 dx 0.02)))))
+        (sh_line (inout sc) ix by ex ey 0.16)
+        (if nc
+          (then
+            (sh_line (inout sc) (subf64 ex 0.5) (subf64 ey 0.5) (addf64 ex 0.5) (addf64 ey 0.5) 0.16)
+            (sh_line (inout sc) (subf64 ex 0.5) (addf64 ey 0.5) (addf64 ex 0.5) (subf64 ey 0.5) 0.16)))))
+    (let (w flen) (addf64 (mulf64 (mulf64 6.0 SH_TU) (sheet_flag_len (read p) pn)) 0.7))
+    (let (w half) 0.95)
+    (if (andb (notb nc) (eq32 pass (if_u32 open SH_FLAG_OPEN (if_u32 power SH_FLAG_POWER SH_FLAG))))
+      (then
+        (let (w fx) (addf64 ex (mulf64 dx flen)))
+        (let (w fy) (addf64 ey (mulf64 dy flen)))
+        (if vert
+          (then (sh_rect (inout sc) (subf64 ex half) ey (addf64 ex half) fy))
+          (else (sh_rect (inout sc) ex (subf64 ey half) fx (addf64 ey half))))))
+    (if (andb (notb nc) (eq32 pass (if_u32 open SH_TXT_OPEN (if_u32 power SH_TXT_POWER SH_TXT))))
+      (then
+        (let (w tx) (addf64 ex (mulf64 dx (divf64 flen 2.0))))
+        (let (w ty) (addf64 ey (mulf64 dy (divf64 flen 2.0))))
+        (if open
+          (then
+            (let (1 q) (buf_from_str "?"))
+            (sh_text (inout sc) (read q) tx ty SH_TU false 0.0)
+            (dbuf_free q)))
+        (if (notb open) (then (sh_span (read p) (inout sc) (get pn net) tx ty SH_TU vert 0.0)))))
+    (if (ne32 pass SH_TXT_DIM) (then (return)))
+    ; The number over the wire, and the name inside the body
+    (if vert
+      (then (sh_span (read p) (inout sc) (get pn num) (subf64 ex 0.8) (addf64 by (mulf64 dy (divf64 SH_LEAD 2.0))) 0.12 true 0.0))
+      (else (sh_span (read p) (inout sc) (get pn num) (addf64 bx (mulf64 dx (divf64 SH_LEAD 2.0))) (subf64 ey 0.75) 0.12 false 0.0)))
+    (if (orb (get c glyph) (eq32 (get (get pn name) len) 0)) (then (return)))
+    (if vert
+      (then (sh_span (read p) (inout sc) (get pn name) bx (subf64 by (mulf64 dy 0.8)) SH_TU true (subf64 0.0 dy)))
+      (else (sh_span (read p) (inout sc) (get pn name) (subf64 bx (mulf64 dx 0.8)) by SH_TU false dx)))))
+
+(fn sheet_glyph (params (inout sc RdScene) (w c SheetCell) (w kind U32)) (ret Unit)
+  (body
+    (let (w x) (get c x))
+    (let (w y) (get c y))
+    (let (w t) 0.2)
+    (var gap F64 1.5) ; where the wires stop
+    (if (eq32 kind SYM_CAPACITOR)
+      (then
+        (assign gap 0.45)
+        (sh_line (inout sc) (subf64 x 0.45) (subf64 y 1.5) (subf64 x 0.45) (addf64 y 1.5) t)
+        (sh_line (inout sc) (addf64 x 0.45) (subf64 y 1.5) (addf64 x 0.45) (addf64 y 1.5) t)))
+    (if (eq32 kind SYM_RESISTOR)
+      (then
+        (sh_line (inout sc) (subf64 x 1.5) (subf64 y 0.8) (addf64 x 1.5) (subf64 y 0.8) t)
+        (sh_line (inout sc) (addf64 x 1.5) (subf64 y 0.8) (addf64 x 1.5) (addf64 y 0.8) t)
+        (sh_line (inout sc) (addf64 x 1.5) (addf64 y 0.8) (subf64 x 1.5) (addf64 y 0.8) t)
+        (sh_line (inout sc) (subf64 x 1.5) (addf64 y 0.8) (subf64 x 1.5) (subf64 y 0.8) t)))
+    (if (eq32 kind SYM_INDUCTOR)
+      (then
+        (assign gap 1.8)
+        (for (k 0..3)
+          (let (w mx) (addf64 x (mulf64 1.2 (subf64 (cast F64 k) 1.0))))
+          (var px F64 (subf64 mx 0.6))
+          (var py F64 y)
+          (for (q 1..9)
+            (let (w a) (mulf64 (cast F64 q) 0.39269908169872414))
+            (let (w nx) (subf64 mx (mulf64 0.6 (cosf64 a))))
+            (let (w ny) (subf64 y (mulf64 0.6 (sinf64 a))))
+            (sh_line (inout sc) px py nx ny t)
+            (assign px nx)
+            (assign py ny)))))
+    (if (eq32 kind SYM_LED)
+      (then
+        (assign gap 1.1)
+        (sh_line (inout sc) (subf64 x 1.1) (subf64 y 1.1) (addf64 x 1.1) y t)
+        (sh_line (inout sc) (addf64 x 1.1) y (subf64 x 1.1) (addf64 y 1.1) t)
+        (sh_line (inout sc) (subf64 x 1.1) (addf64 y 1.1) (subf64 x 1.1) (subf64 y 1.1) t)
+        (sh_line (inout sc) (addf64 x 1.1) (subf64 y 1.1) (addf64 x 1.1) (addf64 y 1.1) t)
+        (sh_line (inout sc) (addf64 x 0.4) (subf64 y 1.3) (addf64 x 1.3) (subf64 y 2.2) 0.14)
+        (sh_line (inout sc) (addf64 x 1.1) (subf64 y 1.3) (addf64 x 2.0) (subf64 y 2.2) 0.14)))
+    (sh_line (inout sc) (subf64 x (divf64 (get c bw) 2.0)) y (subf64 x gap) y t)
+    (sh_line (inout sc) (addf64 x gap) y (addf64 x (divf64 (get c bw) 2.0)) y t)))
+
+(fn sheet_part (params (read p Project) (inout sc RdScene) (w c SheetCell) (w pass U32)) (ret Unit)
+  (body
+    (let (w sy) (dbuf_get (field p symbols) (get c sidx)))
+    (let (w x0) (subf64 (get c x) (divf64 (get c bw) 2.0)))
+    (let (w y0) (subf64 (get c y) (divf64 (get c bh) 2.0)))
+    (let (w x1) (addf64 x0 (get c bw)))
+    (let (w y1) (addf64 y0 (get c bh)))
+    (if (notb (get c glyph))
+      (then
+        (if (eq32 pass SH_BODY) (then (sh_rect (inout sc) x0 y0 x1 y1)))
+        (if (eq32 pass SH_BODY_EDGE)
+          (then
+            (sh_line (inout sc) x0 y0 x1 y0 0.18)
+            (sh_line (inout sc) x1 y0 x1 y1 0.18)
+            (sh_line (inout sc) x1 y1 x0 y1 0.18)
+            (sh_line (inout sc) x0 y1 x0 y0 0.18))))
+      (else (if (eq32 pass SH_GLYPH) (then (sheet_glyph (inout sc) c (get sy kind))))))
+    (if (eq32 pass SH_TXT_REF) (then (sh_span (read p) (inout sc) (get sy ref) (get c x) (addf64 (subf64 (get c y) (get c cy)) 0.9) SH_TU_REF false 0.0)))
+    (if (eq32 pass SH_TXT_DIM) (then (sh_span (read p) (inout sc) (sheet_value sy) (get c x) (subf64 (addf64 (subf64 (get c y) (get c cy)) (get c ch)) 0.8) SH_TU false 0.0)))
+    (let (w st) (sheet_side (read p) (get c sidx) PIN_TOP))
+    (let (w sb) (sheet_side (read p) (get c sidx) PIN_BOTTOM))
+    ; Side pins leave room for the names of those above and below
+    (let (w ch1) (mulf64 6.0 SH_TU))
+    (var shift F64 0.0)
+    (if (gt32 (get st n) 0) (then (assign shift (addf64 (mulf64 ch1 (get st label)) 1.0))))
+    (if (gt32 (get sb n) 0) (then (assign shift (subf64 shift (addf64 (mulf64 ch1 (get sb label)) 1.0)))))
+    (for (side 0..4)
+      (let (w sd) (sheet_side (read p) (get c sidx) side))
+      (var k U32 0)
+      (if (eq32 (get sd n) 0) (then (continue)))
+      (for (i 0.. (dbuf_len (field p pins)))
+        (let (w pn) (dbuf_get (field p pins) i))
+        (if (orb (ne32 (get pn sym_idx) (get c sidx)) (ne32 (get pn side) side)) (then (continue)))
+        (sheet_pin (read p) (inout sc) c pn k (get sd n) pass (divf64 shift 2.0))
+        (assign k (add32 k 1))))))
+
+; Draws the sheet. `width` in px and `scale` in px per unit, 0 = automatic. False when the
+; picture would be too large.
+(fn render_schematic (params (read p Project) (w width U32) (w scale F64) (w as_svg Bool) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 cells) (dbuf_new SheetCell 32))
+    (defer (dbuf_free cells))
+    (var size RdPt (sheet_layout (read p) (inout cells)))
+    (if (eq32 (dbuf_len cells) 0) (then (assign size (RdPt 60.0 12.0))))
+    (let (w sw) (maxf64 (get size x) (addf64 (mulf64 1.2 (addf64 46.0 (sheet_len (read p) (get p name)))) (mulf64 2.0 SH_MARGIN))))
+    (var s F64 scale)
+    (if (lef64 s 0.0)
+      (then
+        (if (gt32 width 0)
+          (then (assign s (divf64 (cast F64 width) sw)))
+          (else (assign s (minf64 16.0 (maxf64 9.0 (divf64 2000.0 sw))))))))
+    (let (w fw) (mulf64 sw s))
+    (let (w fh) (mulf64 (get size y) s))
+    (if (orb (gtf64 fw RD_MAX_SIDE) (gtf64 fh RD_MAX_SIDE)) (then (return false)))
+    (if (andb (notb as_svg) (gtf64 (mulf64 fw fh) RD_MAX_PIXELS)) (then (return false)))
+    (let (1 sc) (RdScene
+        :ops (dbuf_new RdOp 1024)
+        :pts (dbuf_new RdPt 16)
+        :txt (dbuf_new U8 1024)
+        :groups (dbuf_new RdGroup 16)
+        :img_w (cast U32 (ceilf64 fw))
+        :img_h (cast U32 (ceilf64 fh))
+        :bg 0x0E1116
+        :s s
+        :ox 0.0
+        :oy 0.0
+        :mirror false
+        :wx0 0.0
+        :wy0 0.0
+        :wx1 fw
+        :wy1 fh
+        :u 1.0))
+    (for (pass 0..SH_PASSES)
+      (let (w _g) (rd_group (inout sc) (sheet_color pass) 1.0 FRAGUA_NONE false false))
+      (for (i 0.. (dbuf_len cells)) (sheet_part (read p) (inout sc) (dbuf_get cells i) pass)))
+    ; What the sheet is of, and what is missing
+    (var loose U32 0)
+    (for (i 0.. (dbuf_len (field p pins)))
+      (let (w pn) (dbuf_get (field p pins) i))
+      (if (andb (eq32 (get (get pn net) len) 0) (ne32 (get pn role) ROLE_NC)) (then (assign loose (add32 loose 1)))))
+    (let (1 t) (dbuf_new U8 64))
+    (proj_span_push (read p) (get p name) (inout t))
+    (buf_push_str (inout t) "   ")
+    (buf_push_u32 (inout t) (dbuf_len (field p symbols)))
+    (buf_push_str (inout t) " parts, ")
+    (buf_push_u32 (inout t) (dbuf_len (field p nets)))
+    (buf_push_str (inout t) " nets, pins without a net: ")
+    (buf_push_u32 (inout t) loose)
+    (let (w _t) (rd_group (inout sc) (if_u32 (gt32 loose 0) 0xFFB0B0 0xA9B3C1) 1.0 FRAGUA_NONE false false))
+    (sh_text (inout sc) (read t) SH_MARGIN (subf64 (get size y) 2.4) 0.2 false -1.0)
+    (dbuf_free t)
+    (if as_svg
+      (then (rd_write_svg (read sc) (inout out)))
+      (else (rd_write_png (read sc) (inout out))))
+    (rd_scene_free sc)
+    (return true)))

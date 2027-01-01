@@ -434,7 +434,7 @@
     (if (verb_is (read line) (read toks) "save") (then (return (v_save (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "pack|export") (then (return (v_pack (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "pack-dxf") (then (return (v_pack_dxf (inout p) (read line) (read toks) (inout out)))))
-    (if (verb_is (read line) (read toks) "render|view") (then (return (v_render (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "render|view|screenshot") (then (return (v_render (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "status") (then (return (v_status (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "help") (then (return (v_help (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "reset") (then (return (v_reset (inout p) (read line) (read toks) (inout out)))))
