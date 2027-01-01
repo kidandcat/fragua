@@ -151,6 +151,34 @@ static void push_line(float x1, float y1, float x2, float y2, float thick, uint3
     }
 }
 
+/* Arc ring; angles in tenths of a degree, 0 = +X, clockwise on screen. */
+static void push_arc(float cx, float cy, float r_out, float thick, int32_t start10, int32_t sweep10, uint32_t rgba) {
+    if (r_out < 0.5f || (rgba & 0xFFu) == 0u || sweep10 == 0) return;
+    float r_in = r_out - (thick > 1.0f ? thick : 1.0f);
+    if (r_in < 0.0f) r_in = 0.0f;
+    const float k = 6.28318530718f / 3600.0f;
+    float a = (float)start10 * k, sweep = (float)sweep10 * k;
+    int segs = (int)(fabsf(sweep) * 4.0f) + 2;
+    for (int i = 0; i < segs; i++) {
+        float a0 = a + sweep * (float)i / (float)segs, a1 = a + sweep * (float)(i + 1) / (float)segs;
+        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+        push_tri_solid(cx + c0 * r_in, cy + s0 * r_in, cx + c0 * r_out, cy + s0 * r_out, cx + c1 * r_out, cy + s1 * r_out, rgba);
+        push_tri_solid(cx + c0 * r_in, cy + s0 * r_in, cx + c1 * r_out, cy + s1 * r_out, cx + c1 * r_in, cy + s1 * r_in, rgba);
+    }
+}
+
+/* Linear gradient from top (or left) colour to bottom (or right) colour. */
+static void push_gradient(float x, float y, float w, float h, uint32_t from, uint32_t to, bool horizontal) {
+    uint32_t first = g.nverts;
+    push_solid(x, y, w, h, from | 1u);
+    if (g.nverts == first) return;
+    uint32_t a = pack_abgr(from), b = pack_abgr(to);
+    for (uint32_t i = first; i < g.nverts; i++) {
+        bool far = horizontal ? g.verts[i].x > x : g.verts[i].y > y;
+        g.verts[i].abgr = far ? b : a;
+    }
+}
+
 static void begin_run(UiClip clip) {
     if (g.nruns > 0u) {
         UiRun* prev = &g.runs[g.nruns - 1u];
@@ -346,6 +374,16 @@ static void on_frame(void) {
                 break;
             case DrawCmdKind_DrawCmdCircle:
                 push_circle_ring((float)c.x, (float)c.y, (float)c.radius, (float)c.thickness, c.color);
+                break;
+            case DrawCmdKind_DrawCmdArc:
+                push_arc((float)c.x, (float)c.y, (float)c.radius, (float)c.thickness, c.width, c.height, c.color);
+                break;
+            case DrawCmdKind_DrawCmdGradientRect:
+                push_gradient((float)c.x, (float)c.y, (float)c.width, (float)c.height, c.color, c.data_off, c.data_len != 0u);
+                break;
+            case DrawCmdKind_DrawCmdTriangle:
+                push_tri_solid((float)c.x, (float)c.y, (float)c.width, (float)c.height,
+                               (float)(int32_t)c.data_off, (float)(int32_t)c.data_len, c.color);
                 break;
         }
     }

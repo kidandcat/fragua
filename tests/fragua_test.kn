@@ -226,7 +226,7 @@
     ; 1. initialize
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "2.0.0-kernite" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "2.0.0" 0))) (then (return false)))
 
     ; 2. tools/list
     (dbuf_clear req)
@@ -440,3 +440,60 @@
       ((Some _i) (assign has_arc true))
       (None))
     (return (andb (notb bad) (andb good has_arc)))))
+
+; Runs a DSL script on an empty board, then DRC; returns how many errors of `kind` it found.
+(fn drc_case_errors (params (w script Str) (w kind U32)) (ret U32)
+  (body
+    (let (1 p) (project_new "drc-case"))
+    (let (1 out) (dbuf_new U8 256))
+    (let (1 sc) (buf_from_str script))
+    (defer (dbuf_free sc) (dbuf_free out) (project_free p))
+    (let (w _r) (script_run (inout p) (read sc) (inout out)))
+    (let (w _e) (drc_run_all (inout p)))
+    (var c U32 0)
+    (for (i 0.. (dbuf_len (field p drc_items)))
+      (let (w it) (dbuf_get (field p drc_items) i))
+      (if (andb (eq32 (get it kind) kind) (eq32 (get it severity) SEV_ERROR)) (then (assign c (add32 c 1)))))
+    (return c)))
+
+; 15. Pads of one footprint closer than the clearance are an error unless they share net or pad number.
+(fn test_drc_pads_same_footprint (params) (ret Bool)
+  (body
+    (let (w bad) (drc_case_errors "outline 20 10\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 1 1\npad U1 2 1.02 0 1 1\nnet A U1.1\nnet B U1.2\n" DRC_PAD_PAD))
+    (let (w same_net) (drc_case_errors "outline 20 10\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 1 1\npad U1 2 1.02 0 1 1\nnet A U1.1 U1.2\n" DRC_PAD_PAD))
+    (let (w same_num) (drc_case_errors "outline 20 10\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 1 1\npad U1 1 1.02 0 1 1\n" DRC_PAD_PAD))
+    (let (w apart) (drc_case_errors "outline 20 10\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 1 1\npad U1 2 1.5 0 1 1\nnet A U1.1\nnet B U1.2\n" DRC_PAD_PAD))
+    (return (andb (eq32 bad 1) (andb (eq32 same_net 0) (andb (eq32 same_num 0) (eq32 apart 0)))))))
+
+; 16. A pour cut in two by a foreign track does not connect the pads on each side.
+(fn test_drc_split_pour (params) (ret Bool)
+  (body
+    ; Track from edge to edge: GND pour is two islands
+    (let (w split) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 3 5\npad R1 1 0 0 1 1\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet GND R1.1 R2.1\ntrace S 10 0.3 10 9.7\npour GND layer=F.Cu relief=solid stitch=false\n" DRC_UNCONNECTED))
+    ; Same track stopping 2 mm short: the pour goes round it
+    (let (w whole) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 3 5\npad R1 1 0 0 1 1\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet GND R1.1 R2.1\ntrace S 10 0.3 10 7.7\npour GND layer=F.Cu relief=spokes4 stitch=false\n" DRC_UNCONNECTED))
+    ; A neck narrower than the minimum track width is not a connection
+    (let (w neck) (drc_case_errors "outline 20 10\nrules clearance=0.2 edge=0.3 min-width=0.2\npart R1 custom kind=r body=1x1\nplace R1 3 5\npad R1 1 0 0 1 1\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet GND R1.1 R2.1\ntrace S 10 0.7 10 9.3 width=0.2\npour GND layer=F.Cu relief=solid stitch=false\n" DRC_UNCONNECTED))
+    ; Every thermal spoke blocked by foreign pads: the pad is left floating
+    (let (w no_spoke) (drc_case_errors "outline 20 10\nrules clearance=0.2\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 0.5 0.5\npad U1 2 0.75 0 0.5 0.5\npad U1 3 -0.75 0 0.5 0.5\npad U1 4 0 0.75 0.5 0.5\npad U1 5 0 -0.75 0.5 0.5\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet GND U1.1 R2.1\npour GND layer=F.Cu relief=spokes4 stitch=false\n" DRC_UNCONNECTED))
+    (return (andb (eq32 split 1) (andb (eq32 whole 0) (andb (eq32 neck 1) (eq32 no_spoke 1)))))))
+
+; 17. Pads inside a no-copper keepout are an error, only on the layers the keepout covers.
+(fn test_drc_pad_in_keepout (params) (ret Bool)
+  (body
+    (let (w bad) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 5 5\npad R1 1 0 0 1 1\nkeepout 3 3 8 8 no_copper=true label=ANT\n" DRC_COPPER_KEEPOUT))
+    (let (w other_layer) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 5 5\npad R1 1 0 0 1 1\nkeepout 3 3 8 8 no_copper=true layers=B.Cu label=ANT\n" DRC_COPPER_KEEPOUT))
+    (let (w beside) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 5 5\npad R1 1 0 0 1 1\nkeepout 5.5 3 8 8 no_copper=true label=ANT\n" DRC_COPPER_KEEPOUT))
+    (return (andb (eq32 bad 1) (andb (eq32 other_layer 0) (eq32 beside 0))))))
+
+; 18. Copper that does not quite touch is not connected; spokes that meet another pad are.
+(fn test_drc_connection_needs_contact (params) (ret Bool)
+  (body
+    ; Track end 0.05 mm short of the pad
+    (let (w short) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 3 5\npad R1 1 0 0 1 1\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet A R1.1 R2.1\ntrace A 3.65 5 17 5 width=0.2\n" DRC_UNCONNECTED))
+    ; Track over the square corner that a round drilled pad does not have
+    (let (w corner) (drc_case_errors "outline 20 10\npart J1 custom kind=j body=1x1\nplace J1 3 5\npad J1 1 0 0 1.7 1.7 drill=1\npart R2 custom kind=r body=1x1\nplace R2 17 5.8\npad R2 1 0 0 1 1\nnet A J1.1 R2.1\ntrace A 3.8 5.8 17 5.8 width=0.2\n" DRC_UNCONNECTED))
+    (let (w touch) (drc_case_errors "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 3 5\npad R1 1 0 0 1 1\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet A R1.1 R2.1\ntrace A 3.55 5 17 5 width=0.2\n" DRC_UNCONNECTED))
+    ; Close pads of the same net joined by their spokes
+    (let (w spokes) (drc_case_errors "outline 20 10\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 1 1\npad U1 2 1.3 0 1 1\nnet GND U1.1 U1.2\npour GND layer=F.Cu relief=spokes4 stitch=false\n" DRC_UNCONNECTED))
+    (return (andb (eq32 short 1) (andb (eq32 corner 1) (andb (eq32 touch 0) (eq32 spokes 0)))))))

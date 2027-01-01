@@ -68,9 +68,71 @@
   (show_rats Bool)
   (show_drc Bool)
   (show_grid Bool)
+  (routed (DynBuf U8)) ; per-net routed flag, valid while routed_key matches the copper
+  (routed_key U64)
   (toast (DynBuf U8))
   (tmp (DynBuf U8))
   (tmp2 (DynBuf U8)))
+
+;; Folds one coordinate into the copper key (FNV-1a style, one word at a time).
+(fn fragua_key_mix (params (w h U64) (w v I64)) (ret U64)
+  (body
+    (return (mul64 (xor64 h (cast U64 v)) 1099511628211))))
+
+;; Key of everything that decides whether the nets are routed.
+(fn fragua_copper_key (params (read p Project)) (ret U64)
+  (body
+    (var h U64 14695981039346656037)
+    (assign h (fragua_key_mix h (cast I64 (dbuf_len (field p nets)))))
+    (assign h (fragua_key_mix h (cast I64 (dbuf_len (field p pads)))))
+    (assign h (fragua_key_mix h (cast I64 (dbuf_len (field p pours)))))
+    (assign h (fragua_key_mix h (cast I64 (dbuf_len (field p keepouts)))))
+    (let (w nf) (dbuf_len (field p footprints)))
+    (for (i 0..nf)
+      (let (w f) (dbuf_get (field p footprints) i))
+      (assign h (fragua_key_mix h (get f x_nm)))
+      (assign h (fragua_key_mix h (get f y_nm)))
+      (assign h (fragua_key_mix h (cast I64 (get f rot_deg))))
+      (assign h (fragua_key_mix h (cast I64 (get f layer)))))
+    (let (w nt) (dbuf_len (field p traces)))
+    (assign h (fragua_key_mix h (cast I64 nt)))
+    (for (i 0..nt)
+      (let (w t) (dbuf_get (field p traces) i))
+      (assign h (fragua_key_mix h (cast I64 (get t layer))))
+      (assign h (fragua_key_mix h (get t x1_nm)))
+      (assign h (fragua_key_mix h (get t y1_nm)))
+      (assign h (fragua_key_mix h (get t x2_nm)))
+      (assign h (fragua_key_mix h (get t y2_nm)))
+      (assign h (fragua_key_mix h (get t width_nm))))
+    (let (w nv) (dbuf_len (field p vias)))
+    (assign h (fragua_key_mix h (cast I64 nv)))
+    (for (i 0..nv)
+      (let (w v) (dbuf_get (field p vias) i))
+      (assign h (fragua_key_mix h (get v x_nm)))
+      (assign h (fragua_key_mix h (get v y_nm)))
+      (assign h (fragua_key_mix h (get v diam_nm))))
+    (return h)))
+
+;; Refreshes the per-net routed flags, only when the copper has changed.
+(fn fragua_ui_refresh_routed (params (inout app FraguaUiApp)) (ret Unit)
+  (body
+    (let (w key) (fragua_copper_key (read (field app proj))))
+    (let (w n) (dbuf_len (field (field app proj) nets)))
+    (if (andb (eq64 key (get app routed_key)) (eq32 n (dbuf_len (field app routed)))) (then (return)))
+    (dbuf_clear (field app routed))
+    (for (i 0..n)
+      (if (drc_net_is_routed (read (field app proj)) i)
+        (then (dbuf_push (field app routed) 1))
+        (else (dbuf_push (field app routed) 0))))
+    (set! app routed_key key)))
+
+(fn fragua_ui_count_routed (params (read app FraguaUiApp)) (ret U32)
+  (body
+    (let (w n) (dbuf_len (field app routed)))
+    (var c U32 0)
+    (for (i 0..n)
+      (if (eq8 (dbuf_get (field app routed) i) 1) (then (assign c (add32 c 1)))))
+    (return c)))
 
 ; Custom dark CAD theme inspired by Fragua's amber/slate palette.
 (fn fragua_ui_theme (params) (ret UiTheme)
@@ -142,6 +204,7 @@
     (let (1 ctx) (ui_new width height))
     (ui_set_theme (inout ctx) (fragua_ui_theme))
     (let (1 toast) (buf_from_str "Ready - drag to pan, wheel to zoom, toggle layers on left"))
+    (let (1 routed) (dbuf_new U8 64))
     (let (1 tmp) (dbuf_new U8 128))
     (let (1 tmp2) (dbuf_new U8 128))
     (return (FraguaUiApp
@@ -164,6 +227,8 @@
         :show_rats true
         :show_drc true
         :show_grid true
+        :routed routed
+        :routed_key 0
         :toast toast
         :tmp tmp
         :tmp2 tmp2))))
@@ -178,9 +243,10 @@
 
 (fn fragua_ui_free (params (1 app FraguaUiApp)) (ret Unit)
   (body
-    (unpack app (:ctx ctx :proj p :toast toast :tmp tmp :tmp2 tmp2))
+    (unpack app (:ctx ctx :proj p :routed routed :toast toast :tmp tmp :tmp2 tmp2))
     (ui_free ctx)
     (project_free p)
+    (dbuf_free routed)
     (dbuf_free toast)
     (dbuf_free tmp)
     (dbuf_free tmp2)))
@@ -578,7 +644,7 @@
         (let (w nnets) (dbuf_len (field (field app proj) nets)))
         (let (w npads) (dbuf_len (field (field app proj) pads)))
         (for (ni 0..nnets)
-          (if (notb (drc_net_is_routed (read (field app proj)) ni))
+          (if (ne8 (dbuf_get (field app routed) ni) 1)
             (then
               (let (w nt) (dbuf_get (field (field app proj) nets) ni))
               (var has_prev Bool false)
@@ -811,6 +877,7 @@
 
 (fn fragua_ui_frame (params (inout app FraguaUiApp)) (ret Unit)
   (body
+    (fragua_ui_refresh_routed (inout app))
     (ui_begin_frame (inout (field app ctx)))
     (let (w nlayers) (proj_copper_count (read (field app proj))))
 
@@ -960,7 +1027,7 @@
         (for (i 0..nnets)
           (let (w nt) (dbuf_get (field (field app proj) nets) i))
           (dbuf_clear (field app tmp))
-          (if (drc_net_is_routed (read (field app proj)) i)
+          (if (eq8 (dbuf_get (field app routed) i) 1)
             (then (buf_push_str (inout (field app tmp)) "[OK] "))
             (else (buf_push_str (inout (field app tmp)) "[  ] ")))
           (proj_span_push (read (field app proj)) (get nt name) (inout (field app tmp)))
@@ -1233,7 +1300,7 @@
     (dbuf_clear (field app tmp))
     (buf_push_u32 (inout (field app tmp)) (dbuf_len (field (field app proj) footprints)))
     (buf_push_str (inout (field app tmp)) " parts  ")
-    (buf_push_u32 (inout (field app tmp)) (drc_count_routed_nets (read (field app proj))))
+    (buf_push_u32 (inout (field app tmp)) (fragua_ui_count_routed (read app)))
     (dbuf_push (field app tmp) '/')
     (buf_push_u32 (inout (field app tmp)) (dbuf_len (field (field app proj) nets)))
     (buf_push_str (inout (field app tmp)) " nets  ")

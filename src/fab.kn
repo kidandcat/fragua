@@ -241,50 +241,6 @@
     (gerber_push_arc_ccw (inout out) corner_r inset r 0)
     (buf_push_str (inout out) "G37*\n")))
 
-; True if a track of net `net_sp` along (x1,y1)-(x2,y2) keeps `cl` nm to all foreign
-; copper, holes and keepouts on `layer`, and to the board edge.
-(fn fab_track_is_clear (params (read p Project) (w layer U32) (w net_sp StrSpan) (w cl I64) (w width_nm I64) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64)) (ret Bool)
-  (body
-    (let (w ax) (nm_to_mm x1))
-    (let (w ay) (nm_to_mm y1))
-    (let (w bx) (nm_to_mm x2))
-    (let (w by) (nm_to_mm y2))
-    (let (w need) (subf64 (nm_to_mm (addi64 (divi64 width_nm 2) cl)) 0.002))
-    (let (w hw) (divi64 width_nm 2))
-    (let (w e) (addi64 (get (get p rules) edge_clearance_nm) hw))
-    (if (orb (orb (lti64 (i64_min x1 x2) e) (lti64 (i64_min y1 y2) e))
-        (orb (gti64 (i64_max x1 x2) (subi64 (get p outline_w_nm) e)) (gti64 (i64_max y1 y2) (subi64 (get p outline_h_nm) e))))
-      (then (return false)))
-    (for (i 0.. (dbuf_len (field p pads)))
-      (let (w pd) (dbuf_get (field p pads) i))
-      (if (andb (pad_occupies_layer (read p) pd layer) (notb (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) net_sp))))
-        (then
-          (let (w r) (pad_world_rect (dbuf_get (field p footprints) (get pd fp_idx)) pd))
-          (if (ltf64 (dist_seg_rect_mm ax ay bx by r) need) (then (return false))))))
-    (for (i 0.. (dbuf_len (field p traces)))
-      (let (w tr) (dbuf_get (field p traces) i))
-      (if (andb (eq32 (get tr layer) layer) (notb (proj_span_eq (read p) (get tr net) net_sp)))
-        (then
-          (let (w d) (dist_seg_seg_mm ax ay bx by (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
-          (if (ltf64 d (addf64 need (nm_to_mm (divi64 (get tr width_nm) 2)))) (then (return false))))))
-    (for (i 0.. (dbuf_len (field p vias)))
-      (let (w v) (dbuf_get (field p vias) i))
-      (if (notb (proj_span_eq (read p) (get v net) net_sp))
-        (then
-          (let (w d) (dist_pt_seg_mm (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm)) ax ay bx by))
-          (if (ltf64 d (addf64 need (nm_to_mm (divi64 (get v diam_nm) 2)))) (then (return false))))))
-    (for (i 0.. (dbuf_len (field p holes)))
-      (let (w h) (dbuf_get (field p holes) i))
-      (let (w d) (dist_pt_seg_mm (nm_to_mm (get h x_nm)) (nm_to_mm (get h y_nm)) ax ay bx by))
-      (if (ltf64 d (nm_to_mm (addi64 hw (addi64 (divi64 (get h diam_nm) 2) (get h keepout_nm))))) (then (return false))))
-    (for (i 0.. (dbuf_len (field p keepouts)))
-      (let (w ko) (dbuf_get (field p keepouts) i))
-      (if (andb (get ko no_copper) (keepout_has_layer ko layer))
-        (then
-          (if (ltf64 (dist_seg_rect_mm ax ay bx by (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y))) (nm_to_mm hw))
-            (then (return false))))))
-    (return true)))
-
 (fn fab_push_spoke (params (read p Project) (w layer U32) (w net_sp StrSpan) (w cl I64) (w sw I64) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (inout out (DynBuf U8))) (ret Unit)
   (body
     (if (fab_track_is_clear (read p) layer net_sp cl sw x1 y1 x2 y2)
@@ -312,15 +268,9 @@
     (let (w nho) (dbuf_len (field p holes)))
     (let (w nko) (dbuf_len (field p keepouts)))
 
-    ; Check if this copper layer has one or more pours/planes
-    (var has_pour Bool false)
-    (var pour_idx U32 FRAGUA_NONE)
-    (for (pi 0..npo)
-      (let (w po) (dbuf_get (field p pours) pi))
-      (if (eq32 (get po layer) layer)
-        (then
-          (assign has_pour true)
-          (assign pour_idx pi))))
+    ; A layer draws at most one pour: the last one defined on it
+    (let (w pour_idx) (drc_layer_pour_idx (read p) layer))
+    (let (w has_pour) (ne32 pour_idx FRAGUA_NONE))
 
     (if has_pour
       (then
@@ -409,14 +359,11 @@
                   (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
                   (let (w r) (pad_world_rect fp pd))
                   (let (w c) (pad_world_center fp pd))
-                  (let (w rx) (addi64 (divi64 (subi64 (get r max_x) (get r min_x)) 2) (addi64 gap 100000)))
-                  (let (w ry) (addi64 (divi64 (subi64 (get r max_y) (get r min_y)) 2) (addi64 gap 100000)))
                   (gerber_push_dcode (inout pour_buf) sp_dc)
                   ; Each arm is dropped on its own if it would violate clearance to foreign copper.
-                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (subi64 (get c x) rx) (get c y) (inout pour_buf))
-                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (addi64 (get c x) rx) (get c y) (inout pour_buf))
-                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (get c x) (subi64 (get c y) ry) (inout pour_buf))
-                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (get c x) (addi64 (get c y) ry) (inout pour_buf)))))))))
+                  (for (dir 0..4)
+                    (let (w e) (pour_spoke_end po r c dir))
+                    (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (get e x) (get e y) (inout pour_buf))))))))))
 
     ; Positive copper features on this layer: traces, pads, plated vias
     (for (i 0..ntr)

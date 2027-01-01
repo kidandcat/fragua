@@ -24,7 +24,7 @@ An AI coding agent drives schematic capture, multilayer stackup configuration, p
 - **Dynamic N-Layer Stackup (`2L`, `4L`, `6L+`)**: Fixed-point nanometre geometry (`I64`, 1 mm = 1,000,000 nm) supporting arbitrary inner signal and power/ground planes (`F.Cu`, `In1.Cu`, `In2.Cu`, …, `B.Cu`), board outlines with rounded corners, mounting holes (NPTH), keepout zones, regional DRC rule areas, net classes, differential pairs, custom silkscreen lines, and fab presets (`jlcpcb-2l`, `jlcpcb-4l`).
 - **8-Direction Octilinear (45°) A\* Autorouter**: Deterministic auto-placer and multilayer 45° A\* router with Prim MST net decomposition, 45° chamfering, collinear segment merging, dedicated reference-plane protection, exposed thermal pad 2×2 via arrays, pad-local GND/power fanout stitching, and board-wide GND stitching lattices.
 - **Copper Planes, Thermal Reliefs & Stitching**: True `G36*`/`G37*` copper pours with `%LPC*%` clearance/antipad/keepout cutouts and `%LPD*%` 4-spoke or solid thermal relief bridges.
-- **Deterministic N-Layer DRC & Schematic ERC**: Pad/trace/via clearances (with net-class and regional `RuleArea` overrides), short circuits, narrow traces, minimum drill and annular rings, hole-to-hole drill spacing, copper keepout intrusion, unstitched pour detection, board edge clearances, component body overlaps, NPTH keepouts, and N-layer Union-Find connectivity across traces, vias, and copper planes.
+- **Deterministic N-Layer DRC & Schematic ERC**: Pad/trace/via clearances (with net-class and regional `RuleArea` overrides), short circuits, narrow traces, minimum drill and annular rings, hole-to-hole drill spacing, copper keepout intrusion, unstitched pour detection, board edge clearances, component body overlaps, NPTH keepouts, and N-layer Union-Find connectivity across traces, vias, and copper planes. Pours are checked as the fab will cut them: a plane split into separate islands does not connect its net, pads of the same footprint are checked against each other, and pads are checked against copper keepouts.
 - **Closed-Form Signal Integrity & Impedance (`IPC-2141`)**: Microstrip and stripline characteristic impedance (`Z0`) calculation, trace length totals, via counts, and differential pair skew audit.
 - **Fab-Ready Manufacturing ZIP Exporter**: Pure Kernite PKZIP writer (`std/deflate` + IEEE CRC-32) outputting `15 + N` manufacturing files (17 on 2L, 19 on 4L, 21 on 6L):
   - N-layer **Gerber RS-274X / X2** (`F_Cu`, `In1_Cu`, …, `B_Cu`, `F_Mask`, `B_Mask`, `F_SilkS`, `B_SilkS`, `F_Paste`, `B_Paste`, `Edge_Cuts`)
@@ -61,7 +61,7 @@ An AI coding agent drives schematic capture, multilayer stackup configuration, p
 
 ## Build, Test & Run
 
-Requires the [Kernite](https://github.com/kidandcat/kernite) compiler (`../qtt-lang/build/kern` by default; override with `KERN=/path/to/kern`) and a C99 compiler (`clang`).
+Requires the [Kernite](https://github.com/kidandcat/kernite) compiler (cloned as `../qtt-lang` by default, using `../qtt-lang/build/kern`; override with `KERN=/path/to/kern`) and a C99 compiler (`clang`).
 
 ```sh
 # Type-check, verify linearity, and check formatting
@@ -82,6 +82,9 @@ make all
 
 # Run closed-form IPC-2141 impedance & signal integrity audit
 ./build/fragua si demo
+
+# Run DRC and ERC on a board (exit code 1 if there are errors)
+./build/fragua drc board.fragua
 
 # Route an existing .fragua board and run N-layer DRC
 ./build/fragua route board.fragua board-routed.fragua

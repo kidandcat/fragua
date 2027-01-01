@@ -3,73 +3,73 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag name (e.g. v1.2.0). Created if missing."
-        required: true
 
 permissions:
   contents: write
 
+env:
+  # Kernite compiler used to build Fragua (github.com/kidandcat/kernite).
+  KERNITE_REF: 461f492b3ea5c395772160bb920d7959261f389c
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
 jobs:
   build:
     name: build ${{ matrix.label }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: macos-arm64
-            goos: darwin
-            goarch: arm64
-            bin: fragua
-            archive: tar.gz
+            os: macos-latest
+            cc: clang -arch arm64
+            ui: true
           - label: macos-x64
-            goos: darwin
-            goarch: amd64
-            bin: fragua
-            archive: tar.gz
+            os: macos-latest
+            cc: clang -arch x86_64
+            ui: true
           - label: linux-x64
-            goos: linux
-            goarch: amd64
-            bin: fragua
-            archive: tar.gz
-          - label: windows-x64
-            goos: windows
-            goarch: amd64
-            bin: fragua.exe
-            archive: zip
+            os: ubuntu-latest
+            cc: musl-gcc -static
+            ui: false
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.25.x"
-
-      - name: Build
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -ldflags="-s -w" -o "${{ matrix.bin }}" ./cmd/fragua
-
-      - name: Stage artifacts
-        shell: bash
+      - name: Build the Kernite compiler
         run: |
           set -eu
-          tag="${GITHUB_REF_NAME:-${{ github.event.inputs.tag }}}"
-          stage="fragua-${tag}-${{ matrix.label }}"
+          git clone --quiet https://github.com/kidandcat/kernite ../qtt-lang
+          git -C ../qtt-lang checkout --quiet "$KERNITE_REF"
+          mkdir -p ../qtt-lang/build
+          clang -std=c99 -O2 ../qtt-lang/bootstrap/kernc.c -o ../qtt-lang/build/kern
+
+      - name: Test
+        run: make test
+
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build
+        run: |
+          set -eu
+          make clean
+          make cli CC="${{ matrix.cc }}"
+          if [ "${{ matrix.ui }}" = "true" ]; then make ui CC="${{ matrix.cc }}"; fi
+
+      - name: Smoke test
+        if: matrix.label != 'macos-x64'
+        run: ./build/fragua demo "$RUNNER_TEMP/demo.zip" "$RUNNER_TEMP/demo.png"
+
+      - name: Stage artifacts
+        run: |
+          set -eu
+          stage="fragua-${GITHUB_REF_NAME}-${{ matrix.label }}"
           mkdir "$stage"
-          cp "${{ matrix.bin }}" README.md LICENSE "$stage/"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            zip -r "${stage}.zip" "$stage"
-            sha256sum "${stage}.zip" > "${stage}.zip.sha256"
-          else
-            tar -czf "${stage}.tar.gz" "$stage"
-            sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
-          fi
-          ls -la fragua-"${tag}"-${{ matrix.label }}.*
+          cp build/fragua README.md LICENSE "$stage/"
+          if [ "${{ matrix.ui }}" = "true" ]; then cp build/fragua-ui "$stage/"; fi
+          tar -czf "${stage}.tar.gz" "$stage"
+          shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -77,8 +77,6 @@ jobs:
           path: |
             fragua-*-${{ matrix.label }}.tar.gz
             fragua-*-${{ matrix.label }}.tar.gz.sha256
-            fragua-*-${{ matrix.label }}.zip
-            fragua-*-${{ matrix.label }}.zip.sha256
           if-no-files-found: error
 
   release:
@@ -86,34 +84,18 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-
       - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
 
-      - name: List artifacts
-        run: ls -la dist
-
-      - name: Resolve tag
-        id: tag
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            echo "name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Create / update release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: ${{ steps.tag.outputs.name }}
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
             dist/fragua-*.tar.gz
             dist/fragua-*.tar.gz.sha256
-            dist/fragua-*.zip
-            dist/fragua-*.zip.sha256
