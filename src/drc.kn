@@ -115,6 +115,66 @@
     (let (w d_rgt) (dist_seg_seg_mm x1 y1 x2 y2 rx1 ry0 rx1 ry1))
     (return (f64_min4 d_bot d_top d_lft d_rgt))))
 
+; ---- Board boundary: rounded rectangle, polygon or board with cutouts -------
+
+; True if a round shape of radius `m` centred on the point stays on the board.
+(fn board_point_ok (params (read p Project) (w x I64) (w y I64) (w m I64)) (ret Bool)
+  (body
+    (if (proj_is_shaped (read p)) (then (return (board_seg_ok (read p) x y x y m))))
+    (let (w fx) (i64_min x (subi64 (get p outline_w_nm) x)))
+    (let (w fy) (i64_min y (subi64 (get p outline_h_nm) y)))
+    (if (orb (lti64 fx m) (lti64 fy m)) (then (return false)))
+    (let (w r) (proj_corner_r (read p)))
+    (if (orb (gei64 fx r) (gei64 fy r)) (then (return true)))
+    (let (w d) (dist_pt_pt_mm 0.0 0.0 (nm_to_mm (subi64 r fx)) (nm_to_mm (subi64 r fy))))
+    (return (gef64 (subf64 (nm_to_mm r) d) (subf64 (nm_to_mm m) 0.0005)))))
+
+; True if a segment swept with radius `m` stays on the board.
+(fn board_seg_ok (params (read p Project) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w m I64)) (ret Bool)
+  (body
+    (if (notb (proj_is_shaped (read p)))
+      (then
+        (if (notb (board_point_ok (read p) x1 y1 m)) (then (return false)))
+        (return (board_point_ok (read p) x2 y2 m))))
+    (if (notb (proj_point_on_board (read p) x1 y1)) (then (return false)))
+    (if (notb (proj_point_on_board (read p) x2 y2)) (then (return false)))
+    (let (w lim) (subf64 (nm_to_mm m) 0.0005))
+    (let (w ax) (nm_to_mm x1))
+    (let (w ay) (nm_to_mm y1))
+    (let (w bx) (nm_to_mm x2))
+    (let (w by) (nm_to_mm y2))
+    (for (i 0.. (dbuf_len (field p edges)))
+      (let (w e) (dbuf_get (field p edges) i))
+      (let (w ds) (dist_seg_seg_mm ax ay bx by (nm_to_mm (get e x1)) (nm_to_mm (get e y1)) (nm_to_mm (get e x2)) (nm_to_mm (get e y2))))
+      (if (orb (ltf64 ds lim) (lef64 ds 0.0)) (then (return false))))
+    (return true)))
+
+; True if a rectangle stays on the board with margin `m`.
+(fn board_rect_ok (params (read p Project) (w r RectNm) (w m I64)) (ret Bool)
+  (body
+    (if (proj_is_shaped (read p))
+      (then
+        ; A cutout can lie entirely inside the rectangle
+        (for (i 0.. (dbuf_len (field p edges)))
+          (let (w e) (dbuf_get (field p edges) i))
+          (if (andb (andb (gti64 (get e x1) (get r min_x)) (lti64 (get e x1) (get r max_x)))
+              (andb (gti64 (get e y1) (get r min_y)) (lti64 (get e y1) (get r max_y))))
+            (then (return false))))))
+    (if (notb (board_seg_ok (read p) (get r min_x) (get r min_y) (get r max_x) (get r min_y) m)) (then (return false)))
+    (if (notb (board_seg_ok (read p) (get r min_x) (get r max_y) (get r max_x) (get r max_y) m)) (then (return false)))
+    (if (notb (board_seg_ok (read p) (get r min_x) (get r min_y) (get r min_x) (get r max_y) m)) (then (return false)))
+    (return (board_seg_ok (read p) (get r max_x) (get r min_y) (get r max_x) (get r max_y) m))))
+
+; True if the copper of a pad keeps `m` to the board edge.
+(fn board_pad_ok (params (read p Project) (w fp Footprint) (w pd Pad) (w m I64)) (ret Bool)
+  (body
+    (let (w r) (pad_world_rect fp pd))
+    (if (gti64 (get pd drill_nm) 0)
+      (then
+        (let (w c) (pad_world_center fp pd))
+        (return (board_point_ok (read p) (get c x) (get c y) (addi64 m (divi64 (subi64 (get r max_x) (get r min_x)) 2))))))
+    (return (board_rect_ok (read p) r m))))
+
 ; ---- Violation recording helper ---------------------------------------------
 
 (fn drc_add_item (params (inout p Project) (w kind U32) (w sev U32) (w net StrSpan) (read msg (DynBuf U8)) (w x_nm I64) (w y_nm I64)) (ret Unit)
@@ -163,9 +223,7 @@
     (let (w need) (subf64 (nm_to_mm (addi64 (divi64 width_nm 2) cl)) 0.002))
     (let (w hw) (divi64 width_nm 2))
     (let (w e) (addi64 (get (get p rules) edge_clearance_nm) hw))
-    (if (orb (orb (lti64 (i64_min x1 x2) e) (lti64 (i64_min y1 y2) e))
-        (orb (gti64 (i64_max x1 x2) (subi64 (get p outline_w_nm) e)) (gti64 (i64_max y1 y2) (subi64 (get p outline_h_nm) e))))
-      (then (return false)))
+    (if (notb (board_seg_ok (read p) x1 y1 x2 y2 e)) (then (return false)))
     (for (i 0.. (dbuf_len (field p pads)))
       (let (w pd) (dbuf_get (field p pads) i))
       (if (andb (pad_occupies_layer (read p) pd layer) (notb (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) net_sp))))
@@ -333,6 +391,54 @@
       (let (w sp) (pour_shape_span s row (nm_to_mm (muli64 (cast I64 row) POUR_STEP_NM))))
       (if (lef64 (get sp x0) (get sp x1)) (then (dbuf_push spans sp))))))
 
+; Blocks everything off the board on a shaped board: the area outside the outline and
+; inside the cutouts, plus a band of `inset` mm along every edge.
+(fn pour_block_shape (params (read p Project) (w inset F64) (w nrows U32) (inout spans (DynBuf PourSpan))) (ret Unit)
+  (body
+    (let (w ne) (dbuf_len (field p edges)))
+    (for (i 0..ne)
+      (let (w e) (dbuf_get (field p edges) i))
+      (pour_block (inout spans) (PourShape true (nm_to_mm (get e x1)) (nm_to_mm (get e y1)) (nm_to_mm (get e x2)) (nm_to_mm (get e y2)) inset) nrows))
+    (let (w far) (addf64 (nm_to_mm (get p outline_w_nm)) 1.0))
+    (let (1 xs) (dbuf_new F64 32))
+    (defer (dbuf_free xs))
+    (let (w nrings) (add32 (dbuf_len (field p cutouts)) 1))
+    (for (row 0..nrows)
+      (let (w y) (muli64 (cast I64 row) POUR_STEP_NM))
+      (for (ring 0..nrings)
+        (dbuf_clear xs)
+        (for (i 0..ne)
+          (let (w e) (dbuf_get (field p edges) i))
+          (let (w a1) (gti64 (get e y1) y))
+          (let (w a2) (gti64 (get e y2) y))
+          (if (andb (eq32 (get e ring) ring) (orb (andb a1 (notb a2)) (andb a2 (notb a1))))
+            (then
+              (let (w t) (divf64 (nm_to_mm (subi64 y (get e y1))) (nm_to_mm (subi64 (get e y2) (get e y1)))))
+              (let (w x) (addf64 (nm_to_mm (get e x1)) (mulf64 t (nm_to_mm (subi64 (get e x2) (get e x1))))))
+              (var j U32 (dbuf_len xs))
+              (dbuf_push xs x)
+              (while (gt32 j 0)
+                (let (w q) (dbuf_get xs (sub32 j 1)))
+                (if (lef64 q x) (then (break)))
+                (dbuf_set xs j q)
+                (assign j (sub32 j 1)))
+              (dbuf_set xs j x))))
+        ; Crossings pair up; the outline blocks the gaps, a cutout blocks the pairs
+        (if (eq32 ring 0)
+          (then
+            (var from F64 -1.0)
+            (var k U32 0)
+            (while (lt32 (add32 k 1) (dbuf_len xs))
+              (dbuf_push spans (PourSpan row from (dbuf_get xs k) FRAGUA_NONE))
+              (assign from (dbuf_get xs (add32 k 1)))
+              (assign k (add32 k 2)))
+            (dbuf_push spans (PourSpan row from far FRAGUA_NONE)))
+          (else
+            (var k U32 0)
+            (while (lt32 (add32 k 1) (dbuf_len xs))
+              (dbuf_push spans (PourSpan row (dbuf_get xs k) (dbuf_get xs (add32 k 1)) FRAGUA_NONE))
+              (assign k (add32 k 2)))))))))
+
 ; Half the minimum track width, less half a row so that a legal neck is never missed.
 (fn pour_erosion_mm (params (read p Project)) (ret F64)
   (body
@@ -384,6 +490,10 @@
       (if (notb (proj_span_eq (read p) (get v net) pnet))
         (then (pour_block (inout spans) (pour_shape_dot (get v x_nm) (get v y_nm) (addf64 (nm_to_mm (divi64 (get v diam_nm) 2)) cl_r)) nrows))))
 
+    (let (w inset) (addf64 (nm_to_mm (get rules edge_clearance_nm)) hw))
+    (let (w shaped) (proj_is_shaped (read p)))
+    (if shaped (then (pour_block_shape (read p) inset nrows (inout spans))))
+
     ; Bucket the blocked spans by row
     (let (w nsp) (dbuf_len spans))
     (let (1 start) (dbuf_new U32 (add32 nrows 1)))
@@ -405,15 +515,16 @@
       (dbuf_set fill (get sp row) (add32 at 1)))
 
     ; Board-shaped outline of the pour, with its rounded corners
-    (let (w inset) (addf64 (nm_to_mm (get rules edge_clearance_nm)) hw))
-    (let (w corner) (subf64 (nm_to_mm (i64_min (get p corner_r_nm) (divi64 (i64_min (get p outline_w_nm) (get p outline_h_nm)) 2))) inset))
+    (var corner F64 (subf64 (nm_to_mm (proj_corner_r (read p))) inset))
+    (if shaped (then (assign corner 0.0)))
 
     (for (r 0..nrows)
       (dbuf_push first (dbuf_len runs))
       (let (w y) (nm_to_mm (muli64 (cast I64 r) POUR_STEP_NM)))
       (let (w top) (subf64 oh inset))
-      (if (orb (ltf64 y inset) (gtf64 y top)) (then (continue)))
+      (if (andb (notb shaped) (orb (ltf64 y inset) (gtf64 y top))) (then (continue)))
       (var left F64 inset)
+      (if shaped (then (assign left 0.0)))
       (if (gtf64 corner 0.0)
         (then
           (var dy F64 (subf64 (addf64 inset corner) y))
@@ -856,8 +967,7 @@
           (proj_span_push (read p) (get pa num) (inout msg))
           (drc_add_item (inout p) DRC_SMALL_DRILL SEV_ERROR (get pa net) (read msg) (get ca x) (get ca y))))
 
-      (if (orb (orb (lti64 (get ra min_x) edge_nm) (lti64 (get ra min_y) edge_nm))
-          (orb (gti64 (get ra max_x) (subi64 ow edge_nm)) (gti64 (get ra max_y) (subi64 oh edge_nm))))
+      (if (notb (board_pad_ok (read p) fa pa edge_nm))
         (then
           (dbuf_clear msg)
           (buf_push_str (inout msg) "Pad too close to board edge: ")
@@ -927,12 +1037,7 @@
           (proj_span_push (read p) (get ta net) (inout msg))
           (drc_add_item (inout p) DRC_NARROW_TRACE SEV_ERROR (get ta net) (read msg) mx my)))
 
-      (let (w tmin_x) (subi64 (i64_min (get ta x1_nm) (get ta x2_nm)) hw_nm))
-      (let (w tmin_y) (subi64 (i64_min (get ta y1_nm) (get ta y2_nm)) hw_nm))
-      (let (w tmax_x) (addi64 (i64_max (get ta x1_nm) (get ta x2_nm)) hw_nm))
-      (let (w tmax_y) (addi64 (i64_max (get ta y1_nm) (get ta y2_nm)) hw_nm))
-      (if (orb (orb (lti64 tmin_x edge_nm) (lti64 tmin_y edge_nm))
-          (orb (gti64 tmax_x (subi64 ow edge_nm)) (gti64 tmax_y (subi64 oh edge_nm))))
+      (if (notb (board_seg_ok (read p) (get ta x1_nm) (get ta y1_nm) (get ta x2_nm) (get ta y2_nm) (addi64 hw_nm edge_nm)))
         (then
           (dbuf_clear msg)
           (buf_push_str (inout msg) "Trace violates edge clearance on ")
@@ -1017,8 +1122,7 @@
           (proj_span_push (read p) (get v net) (inout msg))
           (drc_add_item (inout p) DRC_ANNULAR_RING SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm))))
 
-      (if (orb (orb (lti64 (subi64 (get v x_nm) vr_nm) edge_nm) (lti64 (subi64 (get v y_nm) vr_nm) edge_nm))
-          (orb (gti64 (addi64 (get v x_nm) vr_nm) (subi64 ow edge_nm)) (gti64 (addi64 (get v y_nm) vr_nm) (subi64 oh edge_nm))))
+      (if (notb (board_point_ok (read p) (get v x_nm) (get v y_nm) (addi64 vr_nm edge_nm)))
         (then
           (dbuf_clear msg)
           (buf_push_str (inout msg) "Via violates edge clearance on ")

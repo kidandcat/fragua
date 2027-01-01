@@ -224,8 +224,6 @@
     (let (w hh_nm) (addi64 (get rules min_hole_to_hole_nm) (get rules default_via_drill_nm)))
     (let (w safe_tr) (addi64 (addi64 cl_nm hw_nm) 40000))
     (let (w safe_via) (addi64 (addi64 cl_nm vr_nm) 40000))
-    (let (w ow) (get p outline_w_nm))
-    (let (w oh) (get p outline_h_nm))
 
     ; 1. Board edge clearance
     (let (w edge_tr) (addi64 edge_nm hw_nm))
@@ -235,12 +233,10 @@
       (for (gx 0..gw)
         (let (w x_nm) (grid_to_nm gx))
         (let (w idx) (add32 (mul32 gy gw) gx))
-        (if (orb (orb (lti64 x_nm edge_tr) (lti64 y_nm edge_tr))
-            (orb (gti64 x_nm (subi64 ow edge_tr)) (gti64 y_nm (subi64 oh edge_tr))))
+        (if (notb (board_point_ok (read p) x_nm y_nm edge_tr))
           (then
             (for (l 0..nlayers) (dbuf_set obs_all (add32 (mul32 l plane) idx) 1))))
-        (if (orb (orb (lti64 x_nm edge_via) (lti64 y_nm edge_via))
-            (orb (gti64 x_nm (subi64 ow edge_via)) (gti64 y_nm (subi64 oh edge_via))))
+        (if (notb (board_point_ok (read p) x_nm y_nm edge_via))
           (then (dbuf_set obs_v idx 1)))))
 
     ; 2. Copper Keepouts
@@ -646,8 +642,7 @@
     (let (w rules) (get p rules))
     (let (w vr_nm) (divi64 (get rules default_via_diam_nm) 2))
     (let (w edge) (addi64 (get rules edge_clearance_nm) (addi64 vr_nm 100000)))
-    (if (orb (orb (lti64 vx_nm edge) (lti64 vy_nm edge))
-        (orb (gti64 vx_nm (subi64 (get p outline_w_nm) edge)) (gti64 vy_nm (subi64 (get p outline_h_nm) edge))))
+    (if (notb (board_point_ok (read p) vx_nm vy_nm edge))
       (then (return false)))
 
     (let (w vx) (nm_to_mm vx_nm))

@@ -144,6 +144,17 @@
 ; Distance (nm) from a point to the rounded board outline; negative = outside.
 (fn fr_edge_dist_nm (params (read p Project) (w x I64) (w y I64)) (ret I64)
   (body
+    (if (proj_is_shaped (read p))
+      (then
+        (if (notb (proj_point_on_board (read p) x y)) (then (return -1)))
+        (var best F64 1000000.0)
+        (let (w fx) (nm_to_mm x))
+        (let (w fy) (nm_to_mm y))
+        (for (i 0.. (dbuf_len (field p edges)))
+          (let (w e) (dbuf_get (field p edges) i))
+          (let (w d) (dist_pt_seg_mm fx fy (nm_to_mm (get e x1)) (nm_to_mm (get e y1)) (nm_to_mm (get e x2)) (nm_to_mm (get e y2))))
+          (if (ltf64 d best) (then (assign best d))))
+        (return (mm_to_nm best))))
     (let (w ow) (get p outline_w_nm))
     (let (w oh) (get p outline_h_nm))
     (let (w r) (get p corner_r_nm))

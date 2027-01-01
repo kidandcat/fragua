@@ -1013,15 +1013,27 @@
   (body
     (let (1 g) (dbuf_new U8 512))
     (defer (dbuf_free g))
-    (gerber_push_region_board (inout g) (get p outline_w_nm) (get p outline_h_nm) (fab_corner_r (read p)) 0)
+    (let (1 aps) (dbuf_new GerberAp 1))
+    (defer (dbuf_free aps))
+    (gerber_push_board_area (read p) 0 (inout aps) (inout g))
     (rd_gerber (inout sc) (read g))))
 
 (fn rd_board_outline (params (read p Project) (inout sc RdScene) (w width F64)) (ret Unit)
   (body
+    (if (proj_is_shaped (read p))
+      (then
+        (for (i 0.. (dbuf_len (field p edges)))
+          (let (w e) (dbuf_get (field p edges) i))
+          (let (w x1) (rd_px (read sc) (get e x1)))
+          (let (w y1) (rd_py (read sc) (get e y1)))
+          (let (w x2) (rd_px (read sc) (get e x2)))
+          (let (w y2) (rd_py (read sc) (get e y2)))
+          (rd_line (inout sc) x1 y1 x2 y2 width))
+        (return)))
     (let (w a) (dbuf_len (field sc pts)))
     (let (1 g) (dbuf_new U8 512))
     (defer (dbuf_free g))
-    (gerber_push_region_board (inout g) (get p outline_w_nm) (get p outline_h_nm) (fab_corner_r (read p)) 0)
+    (gerber_push_region_board (inout g) (get p outline_w_nm) (get p outline_h_nm) (proj_corner_r (read p)) 0)
     ; Read the region as points only, then stroke it
     (let (w before) (dbuf_len (field sc ops)))
     (rd_gerber (inout sc) (read g))
