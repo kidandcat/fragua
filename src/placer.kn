@@ -1,0 +1,671 @@
+; placer.kn - automatic placement: a global stage, an annealer that settles the
+; details, and a last pass that seats small parts next to the pin they serve. Also
+; edge connectors, single legal sites and the search for a smaller board.
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "github.com/kidandcat/kernite/std/time.kn")
+(import "model.kn")
+(import "partlib.kn")
+(import "drc.kn")
+(import "component.kn")
+(import "place.kn")
+(import "eplace.kn")
+(import "router.kn")
+(import "fineroute.kn")
+
+(struct PlaceReport
+  (movable U32)
+  (moved U32)
+  (len_before F64)
+  (len_after F64)
+  (iters U32)
+  (bad U32)) ; movable parts left where DRC objects
+
+; ---- Annealing ------------------------------------------------------------------
+
+; Random moves of one part at a time, worse ones accepted less and less often.
+(fn place_anneal (params (inout p Project) (inout s Plc) (w o PlaceOpts) (read list (DynBuf U32)) (w iters U32)) (ret Unit)
+  (body
+    (let (w n) (dbuf_len list))
+    (if (orb (eq32 n 0) (eq32 iters 0)) (then (return unit)))
+    (let (w t0) (if_f64 (get o global) 5.0 50.0))
+    (var s0 F64 (if_f64 (get o global) 8.0 20.0))
+    (let (w s1) (if_f64 (get o global) 0.25 0.5))
+    (if (gtf64 (get o step) 0.0) (then (assign s0 (maxf64 (get o step) s1))))
+    (let (w cool) (divf64 (logf64 (divf64 0.05 t0)) (cast F64 iters)))
+    (let (w bw) (nm_to_mm (get p outline_w_nm)))
+    (let (w bh) (nm_to_mm (get p outline_h_nm)))
+    (var r Rng (rng_new (get o seed)))
+    (let (1 best) (dbuf_new Footprint 64))
+    (defer (dbuf_free best))
+    (for (k 0..n) (dbuf_push best (dbuf_get (field p footprints) (dbuf_get list k))))
+    (var cur F64 0.0)
+    (var low F64 -1.0e-6)
+    (for (it 0..iters)
+      (let (w done) (divf64 (cast F64 it) (cast F64 iters)))
+      (let (w temp) (mulf64 t0 (expf64 (mulf64 cool (cast F64 it)))))
+      (let (w step) (addf64 (mulf64 s0 (subf64 1.0 done)) (mulf64 s1 done)))
+      (let (w i) (dbuf_get list (rng_below (inout r) n)))
+      (let (w old) (dbuf_get (field p footprints) i))
+      (let (w mv) (dbuf_get (field s mv) i))
+      (let (w before) (plc_cost (read p) (read s) i))
+      (let (w roll) (rng_below (inout r) 16))
+      (let (w ra) (rng_f64 (inout r)))
+      (let (w rb) (rng_f64 (inout r)))
+      (var f Footprint old)
+      (if (andb (eq32 roll 0) (eq8 mv PLACE_FREE))
+        (then (assign f (setf f rot_deg (norm_rot_deg (addi32 (get f rot_deg) 90)))))
+        (else
+          (var nx F64 (addf64 (nm_to_mm (get old x_nm)) (mulf64 (subf64 ra 0.5) (mulf64 2.0 step))))
+          (var ny F64 (addf64 (nm_to_mm (get old y_nm)) (mulf64 (subf64 rb 0.5) (mulf64 2.0 step))))
+          (if (eq32 roll 1)
+            (then
+              (assign nx (addf64 2.0 (mulf64 ra (maxf64 (subf64 bw 4.0) 0.0))))
+              (assign ny (addf64 2.0 (mulf64 rb (maxf64 (subf64 bh 4.0) 0.0))))))
+          (if (ne8 mv PLACE_SLIDE_Y) (then (assign f (setf f x_nm (place_snap nx)))))
+          (if (ne8 mv PLACE_SLIDE_X) (then (assign f (setf f y_nm (place_snap ny)))))))
+      (plc_put (inout p) (inout s) i f)
+      (let (w d) (subf64 (plc_cost (read p) (read s) i) before))
+      (var yes Bool (lef64 d 0.0))
+      (if (notb yes) (then (if (ltf64 (divf64 d temp) 40.0) (then (assign yes (ltf64 (rng_f64 (inout r)) (expf64 (negf64 (divf64 d temp)))))))))
+      (if (notb yes)
+        (then
+          (plc_put (inout p) (inout s) i old)
+          (continue)))
+      (assign cur (addf64 cur d))
+      (if (ltf64 cur low)
+        (then
+          (assign low (subf64 cur 1.0e-6))
+          (for (k 0..n) (dbuf_set best k (dbuf_get (field p footprints) (dbuf_get list k)))))))
+    (for (k 0..n) (plc_put (inout p) (inout s) (dbuf_get list k) (dbuf_get best k)))))
+
+; ---- Small parts next to their pin -------------------------------------------------
+
+(const NET_SWITCH U32 1)
+(const NET_POWER_IN U32 2)
+(const NET_POWER_OUT U32 4)
+(const NET_GROUND U32 8)
+
+; `b` is the word `s`, or starts with it and then something that is not a letter.
+(fn name_word (params (read b (DynBuf U8)) (w s Str)) (ret Bool)
+  (body
+    (if (notb (buf_starts_with_str (read b) s)) (then (return false)))
+    (let (w n) (str_len s))
+    (if (eq32 (dbuf_len b) n) (then (return true)))
+    (let (w c) (dbuf_get b n))
+    (return (notb (andb (ge8 c 'a') (le8 c 'z'))))))
+
+; What a net is for, from its name: the switching node of a converter, a supply
+; that comes in or goes out, or ground. 0: a signal.
+(fn net_purpose (params (read p Project) (w n Net)) (ret U32)
+  (body
+    (let (1 b) (dbuf_new U8 32))
+    (defer (dbuf_free b))
+    (let (w sp) (get n name))
+    (for (k 0.. (get sp len))
+      (let (w c) (dbuf_get (field p pool) (add32 (get sp off) k)))
+      (if (notb (andb (eq32 k 0) (eq8 c '+'))) (then (dbuf_push b c))))
+    (buf_to_lower_inplace (inout b))
+    (if (orb (get n is_gnd) (orb (name_word (read b) "gnd") (orb (buf_ends_with_str (read b) "gnd") (orb (name_word (read b) "vss") (orb (buf_eq_str (read b) "vssa") (orb (buf_eq_str (read b) "0v") (buf_eq_str (read b) "ground"))))))) (then (return NET_GROUND)))
+    (if (orb (name_word (read b) "lx") (orb (name_word (read b) "sw") (orb (name_word (read b) "vsw") (name_word (read b) "switch")))) (then (return NET_SWITCH)))
+    (if (orb (name_word (read b) "in") (orb (name_word (read b) "vin") (orb (buf_starts_with_str (read b) "vbat") (orb (name_word (read b) "batt") (orb (name_word (read b) "vbus") (orb (name_word (read b) "vstor") (orb (name_word (read b) "vsys") (orb (name_word (read b) "pvin") (name_word (read b) "pvcc"))))))))) (then (return NET_POWER_IN)))
+    (if (orb (name_word (read b) "out") (orb (name_word (read b) "vout") (orb (buf_starts_with_str (read b) "vcc") (buf_starts_with_str (read b) "vdd")))) (then (return NET_POWER_OUT)))
+    ; 3V3, 5V, 12V...
+    (var k U32 0)
+    (while (lt32 k (dbuf_len b))
+      (if (notb (byte_is_digit (dbuf_get b k))) (then (break)))
+      (assign k (add32 k 1)))
+    (if (andb (gt32 k 0) (lt32 k (dbuf_len b))) (then (if (eq8 (dbuf_get b k) 'v') (then (return NET_POWER_OUT)))))
+    (return 0)))
+
+; The letter of a reference (R of R12), 0 if it has more than one.
+(fn small_letter (params (read p Project) (w ref StrSpan)) (ret U8)
+  (body
+    (if (eq32 (get ref len) 0) (then (return 0)))
+    (var c U8 (dbuf_get (field p pool) (get ref off)))
+    (if (gt32 (get ref len) 1)
+      (then
+        (let (w d) (dbuf_get (field p pool) (add32 (get ref off) 1)))
+        (if (notb (byte_is_digit d)) (then (return 0)))))
+    (if (andb (ge8 c 'a') (le8 c 'z')) (then (assign c (sub8 c 32))))
+    (return c)))
+
+(struct SmallPart
+  (fp U32)
+  (rank U32) ; 0 inductor, 1 output capacitor, 2 other supply capacitor, 3 the rest
+  (area F64)
+  (pad U32) ; its pad that goes next to the pin
+  (pin U32)) ; the pin, or FRAGUA_NONE
+
+; How much a small part wants each of its nets beside the chip, lower first.
+(fn small_net_rank (params (w letter U8) (w kind U32)) (ret U32)
+  (body
+    (if (eq32 kind NET_GROUND) (then (return 4)))
+    (if (eq8 letter 'L')
+      (then
+        (if (eq32 kind NET_SWITCH) (then (return 0)))
+        (if (eq32 kind NET_POWER_IN) (then (return 1)))
+        (return 2)))
+    (if (eq8 letter 'R')
+      (then
+        (if (orb (eq32 kind 0) (eq32 kind NET_SWITCH)) (then (return 0)))))
+    (if (eq32 kind NET_POWER_OUT) (then (return 0)))
+    (if (eq32 kind NET_POWER_IN) (then (return 1)))
+    (return 2)))
+
+(fn small_before (params (w a SmallPart) (w b SmallPart)) (ret Bool)
+  (body
+    (if (ne32 (get a rank) (get b rank)) (then (return (lt32 (get a rank) (get b rank)))))
+    (if (lt32 (get a rank) 3) (then (if (nef64 (get a area) (get b area)) (then (return (ltf64 (get a area) (get b area)))))))
+    (return (lt32 (get a fp) (get b fp)))))
+
+; Closest pad of net `ni` on a part that is not small; free ones first.
+(fn pin_near (params (read p Project) (read s Plc) (read small (DynBuf U8)) (read used (DynBuf U8)) (w ni U32) (w x F64) (w y F64)) (ret U32)
+  (body
+    (var best U32 FRAGUA_NONE)
+    (var bd F64 1.0e18)
+    (for (k (dbuf_get (field s net_first) ni) (dbuf_get (field s net_first) (add32 ni 1)))
+      (let (w q) (dbuf_get (field s net_pads) k))
+      (if (ne8 (dbuf_get small (get (dbuf_get (field p pads) q) fp_idx)) 0) (then (continue)))
+      (var d F64 (dist_pt_pt_mm x y (dbuf_get (field s pad_x) q) (dbuf_get (field s pad_y) q)))
+      (if (ne8 (dbuf_get used q) 0) (then (assign d (addf64 d 100000.0))))
+      (if (ltf64 d bd)
+        (then
+          (assign bd d)
+          (assign best q))))
+    (return best)))
+
+; Moves the small parts of `list` next to the pin they serve. Nothing is lost: a part
+; without a seat goes back to where the annealer left it, or as near as it fits.
+(fn place_decouple (params (inout p Project) (inout s Plc) (w o PlaceOpts) (read list (DynBuf U32))) (ret U32)
+  (body
+    (let (w nfp) (dbuf_len (field p footprints)))
+    (var hard F64 (maxf64 (get o min_clear) 0.55))
+    (if (gtf64 (get o solder_gap) 0.0) (then (assign hard (minf64 hard (get o solder_gap)))))
+    (let (1 kinds) (dbuf_new U32 64))
+    (let (1 small) (dbuf_new U8 64))
+    (let (1 used) (dbuf_new U8 256))
+    (let (1 cands) (dbuf_new SmallPart 32))
+    (let (1 homes) (dbuf_new Footprint 32))
+    (defer (dbuf_free kinds) (dbuf_free small) (dbuf_free used) (dbuf_free cands) (dbuf_free homes))
+    (for (i 0.. (dbuf_len (field p nets))) (dbuf_push kinds (net_purpose (read p) (dbuf_get (field p nets) i))))
+    (for (_i 0..nfp) (dbuf_push small 0))
+    (for (_i 0.. (dbuf_len (field p pads))) (dbuf_push used 0))
+    (for (k 0.. (dbuf_len list))
+      (let (w i) (dbuf_get list k))
+      (if (ne8 (dbuf_get (field s mv) i) PLACE_FREE) (then (continue)))
+      (let (w np) (sub32 (dbuf_get (field s pad_first) (add32 i 1)) (dbuf_get (field s pad_first) i)))
+      (if (orb (lt32 np 2) (gt32 np 4)) (then (continue)))
+      (if (eq32 (dbuf_get (field s fp_nets_first) i) (dbuf_get (field s fp_nets_first) (add32 i 1))) (then (continue)))
+      ; Connectors, buttons, chips and the like have their own place
+      (let (w le) (small_letter (read p) (get (dbuf_get (field p footprints) i) ref)))
+      (if (orb (eq8 le 'J') (orb (eq8 le 'P') (orb (eq8 le 'U') (orb (eq8 le 'S') (orb (eq8 le 'K') (orb (eq8 le 'B') (orb (eq8 le 'H') (orb (eq8 le 'M') (eq8 le 0))))))))) (then (continue)))
+      (dbuf_set small i 1)
+      (var gnd Bool false)
+      (var pout Bool false)
+      (var pin_in Bool false)
+      (for (m (dbuf_get (field s fp_nets_first) i) (dbuf_get (field s fp_nets_first) (add32 i 1)))
+        (let (w kd) (dbuf_get kinds (dbuf_get (field s fp_nets) m)))
+        (if (eq32 kd NET_GROUND) (then (assign gnd true)))
+        (if (eq32 kd NET_POWER_OUT) (then (assign pout true)))
+        (if (eq32 kd NET_POWER_IN) (then (assign pin_in true))))
+      (var rank U32 3)
+      (if (andb (eq8 le 'C') (andb gnd pin_in)) (then (assign rank 2)))
+      (if (andb (eq8 le 'C') (andb gnd pout)) (then (assign rank 1)))
+      (if (eq8 le 'L') (then (assign rank 0)))
+      (let (w bx) (dbuf_get (field s pbox) i))
+      (let (w area) (mulf64 (nm_to_mm (subi64 (get bx max_x) (get bx min_x))) (nm_to_mm (subi64 (get bx max_y) (get bx min_y)))))
+      (dbuf_push cands (SmallPart i rank area FRAGUA_NONE FRAGUA_NONE)))
+    (let (w nc) (dbuf_len cands))
+    (if (eq32 nc 0) (then (return 0)))
+    (for (i 1..nc)
+      (var j U32 i)
+      (while (gt32 j 0)
+        (let (w a) (dbuf_get cands (sub32 j 1)))
+        (let (w b) (dbuf_get cands j))
+        (if (notb (small_before b a)) (then (break)))
+        (dbuf_set cands j a)
+        (dbuf_set cands (sub32 j 1) b)
+        (assign j (sub32 j 1))))
+
+    ; The pin each one serves
+    (for (k 0..nc)
+      (let (w c) (dbuf_get cands k))
+      (let (w i) (get c fp))
+      (let (w f) (dbuf_get (field p footprints) i))
+      (dbuf_push homes f)
+      (let (w le) (small_letter (read p) (get f ref)))
+      (var best U32 FRAGUA_NONE)
+      (var bkey U64 0)
+      (for (m (dbuf_get (field s fp_nets_first) i) (dbuf_get (field s fp_nets_first) (add32 i 1)))
+        (let (w ni) (dbuf_get (field s fp_nets) m))
+        (let (w q) (pin_near (read p) (read s) (read small) (read used) ni (nm_to_mm (get f x_nm)) (nm_to_mm (get f y_nm))))
+        (if (eq32 q FRAGUA_NONE) (then (continue)))
+        (let (w cnt) (sub32 (dbuf_get (field s net_first) (add32 ni 1)) (dbuf_get (field s net_first) ni)))
+        (let (w key) (add64 (mul64 (cast U64 (small_net_rank le (dbuf_get kinds ni))) (cast U64 1000000)) (cast U64 cnt)))
+        (if (orb (eq32 best FRAGUA_NONE) (lt64 key bkey))
+          (then
+            (assign best q)
+            (assign bkey key))))
+      (if (eq32 best FRAGUA_NONE) (then (continue)))
+      (dbuf_set used best 1)
+      (let (w ni) (dbuf_get (field s pad_net) best))
+      (for (m (dbuf_get (field s pad_first) i) (dbuf_get (field s pad_first) (add32 i 1)))
+        (let (w q) (dbuf_get (field s pad_at) m))
+        (if (eq32 (dbuf_get (field s pad_net) q) ni)
+          (then
+            (dbuf_set cands k (setf (setf c pin best) pad q))
+            (break)))))
+
+    (for (k 0..nc) (dbuf_set (field s gone) (get (dbuf_get cands k) fp) 1))
+    (var seated U32 0)
+    (for (k 0..nc)
+      (let (w c) (dbuf_get cands k))
+      (let (w i) (get c fp))
+      (let (w home) (dbuf_get homes k))
+      (var ok Bool false)
+      (if (eq32 (get c rank) 0) (then (assign ok (seat_inductor (inout p) (inout s) (read kinds) (read small) i hard))))
+      (if (andb (notb ok) (ne32 (get c pin) FRAGUA_NONE)) (then (assign ok (seat_ring (inout p) (inout s) c hard (gt32 (get c rank) 2)))))
+      (if (andb ok (eq32 (get c rank) 3))
+        (then
+          ; A part in series, or a pull-up: keep the better of the two places
+          (let (w seat) (dbuf_get (field p footprints) i))
+          (let (w len) (plc_wire_cost (read s) i))
+          (plc_put (inout p) (inout s) i home)
+          (if (orb (gtf64 (plc_wire_cost (read s) i) len) (notb (plc_fits (read p) (read s) i hard))) (then (plc_put (inout p) (inout s) i seat)))))
+      (if (notb ok) (then (seat_near (inout p) (inout s) i home hard)))
+      (if ok (then (assign seated (add32 seated 1))))
+      (dbuf_set (field s gone) i 0))
+    (return seated)))
+
+; Back home, or in the closest place around where the part fits.
+(fn seat_near (params (inout p Project) (inout s Plc) (w i U32) (w home Footprint) (w hard F64)) (ret Unit)
+  (body
+    (plc_put (inout p) (inout s) i home)
+    (if (plc_fits (read p) (read s) i hard) (then (return unit)))
+    (let (w hx) (nm_to_mm (get home x_nm)))
+    (let (w hy) (nm_to_mm (get home y_nm)))
+    (let (w far) (addf64 (nm_to_mm (get p outline_w_nm)) (nm_to_mm (get p outline_h_nm))))
+    (for (ring 1..200)
+      (let (w rad) (mulf64 0.5 (cast F64 ring)))
+      (if (gtf64 rad far) (then (break)))
+      (let (w dirs) (i64_min 64 (addi64 8 (muli64 4 (cast I64 ring)))))
+      (for (a 0.. (cast U32 dirs))
+        (let (w an) (divf64 (mulf64 (mulf64 2.0 EP_PI) (cast F64 a)) (cast F64 dirs)))
+        (for (q 0..2)
+          (var f Footprint (setf (setf home x_nm (place_snap (addf64 hx (mulf64 rad (cosf64 an))))) y_nm (place_snap (addf64 hy (mulf64 rad (sinf64 an))))))
+          (assign f (setf f rot_deg (norm_rot_deg (addi32 (get home rot_deg) (cast I32 (mul32 q 90))))))
+          (plc_put (inout p) (inout s) i f)
+          (if (plc_fits (read p) (read s) i hard) (then (return unit))))))
+    (plc_put (inout p) (inout s) i home)))
+
+(fn sign_f64 (params (w v F64)) (ret F64)
+  (body
+    (if (ltf64 v 0.0) (then (return -1.0)))
+    (return 1.0)))
+
+; Seats a small part just outside the body its pin belongs to, in front of the pin,
+; its own pad towards it. Resistors and the like also try the other sides.
+(fn seat_ring (params (inout p Project) (inout s Plc) (w c SmallPart) (w hard F64) (w all_sides Bool)) (ret Bool)
+  (body
+    (let (w i) (get c fp))
+    (let (w pin) (get c pin))
+    (let (w ab) (dbuf_get (field s solid) (get (dbuf_get (field p pads) pin) fp_idx)))
+    (let (w px) (dbuf_get (field s pad_x) pin))
+    (let (w py) (dbuf_get (field s pad_y) pin))
+    (let (w old) (dbuf_get (field p footprints) i))
+    (let (w acx) (mulf64 0.5 (addf64 (nm_to_mm (get ab min_x)) (nm_to_mm (get ab max_x)))))
+    (let (w acy) (mulf64 0.5 (addf64 (nm_to_mm (get ab min_y)) (nm_to_mm (get ab max_y)))))
+    (var dx F64 (subf64 px acx))
+    (var dy F64 (subf64 py acy))
+    (if (ltf64 (addf64 (absf64 dx) (absf64 dy)) 0.01)
+      (then
+        (assign dx (subf64 (nm_to_mm (get old x_nm)) acx))
+        (assign dy (subf64 (nm_to_mm (get old y_nm)) acy))))
+    ; Side of the body the pin is closest to
+    (let (w rx) (divf64 (absf64 dx) (maxf64 (subf64 (nm_to_mm (get ab max_x)) acx) 0.01)))
+    (let (w ry) (divf64 (absf64 dy) (maxf64 (subf64 (nm_to_mm (get ab max_y)) acy) 0.01)))
+    (var ux F64 0.0)
+    (var uy F64 0.0)
+    (if (gef64 rx ry) (then (assign ux (sign_f64 dx))) (else (assign uy (sign_f64 dy))))
+    (for (side 0..4)
+      (if (andb (gt32 side 0) (notb all_sides)) (then (break)))
+      (let (w dir) (turn_v2 (V2 ux uy) (if_u32 (eq32 side 2) 3 (if_u32 (eq32 side 3) 2 side))))
+      (let (w ax) (get dir x))
+      (let (w ay) (get dir y))
+      ; Turn that puts its pad closest to the body
+      (var rot I32 (get old rot_deg))
+      (var bd F64 1.0e18)
+      (for (q 0..4)
+        (let (w rq) (norm_rot_deg (addi32 (get old rot_deg) (cast I32 (mul32 q 90)))))
+        (let (w pc) (pad_world_center (setf (setf (setf old x_nm 0) y_nm 0) rot_deg rq) (dbuf_get (field p pads) (get c pad))))
+        (let (w dot) (addf64 (mulf64 (nm_to_mm (get pc x)) ax) (mulf64 (nm_to_mm (get pc y)) ay)))
+        (if (ltf64 dot (subf64 bd 1.0e-6))
+          (then
+            (assign bd dot)
+            (assign rot rq))))
+      (plc_put (inout p) (inout s) i (setf old rot_deg rot))
+      (let (w ob) (dbuf_get (field s solid) i))
+      (let (w hw) (mulf64 0.5 (nm_to_mm (subi64 (get ob max_x) (get ob min_x)))))
+      (let (w hh) (mulf64 0.5 (nm_to_mm (subi64 (get ob max_y) (get ob min_y)))))
+      (let (w ox) (subf64 (mulf64 0.5 (addf64 (nm_to_mm (get ob min_x)) (nm_to_mm (get ob max_x)))) (nm_to_mm (get old x_nm))))
+      (let (w oy) (subf64 (mulf64 0.5 (addf64 (nm_to_mm (get ob min_y)) (nm_to_mm (get ob max_y)))) (nm_to_mm (get old y_nm))))
+      (let (w reach_u) (addf64 (mulf64 hw (absf64 ax)) (mulf64 hh (absf64 ay))))
+      (let (w reach_v) (addf64 (mulf64 hw (absf64 ay)) (mulf64 hh (absf64 ax))))
+      (let (w wall) (addf64 (mulf64 (mulf64 0.5 (nm_to_mm (subi64 (get ab max_x) (get ab min_x)))) (absf64 ax)) (mulf64 (mulf64 0.5 (nm_to_mm (subi64 (get ab max_y) (get ab min_y)))) (absf64 ay))))
+      (let (w along) (addf64 (mulf64 (subf64 px acx) ax) (mulf64 (subf64 py acy) ay)))
+      (let (w base) (addf64 (addf64 (maxf64 0.0 (subf64 wall along)) reach_u) (addf64 hard 0.08)))
+      (let (w lat) (mulf64 0.5 (addf64 (mulf64 2.0 reach_v) hard)))
+      (for (rank 0..12)
+        (let (w d) (addf64 base (mulf64 0.5 (cast F64 rank))))
+        (for (l 0..9)
+          ; 0, 1, -1, 2, -2... half a part each
+          (let (w mag) (cast F64 (div32 (add32 l 1) 2)))
+          (let (w sh) (mulf64 lat (if_f64 (eq32 (mod32 l 2) 1) mag (negf64 mag))))
+          (let (w cx) (subf64 (addf64 (addf64 px (mulf64 ax d)) (mulf64 (negf64 ay) sh)) ox))
+          (let (w cy) (subf64 (addf64 (addf64 py (mulf64 ay d)) (mulf64 ax sh)) oy))
+          (plc_put (inout p) (inout s) i (setf (setf (setf old x_nm (place_snap cx)) y_nm (place_snap cy)) rot_deg rot))
+          (if (plc_fits (read p) (read s) i hard) (then (return true))))))
+    (plc_put (inout p) (inout s) i old)
+    (return false)))
+
+; Seats the inductor of a converter across its switch and supply pins, pad to pad: that
+; is what keeps the switching loop short.
+(fn seat_inductor (params (inout p Project) (inout s Plc) (read kinds (DynBuf U32)) (read small (DynBuf U8)) (w i U32) (w hard F64)) (ret Bool)
+  (body
+    (var own_sw U32 FRAGUA_NONE)
+    (var own_in U32 FRAGUA_NONE)
+    (for (m (dbuf_get (field s pad_first) i) (dbuf_get (field s pad_first) (add32 i 1)))
+      (let (w q) (dbuf_get (field s pad_at) m))
+      (let (w ni) (dbuf_get (field s pad_net) q))
+      (if (eq32 ni FRAGUA_NONE) (then (continue)))
+      (let (w kd) (dbuf_get kinds ni))
+      (if (andb (eq32 kd NET_SWITCH) (eq32 own_sw FRAGUA_NONE)) (then (assign own_sw q)))
+      (if (andb (orb (eq32 kd NET_POWER_IN) (eq32 kd NET_POWER_OUT)) (eq32 own_in FRAGUA_NONE)) (then (assign own_in q))))
+    (if (orb (eq32 own_sw FRAGUA_NONE) (eq32 own_in FRAGUA_NONE)) (then (return false)))
+    ; The chip with both nets
+    (var pin_sw U32 FRAGUA_NONE)
+    (var pin_in U32 FRAGUA_NONE)
+    (var bd F64 1.0e18)
+    (let (w ns) (dbuf_get (field s pad_net) own_sw))
+    (let (w nn) (dbuf_get (field s pad_net) own_in))
+    (for (a (dbuf_get (field s net_first) ns) (dbuf_get (field s net_first) (add32 ns 1)))
+      (let (w qa) (dbuf_get (field s net_pads) a))
+      (let (w fa) (get (dbuf_get (field p pads) qa) fp_idx))
+      (if (ne8 (dbuf_get small fa) 0) (then (continue)))
+      (for (b (dbuf_get (field s net_first) nn) (dbuf_get (field s net_first) (add32 nn 1)))
+        (let (w qb) (dbuf_get (field s net_pads) b))
+        (if (ne32 (get (dbuf_get (field p pads) qb) fp_idx) fa) (then (continue)))
+        (let (w d) (dist_pt_pt_mm (dbuf_get (field s pad_x) qa) (dbuf_get (field s pad_y) qa) (dbuf_get (field s pad_x) qb) (dbuf_get (field s pad_y) qb)))
+        (if (ltf64 d bd)
+          (then
+            (assign bd d)
+            (assign pin_sw qa)
+            (assign pin_in qb)))))
+    (if (orb (eq32 pin_sw FRAGUA_NONE) (ltf64 bd 0.001)) (then (return false)))
+    (let (w sx) (dbuf_get (field s pad_x) pin_sw))
+    (let (w sy) (dbuf_get (field s pad_y) pin_sw))
+    (let (w ix) (dbuf_get (field s pad_x) pin_in))
+    (let (w iy) (dbuf_get (field s pad_y) pin_in))
+    (let (w alx) (divf64 (subf64 ix sx) bd))
+    (let (w aly) (divf64 (subf64 iy sy) bd))
+    (let (w ab) (dbuf_get (field s solid) (get (dbuf_get (field p pads) pin_sw) fp_idx)))
+    (let (w acx) (mulf64 0.5 (addf64 (nm_to_mm (get ab min_x)) (nm_to_mm (get ab max_x)))))
+    (let (w acy) (mulf64 0.5 (addf64 (nm_to_mm (get ab min_y)) (nm_to_mm (get ab max_y)))))
+    (var ox F64 (negf64 aly))
+    (var oy F64 alx)
+    (if (ltf64 (addf64 (mulf64 (subf64 (mulf64 0.5 (addf64 sx ix)) acx) ox) (mulf64 (subf64 (mulf64 0.5 (addf64 sy iy)) acy) oy)) 0.0)
+      (then
+        (assign ox (negf64 ox))
+        (assign oy (negf64 oy))))
+    (let (w old) (dbuf_get (field p footprints) i))
+    (var best Footprint old)
+    (var low F64 1.0e18)
+    (for (q 0..4)
+      (let (w rot) (cast I32 (mul32 q 90)))
+      (let (w at0) (setf (setf (setf old x_nm 0) y_nm 0) rot_deg rot))
+      (let (w cs) (pad_world_center at0 (dbuf_get (field p pads) own_sw)))
+      (let (w ci) (pad_world_center at0 (dbuf_get (field p pads) own_in)))
+      (let (w lx) (nm_to_mm (subi64 (get ci x) (get cs x))))
+      (let (w ly) (nm_to_mm (subi64 (get ci y) (get cs y))))
+      (let (w ll) (dist_pt_pt_mm 0.0 0.0 lx ly))
+      (if (ltf64 ll 0.001) (then (continue)))
+      (let (w align) (divf64 (absf64 (addf64 (mulf64 lx alx) (mulf64 ly aly))) ll))
+      (for (di 0..38)
+        (let (w d) (addf64 0.8 (mulf64 0.2 (cast F64 di))))
+        (for (li 0..17)
+          (let (w lat) (mulf64 0.4 (subf64 (cast F64 li) 8.0)))
+          (let (w tx) (addf64 sx (addf64 (mulf64 ox d) (mulf64 alx lat))))
+          (let (w ty) (addf64 sy (addf64 (mulf64 oy d) (mulf64 aly lat))))
+          (let (w f) (setf (setf at0 x_nm (place_snap (subf64 tx (nm_to_mm (get cs x))))) y_nm (place_snap (subf64 ty (nm_to_mm (get cs y))))))
+          (plc_put (inout p) (inout s) i f)
+          (let (w ds) (dist_pt_pt_mm (dbuf_get (field s pad_x) own_sw) (dbuf_get (field s pad_y) own_sw) sx sy))
+          (let (w dn) (dist_pt_pt_mm (dbuf_get (field s pad_x) own_in) (dbuf_get (field s pad_y) own_in) ix iy))
+          (let (w sc) (subf64 (addf64 (mulf64 ds ds) (mulf64 dn dn)) (mulf64 0.5 align)))
+          (if (gef64 sc low) (then (continue)))
+          (if (plc_fits (read p) (read s) i hard)
+            (then
+              (assign low sc)
+              (assign best f))))))
+    (plc_put (inout p) (inout s) i best)
+    (return (ltf64 low 1.0e17))))
+
+; ---- Edge connectors ----------------------------------------------------------------
+
+; Side of the outline a mounted part is closest to, EDGE_*.
+(fn edge_nearest (params (read p Project) (w r RectNm)) (ret U32)
+  (body
+    (var best U32 EDGE_LEFT)
+    (var d I64 (i64_abs (get r min_x)))
+    (let (w dr) (i64_abs (subi64 (get p outline_w_nm) (get r max_x))))
+    (if (lti64 dr d)
+      (then
+        (assign d dr)
+        (assign best EDGE_RIGHT)))
+    (if (lti64 (i64_abs (get r min_y)) d)
+      (then
+        (assign d (i64_abs (get r min_y)))
+        (assign best EDGE_BOTTOM)))
+    (if (lti64 (i64_abs (subi64 (get p outline_h_nm) (get r max_y))) d) (then (assign best EDGE_TOP)))
+    (return best)))
+
+(struct EdgeBox
+  (r RectNm) ; what goes flush with the edge
+  (drilled Bool)
+  (ok Bool))
+
+; A part whose pads are all on the surface goes flush by its copper, and its shell may
+; stick out (USB sockets, castellated modules). With leads, the whole body stays in.
+(fn edge_box (params (read p Project) (w fi U32)) (ret EdgeBox)
+  (body
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (var r RectNm (RectNm 0 0 0 0))
+    (var n U32 0)
+    (var dr Bool false)
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (ne32 (get pd fp_idx) fi) (then (continue)))
+      (let (w q) (pad_world_rect f pd))
+      (if (eq32 n 0) (then (assign r q)) (else (assign r (rect_union r q))))
+      (assign n (add32 n 1))
+      (if (gti64 (get pd drill_nm) 0) (then (assign dr true))))
+    (if (andb (gti64 (get f body_w_nm) 0) (orb dr (eq32 n 0))) (then (if (eq32 n 0) (then (assign r (fp_world_body_rect f))) (else (assign r (rect_union r (fp_world_body_rect f)))))))
+    (return (EdgeBox r dr (orb (gt32 n 0) (gti64 (get f body_w_nm) 0))))))
+
+(fn fp_shift (params (inout p Project) (w fi U32) (w dx I64) (w dy I64)) (ret Unit)
+  (body
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (dbuf_set (field p footprints) fi (setf (setf f x_nm (addi64 (get f x_nm) dx)) y_nm (addi64 (get f y_nm) dy)))))
+
+; Slides a part until it is flush with a side of the outline; leads then keep the
+; distance to the edge that the fab asks for, and 0.2 mm more for their holes.
+(fn edge_snap (params (inout p Project) (w fi U32) (w side U32)) (ret Unit)
+  (body
+    (let (w e) (edge_box (read p) fi))
+    (if (notb (get e ok)) (then (return unit)))
+    (let (w r) (get e r))
+    (var dx I64 0)
+    (var dy I64 0)
+    (if (eq32 side EDGE_LEFT) (then (assign dx (subi64 0 (get r min_x)))))
+    (if (eq32 side EDGE_RIGHT) (then (assign dx (subi64 (get p outline_w_nm) (get r max_x)))))
+    (if (eq32 side EDGE_TOP) (then (assign dy (subi64 (get p outline_h_nm) (get r max_y)))))
+    (if (eq32 side EDGE_BOTTOM) (then (assign dy (subi64 0 (get r min_y)))))
+    (fp_shift (inout p) fi dx dy)
+    (if (notb (get e drilled)) (then (return unit)))
+    (let (w cl) (get (field p rules) edge_clearance_nm))
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (var l I64 0)
+    (var rt I64 0)
+    (var b I64 0)
+    (var t I64 0)
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (ne32 (get pd fp_idx) fi) (then (continue)))
+      (let (w q) (pad_world_rect f pd))
+      (var hm I64 0)
+      (if (gti64 (get pd drill_nm) 0)
+        (then
+          (let (w hw) (i64_min (subi64 (get q max_x) (get q min_x)) (subi64 (get q max_y) (get q min_y))))
+          (assign hm (i64_max 0 (subi64 200000 (divi64 (subi64 hw (get pd drill_nm)) 2))))))
+      (let (w need) (addi64 cl hm))
+      (assign l (i64_max l (subi64 need (get q min_x))))
+      (assign b (i64_max b (subi64 need (get q min_y))))
+      (assign rt (i64_max rt (subi64 need (subi64 (get p outline_w_nm) (get q max_x)))))
+      (assign t (i64_max t (subi64 need (subi64 (get p outline_h_nm) (get q max_y))))))
+    (fp_shift (inout p) fi (subi64 l rt) (subi64 b t))))
+
+(fn edge_angle (params (w side U32)) (ret I32)
+  (body
+    (if (eq32 side EDGE_RIGHT) (then (return 0)))
+    (if (eq32 side EDGE_TOP) (then (return 90)))
+    (if (eq32 side EDGE_LEFT) (then (return 180)))
+    (return 270)))
+
+(const EDGE_CENTRED I64 -1)
+
+; Puts a part on a side of the outline, its mating face outwards. `along` is the
+; coordinate along that side, or EDGE_CENTRED.
+(fn edge_place (params (inout p Project) (w fi U32) (w side U32) (w along I64)) (ret Unit)
+  (body
+    (var f Footprint (dbuf_get (field p footprints) fi))
+    (if (eq32 (get f edge_side) EDGE_NONE) (then (assign f (setf f edge_side EDGE_BOTTOM))))
+    (var face U32 (get f edge_side))
+    (if (ne32 (get f layer) LAYER_FCU)
+      (then
+        (if (eq32 (get f edge_side) EDGE_LEFT) (then (assign face EDGE_RIGHT)))
+        (if (eq32 (get f edge_side) EDGE_RIGHT) (then (assign face EDGE_LEFT)))))
+    (assign f (setf f rot_deg (norm_rot_deg (subi32 (edge_angle side) (edge_angle face)))))
+    (dbuf_set (field p footprints) fi f)
+    (let (w r) (get (edge_box (read p) fi) r))
+    (let (w cx) (divi64 (addi64 (get r min_x) (get r max_x)) 2))
+    (let (w cy) (divi64 (addi64 (get r min_y) (get r max_y)) 2))
+    (if (orb (eq32 side EDGE_LEFT) (eq32 side EDGE_RIGHT))
+      (then (fp_shift (inout p) fi 0 (subi64 (if_i64 (lti64 along 0) (divi64 (get p outline_h_nm) 2) along) cy)))
+      (else (fp_shift (inout p) fi (subi64 (if_i64 (lti64 along 0) (divi64 (get p outline_w_nm) 2) along) cx) 0)))
+    (edge_snap (inout p) fi side)))
+
+; Wire length of the whole board, mm.
+(fn board_wire_len (params (read p Project)) (ret F64)
+  (body
+    (let (1 s) (plc_new (read p) (place_opts_default)))
+    (let (w t) (plc_total_len (read s)))
+    (plc_free s)
+    (return t)))
+
+; Chooses the side with the shortest wires for a part, centred on it. True if it moved.
+(fn edge_plan (params (inout p Project) (w fi U32)) (ret Bool)
+  (body
+    (let (w old) (dbuf_get (field p footprints) fi))
+    (var best U32 EDGE_BOTTOM)
+    (var low F64 1.0e18)
+    (for (k 1..5)
+      (edge_place (inout p) fi k EDGE_CENTRED)
+      (let (w t) (board_wire_len (read p)))
+      (if (ltf64 t (subf64 low 1.0e-6))
+        (then
+          (assign low t)
+          (assign best k))))
+    (edge_place (inout p) fi best EDGE_CENTRED)
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (return (orb (nei64 (get f x_nm) (get old x_nm)) (orb (nei64 (get f y_nm) (get old y_nm)) (nei32 (get f rot_deg) (get old rot_deg)))))))
+
+; ---- The whole placement ---------------------------------------------------------------
+
+; Places the parts of `refs` (part numbers), or every part that is neither pinned nor on
+; an edge when it is empty. Named parts move even if pinned.
+(fn place_run (params (inout p Project) (read refs (DynBuf U32)) (w o PlaceOpts)) (ret PlaceReport)
+  (body
+    (let (w before) (board_wire_len (read p)))
+    (let (1 start) (dbuf_new Footprint 64))
+    (let (1 list) (dbuf_new U32 64))
+    (defer (dbuf_free start) (dbuf_free list))
+    (let (w nfp) (dbuf_len (field p footprints)))
+    (for (i 0..nfp)
+      (let (w f) (dbuf_get (field p footprints) i))
+      (dbuf_push start f)
+      ; A pinned connector stays where it was put, even away from the edge; and when parts are
+      ; named, only those move
+      (var named Bool (eq32 (dbuf_len refs) 0))
+      (for (k 0.. (dbuf_len refs)) (if (eq32 (dbuf_get refs k) i) (then (assign named true))))
+      (if (andb (andb (ne32 (get f edge_side) EDGE_NONE) named) (notb (get f pinned)))
+        (then
+          (let (w e) (edge_box (read p) i))
+          (if (get e ok) (then (edge_snap (inout p) i (edge_nearest (read p) (get e r))))))))
+    (let (1 s) (plc_new (read p) o))
+    (for (i 0..nfp)
+      (let (w f) (dbuf_get (field p footprints) i))
+      (var mine Bool (andb (notb (get f pinned)) (eq32 (get f edge_side) EDGE_NONE)))
+      (if (gt32 (dbuf_len refs) 0)
+        (then
+          (assign mine false)
+          (for (k 0.. (dbuf_len refs)) (if (eq32 (dbuf_get refs k) i) (then (assign mine true))))))
+      (if (notb mine) (then (continue)))
+      (if (get f fiducial) (then (if (eq32 (dbuf_len refs) 0) (then (continue)))))
+      (var m U8 PLACE_FREE)
+      (if (ne32 (get f edge_side) EDGE_NONE)
+        (then
+          (let (w sd) (edge_nearest (read p) (get (edge_box (read p) i) r)))
+          (assign m PLACE_SLIDE_X)
+          (if (orb (eq32 sd EDGE_LEFT) (eq32 sd EDGE_RIGHT)) (then (assign m PLACE_SLIDE_Y)))))
+      (dbuf_set (field s mv) i m)
+      (dbuf_push list i))
+    (let (w n) (dbuf_len list))
+    (var iters U32 0)
+    (if (gt32 n 0)
+      (then
+        (assign iters (get o iters))
+        (if (eq32 iters 0) (then (assign iters (cast U32 (i64_min 200000 (i64_max 8000 (muli64 1000 (cast I64 n))))))))
+        (if (get o global) (then (let (w _g) (place_global (inout p) (inout s) o))))
+        (place_anneal (inout p) (inout s) o (read list) iters)
+        (if (get o decouple) (then (let (w _d) (place_decouple (inout p) (inout s) o (read list)))))))
+    (var moved U32 0)
+    (for (i 0..nfp)
+      (let (w a) (dbuf_get start i))
+      (let (w b) (dbuf_get (field p footprints) i))
+      (if (orb (nei32 (get a rot_deg) (get b rot_deg)) (orb (gei64 (i64_abs (subi64 (get a x_nm) (get b x_nm))) 50000) (gei64 (i64_abs (subi64 (get a y_nm) (get b y_nm))) 50000)))
+        (then (assign moved (add32 moved 1)))))
+    (let (w bad) (plc_count_bad (read p) (read s)))
+    (let (w after) (plc_total_len (read s)))
+    (plc_free s)
+    (return (PlaceReport n moved before after iters bad))))
+
+; Puts one part in a random place where it is allowed. False if none of `tries` was.
+(fn place_legal (params (inout p Project) (w fi U32) (w tries U32)) (ret Bool)
+  (body
+    (let (1 s) (plc_new (read p) (place_opts_default)))
+    (let (w old) (dbuf_get (field p footprints) fi))
+    (var r Rng (rng_new (cast U64 (add32 42 (mul32 17 (get (get old ref) len))))))
+    (let (w bw) (nm_to_mm (get p outline_w_nm)))
+    (let (w bh) (nm_to_mm (get p outline_h_nm)))
+    (var ok Bool false)
+    (for (_t 0..tries)
+      (let (w x) (addf64 2.0 (mulf64 (rng_f64 (inout r)) (maxf64 (subf64 bw 4.0) 0.0))))
+      (let (w y) (addf64 2.0 (mulf64 (rng_f64 (inout r)) (maxf64 (subf64 bh 4.0) 0.0))))
+      (plc_put (inout p) (inout s) fi (setf (setf old x_nm (place_snap x)) y_nm (place_snap y)))
+      (if (plc_fits (read p) (read s) fi 2.0)
+        (then
+          (assign ok true)
+          (break))))
+    (if (notb ok) (then (plc_put (inout p) (inout s) fi old)))
+    (plc_free s)
+    (return ok)))

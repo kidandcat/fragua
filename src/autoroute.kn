@@ -1,0 +1,254 @@
+; autoroute.kn - `route`: decides which router a board needs, keeps the copper that was
+; already there, and leaves the result with the fewest errors.
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "github.com/kidandcat/kernite/std/time.kn")
+(import "model.kn")
+(import "drc.kn")
+(import "tear.kn")
+(import "router.kn")
+(import "fineroute.kn")
+
+(struct RouteOpts
+  (grid_nm I64) ; 0: chosen here
+  (passes U32)
+  (limit_ms U64)
+  (clearance_nm I64) ; more air than the rules ask for, or 0
+  (organic Bool))
+
+(struct RouteReport
+  (fine Bool)
+  (grid_nm I64)
+  (passes U32)
+  (conflicts U32)
+  (unreachable U32)
+  (necked U32)
+  (thinned U32)
+  (nets_total U32)
+  (nets_routed U32)
+  (traces U32)
+  (vias U32)
+  (stitch U32)
+  (drc_errors U32))
+
+(fn route_opts_default (params) (ret RouteOpts)
+  (body (return (RouteOpts 0 80 (cast U64 120000) 0 false))))
+
+(fn copper_copy (params (read p Project) (inout tr (DynBuf Trace)) (inout vi (DynBuf Via))) (ret Unit)
+  (body
+    (dbuf_clear tr)
+    (dbuf_clear vi)
+    (for (i 0.. (dbuf_len (field p traces))) (dbuf_push tr (dbuf_get (field p traces) i)))
+    (for (i 0.. (dbuf_len (field p vias))) (dbuf_push vi (dbuf_get (field p vias) i)))))
+
+(fn copper_restore (params (inout p Project) (read tr (DynBuf Trace)) (read vi (DynBuf Via))) (ret Unit)
+  (body
+    (proj_clear_routing (inout p))
+    (for (i 0.. (dbuf_len tr)) (dbuf_push (field p traces) (dbuf_get tr i)))
+    (for (i 0.. (dbuf_len vi)) (dbuf_push (field p vias) (dbuf_get vi i)))))
+
+; With `first`, the planes are tied before routing and their nets only get tracks for the
+; pads the plane does not reach. With `stitch`, spare copper of the planes is tied at the end.
+(fn route_fine_pass (params (inout p Project) (read only (DynBuf U32)) (w o RouteOpts) (w grid I64) (w limit U64) (w first Bool) (w stitch Bool)) (ret RouteReport)
+  (body
+    (let (w t0) (time_mono_ms))
+    (let (1 skip) (dbuf_new U8 64))
+    (defer (dbuf_free skip))
+    (let (w n) (dbuf_len (field p nets)))
+    (var pours Bool false)
+    (let (w had) (gt32 (dbuf_len (field p traces)) 0))
+    (for (i 0..n)
+      (var s U8 0)
+      (if (gt32 (dbuf_len only) 0)
+        (then
+          (assign s 1)
+          (for (k 0.. (dbuf_len only)) (if (eq32 (dbuf_get only k) i) (then (assign s 0))))))
+      ; What is already joined needs nothing
+      (if (andb had (eq8 s 0)) (then (if (drc_net_is_routed (read p) i) (then (assign s 1)))))
+      (if (proj_net_has_pour (read p) (get (dbuf_get (field p nets) i) name))
+        (then
+          (if (eq8 s 0) (then (assign pours true)))
+          (if first (then (assign s (if_u8 (eq8 s 0) 2 1))))))
+      (dbuf_push skip s))
+    (var st U32 0)
+    (if (andb pours first) (then (assign st (router_stitch_pours (inout p) false))))
+    (let (w a) (router_fine_route (inout p) grid (get o passes) limit (read skip)))
+    (var r RouteReport (RouteReport true grid (get a passes) (get a conflicts) (get a unreachable) (get a necked) (get a thinned) n 0 0 0 st 0))
+    (if (notb (andb pours stitch)) (then (return r)))
+    (assign r (setf r stitch (add32 st (router_stitch_pours (inout p) true))))
+    ; What the planes leave loose
+    (var loose Bool false)
+    (for (i 0..n)
+      (if (eq8 (dbuf_get skip i) 2)
+        (then
+          (if (drc_net_is_routed (read p) i)
+            (then (dbuf_set skip i 1))
+            (else
+              (dbuf_set skip i 0)
+              (assign loose true))))
+        (else (dbuf_set skip i 1))))
+    (if (notb loose) (then (return r)))
+    (let (w used) (time_elapsed_ms t0 (time_mono_ms)))
+    (let (w b) (router_fine_route (inout p) grid (get o passes) (if_u64 (gt64 limit used) (sub64 limit used) (cast U64 1)) (read skip)))
+    (assign r (setf (setf r conflicts (add32 (get r conflicts) (get b conflicts))) unreachable (add32 (get r unreachable) (get b unreachable))))
+    (return (setf (setf r necked (add32 (get r necked) (get b necked))) thinned (add32 (get r thinned) (get b thinned))))))
+
+(fn if_u8 (params (w c Bool) (w a U8) (w b U8)) (ret U8)
+  (body
+    (if c (then (return a)))
+    (return b)))
+
+(fn if_u64 (params (w c Bool) (w a U64) (w b U64)) (ret U64)
+  (body
+    (if c (then (return a)))
+    (return b)))
+
+; Counts, teardrops and DRC of what is on the board now.
+(fn route_finish (params (inout p Project) (w r RouteReport)) (ret RouteReport)
+  (body
+    (var q RouteReport (setf r nets_total (dbuf_len (field p nets))))
+    (assign q (setf q nets_routed (drc_count_routed_nets (read p))))
+    (assign q (setf q traces (dbuf_len (field p traces))))
+    (assign q (setf q vias (dbuf_len (field p vias))))
+    (let (w _t) (tear_refresh (inout p)))
+    (return (setf q drc_errors (drc_run_all (inout p))))))
+
+; Routes the nets in `only` (all when empty). Copper already on the board stays. An empty
+; board goes through the quick router first; if that leaves errors, or there is copper to
+; keep, through the fine one, on a grid that gets finer while there are errors and time.
+(fn route_board (params (inout p Project) (read only (DynBuf U32)) (w o RouteOpts)) (ret RouteReport)
+  (body
+    (let (w t0) (time_mono_ms))
+    (let (w saved) (get (get p rules) min_clearance_nm))
+    (if (gti64 (get o clearance_nm) saved) (then (set! p rules (setf (get p rules) min_clearance_nm (get o clearance_nm)))))
+    (tear_strip (inout p))
+    (let (1 tr0) (dbuf_new Trace 64))
+    (let (1 vi0) (dbuf_new Via 16))
+    (let (1 trb) (dbuf_new Trace 64))
+    (let (1 vib) (dbuf_new Via 16))
+    (defer (dbuf_free tr0) (dbuf_free vi0) (dbuf_free trb) (dbuf_free vib))
+    (copper_copy (read p) (inout tr0) (inout vi0))
+    (var best RouteReport (RouteReport false 0 0 0 0 0 0 0 0 0 0 0 FRAGUA_NONE))
+    (if (andb (eqi64 (get o grid_nm) 0) (andb (eq32 (dbuf_len only) 0) (eq32 (add32 (dbuf_len tr0) (dbuf_len vi0)) 0)))
+      (then
+        (let (w rs) (router_auto_route (inout p)))
+        (assign best (route_finish (inout p) (setf best stitch (get rs stitch_vias_added))))
+        (tear_strip (inout p))
+        (copper_copy (read p) (inout trb) (inout vib))))
+    ; 0: planes first, 1: every net as a track and planes at the end, 2: as 0, finer
+    (let (w given) (gti64 (get o grid_nm) 0))
+    (for (k 0..3)
+      (if (eq32 (get best drc_errors) 0) (then (break)))
+      (let (w used) (time_elapsed_ms t0 (time_mono_ms)))
+      (if (andb (gt32 k 0) (orb given (ge64 used (get o limit_ms)))) (then (break)))
+      (let (w stuck) (orb (notb (get best fine)) (gt32 (add32 (get best conflicts) (get best unreachable)) 0)))
+      ; Another order or a finer grid only helps when something did not get through
+      (if (andb (gt32 k 0) (notb stuck)) (then (break)))
+      (let (w grid) (if_i64 given (get o grid_nm) (if_i64 (eq32 k 2) 50000 100000)))
+      (copper_restore (inout p) (read tr0) (read vi0))
+      (let (w left) (if_u64 (gt64 (get o limit_ms) used) (sub64 (get o limit_ms) used) (cast U64 1)))
+      (let (w r) (route_finish (inout p) (route_fine_pass (inout p) (read only) o grid left (andb (notb given) (ne32 k 1)) (notb given))))
+      (tear_strip (inout p))
+      (if (lt32 (get r drc_errors) (get best drc_errors))
+        (then
+          (assign best r)
+          (copper_copy (read p) (inout trb) (inout vib)))))
+    (copper_restore (inout p) (read trb) (read vib))
+    (if (get o organic) (then (let (w _n) (route_pull (inout p) (dbuf_len tr0)))))
+    (set! p rules (setf (get p rules) min_clearance_nm saved))
+    (return (route_finish (inout p) best))))
+
+; ---- organic=true: shorter tracks, at any angle ---------------------------------------
+
+; True if pad, via or track of the net touches the segment away from its ends A and C.
+(fn pull_is_tied (params (read p Project) (w i U32) (w j U32) (w bx I64) (w by I64) (w ax I64) (w ay I64) (w cx I64) (w cy I64)) (ret Bool)
+  (body
+    (let (w t) (dbuf_get (field p traces) i))
+    (for (k 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) k))
+      (if (notb (pad_occupies_layer (read p) pd (get t layer))) (then (continue)))
+      (if (notb (proj_span_eq (read p) (get pd net) (get t net))) (then (continue)))
+      (let (w r) (pad_world_rect (dbuf_get (field p footprints) (get pd fp_idx)) pd))
+      (if (lef64 (dist_seg_rect_mm (nm_to_mm bx) (nm_to_mm by) (nm_to_mm bx) (nm_to_mm by) r) (nm_to_mm (divi64 (get t width_nm) 2))) (then (return true)))
+      ; A pad along the way, that neither end reaches
+      (if (lef64 (minf64 (dist_seg_rect_mm (nm_to_mm ax) (nm_to_mm ay) (nm_to_mm bx) (nm_to_mm by) r) (dist_seg_rect_mm (nm_to_mm bx) (nm_to_mm by) (nm_to_mm cx) (nm_to_mm cy) r)) 0.0)
+        (then
+          (if (gtf64 (minf64 (dist_seg_rect_mm (nm_to_mm ax) (nm_to_mm ay) (nm_to_mm ax) (nm_to_mm ay) r) (dist_seg_rect_mm (nm_to_mm cx) (nm_to_mm cy) (nm_to_mm cx) (nm_to_mm cy) r)) 0.0) (then (return true))))))
+    (for (k 0.. (dbuf_len (field p vias)))
+      (let (w v) (dbuf_get (field p vias) k))
+      (if (notb (proj_span_eq (read p) (get v net) (get t net))) (then (continue)))
+      (if (pull_hits (get v x_nm) (get v y_nm) (divi64 (addi64 (get v diam_nm) (get t width_nm)) 2) ax ay bx by cx cy) (then (return true))))
+    (for (k 0.. (dbuf_len (field p traces)))
+      (if (orb (eq32 k i) (eq32 k j)) (then (continue)))
+      (let (w u) (dbuf_get (field p traces) k))
+      (if (ne32 (get u layer) (get t layer)) (then (continue)))
+      (if (notb (proj_span_eq (read p) (get u net) (get t net))) (then (continue)))
+      (let (w m) (divi64 (addi64 (get u width_nm) (get t width_nm)) 2))
+      (if (pull_hits (get u x1_nm) (get u y1_nm) m ax ay bx by cx cy) (then (return true)))
+      (if (pull_hits (get u x2_nm) (get u y2_nm) m ax ay bx by cx cy) (then (return true))))
+    (return false)))
+
+; The point is on A-B-C, and not at A or C.
+(fn pull_hits (params (w x I64) (w y I64) (w m I64) (w ax I64) (w ay I64) (w bx I64) (w by I64) (w cx I64) (w cy I64)) (ret Bool)
+  (body
+    (if (andb (eqi64 x ax) (eqi64 y ay)) (then (return false)))
+    (if (andb (eqi64 x cx) (eqi64 y cy)) (then (return false)))
+    (let (w fx) (nm_to_mm x))
+    (let (w fy) (nm_to_mm y))
+    (let (w d) (minf64 (dist_pt_seg_mm fx fy (nm_to_mm ax) (nm_to_mm ay) (nm_to_mm bx) (nm_to_mm by)) (dist_pt_seg_mm fx fy (nm_to_mm bx) (nm_to_mm by) (nm_to_mm cx) (nm_to_mm cy))))
+    (return (lef64 d (nm_to_mm m)))))
+
+; Joins two consecutive tracks into the straight one between their far ends wherever the
+; rules allow it, until nothing changes. The first `keep` tracks are not touched.
+(fn route_pull (params (inout p Project) (w keep U32)) (ret U32)
+  (body
+    (var total U32 0)
+    (for (_round 0..40)
+      (var changed Bool false)
+      (var i U32 keep)
+      (while (lt32 i (dbuf_len (field p traces)))
+        (let (w t) (dbuf_get (field p traces) i))
+        (var j U32 (add32 i 1))
+        (while (lt32 j (dbuf_len (field p traces)))
+          (let (w u) (dbuf_get (field p traces) j))
+          (let (w c) (pull_pair (read p) i j t u))
+          (if (get c ok)
+            (then
+              (dbuf_set (field p traces) i (get c t))
+              (let (w last) (sub32 (dbuf_len (field p traces)) 1))
+              (dbuf_set (field p traces) j (dbuf_get (field p traces) last))
+              (let (w _x) (dbuf_pop (field p traces)))
+              (assign total (add32 total 1))
+              (assign changed true)
+              (break)))
+          (assign j (add32 j 1)))
+        (assign i (add32 i 1)))
+      (if (notb changed) (then (break))))
+    (return total)))
+
+(struct PullPair
+  (ok Bool)
+  (t Trace))
+
+(fn pull_pair (params (read p Project) (w i U32) (w j U32) (w t Trace) (w u Trace)) (ret PullPair)
+  (body
+    (let (w no) (PullPair false t))
+    (if (orb (ne32 (get t layer) (get u layer)) (nei64 (get t width_nm) (get u width_nm))) (then (return no)))
+    (let (w a2) (orb (andb (eqi64 (get t x2_nm) (get u x1_nm)) (eqi64 (get t y2_nm) (get u y1_nm))) (andb (eqi64 (get t x2_nm) (get u x2_nm)) (eqi64 (get t y2_nm) (get u y2_nm)))))
+    (let (w a1) (orb (andb (eqi64 (get t x1_nm) (get u x1_nm)) (eqi64 (get t y1_nm) (get u y1_nm))) (andb (eqi64 (get t x1_nm) (get u x2_nm)) (eqi64 (get t y1_nm) (get u y2_nm)))))
+    (if (eq32 (if_u32 a1 1 0) (if_u32 a2 1 0)) (then (return no)))
+    (if (notb (proj_span_eq (read p) (get t net) (get u net))) (then (return no)))
+    (let (w bx) (if_i64 a2 (get t x2_nm) (get t x1_nm)))
+    (let (w by) (if_i64 a2 (get t y2_nm) (get t y1_nm)))
+    (let (w ax) (if_i64 a2 (get t x1_nm) (get t x2_nm)))
+    (let (w ay) (if_i64 a2 (get t y1_nm) (get t y2_nm)))
+    (let (w first) (andb (eqi64 (get u x1_nm) bx) (eqi64 (get u y1_nm) by)))
+    (let (w cx) (if_i64 first (get u x2_nm) (get u x1_nm)))
+    (let (w cy) (if_i64 first (get u y2_nm) (get u y1_nm)))
+    (if (andb (eqi64 ax cx) (eqi64 ay cy)) (then (return no)))
+    (if (pull_is_tied (read p) i j bx by ax ay cx cy) (then (return no)))
+    (let (w ni) (proj_find_net_span (read p) (get t net)))
+    (var cl I64 (get (get p rules) min_clearance_nm))
+    (if (ne32 ni FRAGUA_NONE) (then (assign cl (i64_max cl (get (dbuf_get (field p nets) ni) clearance_nm)))))
+    (if (notb (fab_track_is_clear (read p) (get t layer) (get t net) cl (get t width_nm) ax ay cx cy)) (then (return no)))
+    (return (PullPair true (setf (setf (setf (setf t x1_nm ax) y1_nm ay) x2_nm cx) y2_nm cy)))))

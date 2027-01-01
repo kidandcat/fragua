@@ -5,6 +5,7 @@
 ; 100% pure Kernite, 0 leaks.
 
 (import "model.kn")
+(import "component.kn")
 
 ; ---- Exact 2D Euclidean distance primitives (in mm) -------------------------
 
@@ -181,7 +182,7 @@
   (body
     (let (w msp) (proj_intern_buf (inout p) (read msg)))
     (dbuf_push (field p drc_items) (DrcItem kind sev net msp x_nm y_nm))
-    (if (ge32 kind 20)
+    (if (ge32 kind ERC_UNCONNECTED_PIN)
       (then
         (if (eq32 sev SEV_ERROR)
           (then (set! p erc_errors (add32 (get p erc_errors) 1)))
@@ -221,7 +222,7 @@
     (let (w bx) (nm_to_mm x2))
     (let (w by) (nm_to_mm y2))
     (let (w hw) (divi64 width_nm 2))
-    (let (w half) (subf64 (nm_to_mm hw) 0.002))
+    (let (w half) (subf64 (nm_to_mm hw) 0.0004))
     (let (w e) (addi64 (get (get p rules) edge_clearance_nm) hw))
     (if (notb (board_seg_ok (read p) x1 y1 x2 y2 e)) (then (return false)))
     (for (i 0.. (dbuf_len (field p pads)))
@@ -999,6 +1000,37 @@
 
 ; ---- Full deterministic DRC + ERC run ---------------------------------------
 
+; One finding per pair of parts that overlap or are too close.
+(fn drc_part_hit (params (inout p Project) (w i U32) (w j U32) (w h CompHit) (w at PointNm) (inout msg (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear msg)
+    (let (w k) (get h kind))
+    (if (eq32 k COMP_OVERLAP) (then (buf_push_str (inout msg) "Body overlap: ")))
+    (if (eq32 k COMP_BODY_GAP) (then (buf_push_str (inout msg) "Parts too close: ")))
+    (if (eq32 k COMP_COURTYARD) (then (buf_push_str (inout msg) "Courtyards overlap: ")))
+    (proj_span_push (read p) (get (dbuf_get (field p footprints) i) ref) (inout msg))
+    (buf_push_str (inout msg) " & ")
+    (proj_span_push (read p) (get (dbuf_get (field p footprints) j) ref) (inout msg))
+    (if (eq32 k COMP_BODY_GAP)
+      (then
+        (buf_push_str (inout msg) " (")
+        (buf_push_nm_mm (inout msg) (get h gap_nm) 2)
+        (buf_push_str (inout msg) " mm between bodies, ")
+        (buf_push_nm_mm (inout msg) (get h need_nm) 2)
+        (buf_push_str (inout msg) " needed)")))
+    (if (eq32 k COMP_COURTYARD)
+      (then
+        (buf_push_str (inout msg) " (by ")
+        (buf_push_nm_mm (inout msg) (subi64 0 (get h gap_nm)) 2)
+        (buf_push_str (inout msg) " mm)")))
+    (var kind U32 DRC_BODY_OVERLAP)
+    (if (eq32 k COMP_BODY_GAP) (then (assign kind DRC_BODY_CLEARANCE)))
+    (if (eq32 k COMP_COURTYARD) (then (assign kind DRC_COURTYARD)))
+    ; With the bodies at their distance, touching courtyards only make assembly tighter
+    (var sev U32 SEV_ERROR)
+    (if (eq32 k COMP_COURTYARD) (then (assign sev SEV_WARN)))
+    (drc_add_item (inout p) kind sev (StrSpan 0 0) (read msg) (get at x) (get at y))))
+
 (fn drc_run_all (params (inout p Project)) (ret U32)
   (body
     (dbuf_clear (field p drc_items))
@@ -1031,7 +1063,10 @@
     (let (w nko) (dbuf_len (field p keepouts)))
     (let (w npo) (dbuf_len (field p pours)))
 
-    ; 1. Component body overlap (same side), and angles whose pads cannot be drawn
+    ; 1. Distance between parts, and angles whose pads cannot be drawn
+    (let (1 boxes) (dbuf_new CompBox 64))
+    (defer (dbuf_free boxes))
+    (comp_boxes (read p) (inout boxes))
     (for (i 0..nfp)
       (let (w fa) (dbuf_get (field p footprints) i))
       (if (nei32 (modi32 (get fa rot_deg) 90) 0)
@@ -1040,24 +1075,11 @@
           (proj_span_push (read p) (get fa ref) (inout msg))
           (buf_push_str (inout msg) " is turned an angle that is not a multiple of 90 degrees: its pads are not where they are drawn")
           (drc_add_item (inout p) DRC_ROTATION SEV_ERROR (StrSpan 0 0) (read msg) (get fa x_nm) (get fa y_nm))))
-      (let (w ra) (fp_world_body_rect fa))
       (for (j (add32 i 1) nfp)
-        (let (w fb) (dbuf_get (field p footprints) j))
-        (if (eq32 (proj_resolve_layer (read p) (get fa layer)) (proj_resolve_layer (read p) (get fb layer)))
+        (let (w h) (comp_check (dbuf_get boxes i) (dbuf_get boxes j) (get rules min_body_gap_nm) (get rules module_gap_nm)))
+        (if (ne32 (get h kind) COMP_OK)
           (then
-            (let (w rb) (fp_world_body_rect fb))
-            (let (w ov_x) (andb (lti64 (get ra min_x) (get rb max_x)) (lti64 (get rb min_x) (get ra max_x))))
-            (let (w ov_y) (andb (lti64 (get ra min_y) (get rb max_y)) (lti64 (get rb min_y) (get ra max_y))))
-            (if (andb ov_x ov_y)
-              (then
-                (dbuf_clear msg)
-                (buf_push_str (inout msg) "Body overlap: ")
-                (proj_span_push (read p) (get fa ref) (inout msg))
-                (buf_push_str (inout msg) " & ")
-                (proj_span_push (read p) (get fb ref) (inout msg))
-                (let (w mx) (divi64 (addi64 (get fa x_nm) (get fb x_nm)) 2))
-                (let (w my) (divi64 (addi64 (get fa y_nm) (get fb y_nm)) 2))
-                (drc_add_item (inout p) DRC_BODY_OVERLAP SEV_ERROR (StrSpan 0 0) (read msg) mx my)))))))
+            (drc_part_hit (inout p) i j h (rect_gap_mid (get (dbuf_get boxes i) body) (get (dbuf_get boxes j) body)) (inout msg))))))
 
     ; 2. Pad edge clearance, drill size, and Pad-to-Pad clearance
     (for (i 0..npads)

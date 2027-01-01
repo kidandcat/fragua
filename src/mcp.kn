@@ -7,24 +7,10 @@
 (import "github.com/kidandcat/kernite/std/json.kn")
 (import "render.kn")
 (import "script.kn")
+(import "session.kn")
 
 (fn mcp_push_json_escaped_buf (params (read s (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
-  (body
-    (dbuf_push out '"')
-    (let (w n) (dbuf_len s))
-    (for (i 0..n)
-      (let (w ch) (dbuf_get s i))
-      (if (eq8 ch '"') (then (buf_push_str (inout out) "\\\""))
-        (else
-          (if (eq8 ch '\\') (then (buf_push_str (inout out) "\\\\"))
-            (else
-              (if (eq8 ch '\n') (then (buf_push_str (inout out) "\\n"))
-                (else
-                  (if (eq8 ch '\r') (then (buf_push_str (inout out) "\\r"))
-                    (else
-                      (if (eq8 ch '\t') (then (buf_push_str (inout out) "\\t"))
-                        (else (dbuf_push out ch))))))))))))
-    (dbuf_push out '"')))
+  (body (json_push_escaped_buf (read s) (inout out))))
 
 (fn mcp_extract_id_raw (params (read doc JsonDoc) (w root U32) (inout id_buf (DynBuf U8))) (ret Bool)
   (body
@@ -235,6 +221,85 @@
     (if (get o marks) (then (drc_format_detail (read p) (inout msg))))
     (mcp_image_reply (read id_raw) (read img) (read msg) (inout out))))
 
+; Text or number of argument `key` of a call; nothing if it is missing.
+(fn mcp_arg_text (params (read doc JsonDoc) (w args U32) (w key Str) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (eq32 args FRAGUA_NONE) (then (return unit)))
+    (match (json_obj_get_str (read doc) args key)
+      (None (return unit))
+      ((Some n)
+        (if (json_is_str (read doc) n)
+          (then
+            (let (w _ok) (json_str_push (read doc) n (inout out)))
+            (return unit)))
+        (match (json_as_bool (read doc) n)
+          ((Some b)
+            (buf_push_str (inout out) (if_str b "true" "false"))
+            (return unit))
+          (None))
+        (match (json_as_f64 (read doc) n)
+          ((Some v) (buf_push_mm (inout out) (mm_to_nm v)))
+          (None))))))
+
+(fn if_str (params (w c Bool) (w a Str) (w b Str)) (ret Str)
+  (body
+    (if c (then (return a)))
+    (return b)))
+
+; `line` plus " key=value" for each argument given.
+(fn mcp_arg_opt (params (read doc JsonDoc) (w args U32) (w key Str) (inout line (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 v) (dbuf_new U8 32))
+    (defer (dbuf_free v))
+    (mcp_arg_text (read doc) args key (inout v))
+    (if (eq32 (dbuf_len v) 0) (then (return unit)))
+    (dbuf_push line ' ')
+    (buf_push_str (inout line) key)
+    (dbuf_push line '=')
+    (for (i 0.. (dbuf_len v)) (if (gt8 (dbuf_get v i) ' ') (then (dbuf_push line (dbuf_get v i)))))))
+
+(fn mcp_autosave (params (read p Project) (inout reply (DynBuf U8))) (ret Unit)
+  (body
+    (if (notb (session_autosave (read p)))
+      (then
+        (buf_push_str (inout reply) "\nwarning: the board could not be saved to ")
+        (proj_span_push (read p) (get p autosave) (inout reply))
+        (dbuf_push reply '\n')))))
+
+; resources/list and resources/read: the command reference and the project.
+(fn mcp_resources (params (read p Project) (read doc JsonDoc) (w root U32) (w reading Bool) (read id_raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+    (buf_push_buf (inout out) (read id_raw))
+    (if (notb reading)
+      (then
+        (buf_push_str (inout out) ",\"result\":{\"resources\":[{\"uri\":\"fragua://help\",\"name\":\"fragua script reference\",\"description\":\"Every command of the script language.\",\"mimeType\":\"text/plain\"},{\"uri\":\"fragua://state\",\"name\":\"fragua project state\",\"description\":\"The live project as JSON.\",\"mimeType\":\"application/json\"}]}}")
+        (return unit)))
+    (let (1 uri) (dbuf_new U8 32))
+    (let (1 txt) (dbuf_new U8 4096))
+    (defer (dbuf_free txt) (dbuf_free uri))
+    (match (json_obj_get_str (read doc) root "params")
+      (None)
+      ((Some prm) (mcp_arg_text (read doc) prm "uri" (inout uri))))
+    (var mime Str "text/plain")
+    (if (buf_eq_str (read uri) "fragua://help")
+      (then (buf_push_str (inout txt) (script_usage_text)))
+      (else
+        (if (buf_eq_str (read uri) "fragua://state")
+          (then
+            (assign mime "application/json")
+            (project_to_json (read p) (inout txt)))
+          (else
+            (buf_push_str (inout out) ",\"error\":{\"code\":-32002,\"message\":\"Resource not found\"}}")
+            (return unit)))))
+    (buf_push_str (inout out) ",\"result\":{\"contents\":[{\"uri\":")
+    (mcp_push_json_escaped_buf (read uri) (inout out))
+    (buf_push_str (inout out) ",\"mimeType\":\"")
+    (buf_push_str (inout out) mime)
+    (buf_push_str (inout out) "\",\"text\":")
+    (mcp_push_json_escaped_buf (read txt) (inout out))
+    (buf_push_str (inout out) "}]}}")))
+
 (fn mcp_handle_doc (params (inout p Project) (read doc JsonDoc) (inout out (DynBuf U8))) (ret Bool)
   (body
     (dbuf_clear out)
@@ -256,7 +321,9 @@
       (then
         (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
         (buf_push_buf (inout out) (read id_raw))
-        (buf_push_str (inout out) ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fragua\",\"version\":\"3.0.0\"}}}")
+        (buf_push_str (inout out) ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"fragua\",\"version\":\"")
+        (buf_push_str (inout out) FRAGUA_VERSION)
+        (buf_push_str (inout out) "\"}}}")
         (return true)))
 
     (if (buf_eq_str (read method) "ping")
@@ -266,23 +333,29 @@
         (buf_push_str (inout out) ",\"result\":{}}")
         (return true)))
 
+    (let (w res_read) (buf_eq_str (read method) "resources/read"))
+    (if (orb res_read (buf_eq_str (read method) "resources/list"))
+      (then
+        (mcp_resources (read p) (read doc) root res_read (read id_raw) (inout out))
+        (return true)))
+
     (if (buf_eq_str (read method) "tools/list")
       (then
         (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
         (buf_push_buf (inout out) (read id_raw))
         (buf_push_str (inout out) ",\"result\":{\"tools\":[")
         (buf_push_str (inout out) "{\"name\":\"fragua_script\",\"description\":\"Run Fragua DSL lines (outline, layer, rules, part, pad, place, net, pour, stitch, trace, via, keepout, rule-area, class, fab-rules, route, drc, si-check, pack, save).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_help\",\"description\":\"Return the Fragua script verb reference.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_help\",\"description\":\"The script reference: every command, or everything about one of them.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"verb\":{\"type\":\"string\",\"description\":\"Command to explain, e.g. route. Empty: the whole reference\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_status\",\"description\":\"Return concise board summary (stackup, outline, parts, routed nets, pours, stitch vias, DRC).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_state\",\"description\":\"Return the full board project JSON snapshot.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_state\",\"description\":\"The project as JSON, or one section of it. A routed board is large: ask for a section when it is enough.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"section\":{\"type\":\"string\",\"description\":\"name, rules, board, schematic, symbols, nets, palette or drc. Empty: everything\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_drc\",\"description\":\"Run deterministic N-layer DRC and ERC checks and list findings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Run deterministic N-layer 45-degree A* autorouter, GND/power stitching, and DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Route the nets still open, keeping the copper already there, tie the planes and check. Place the parts first. Run clear-route before to start again.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"max_seconds\":{\"type\":\"number\",\"description\":\"No new attempt starts after this time (120)\"},\"nets\":{\"type\":\"string\",\"description\":\"Only these nets, separated by commas\"},\"grid\":{\"type\":\"number\",\"description\":\"Step of the fine router in mm; chosen by itself if missing\"},\"passes\":{\"type\":\"number\",\"description\":\"Limit of passes of the fine router (80)\"},\"clearance\":{\"type\":\"number\",\"description\":\"Copper to copper distance in mm, if more than the rules ask for\"},\"organic\":{\"type\":\"boolean\",\"description\":\"Shorten the tracks at any angle\"},\"teardrop\":{\"type\":\"boolean\",\"description\":\"Flares where tracks meet pads and vias\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_stitch\",\"description\":\"Place thermal and GND stitching vias on copper pours/planes and run DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"grid\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_si\",\"description\":\"Compute closed-form IPC-2141 microstrip/stripline Z0 and signal integrity audit.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_render\",\"description\":\"Draw the board as a PNG image: sides, parts, copper layers, DRC errors numbered in place and unjoined nets as dashed lines. Returns the image, and also writes it when path is given (view=all needs path: one file per view).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional .png or .svg file to write\"},\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu; 3d for a picture of the board with its parts (height, side, samples, models, offline, azimuth and elevation only apply there)\"},\"side\":{\"type\":\"string\",\"enum\":[\"top\",\"bottom\"]},\"height\":{\"type\":\"number\",\"description\":\"Image height in px\"},\"samples\":{\"type\":\"number\",\"description\":\"Smoothing, 1 to 3\"},\"models\":{\"type\":\"string\",\"description\":\"Where part models come from: kicad, easyeda, kicad,easyeda or none\"},\"offline\":{\"type\":\"boolean\",\"description\":\"Use only models already downloaded\"},\"azimuth\":{\"type\":\"number\"},\"elevation\":{\"type\":\"number\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_screenshot\",\"description\":\"Same drawing as fragua_render, returned as SVG text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_pack\",\"description\":\"Write the fab bundle (Gerbers, drills, BOM, placement, KiCad project) to a .zip, the board as KiCad 9 to a .kicad_pcb, or the mechanical drawing to a .dxf. Refuses the bundle while the schematic has errors.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File, or folder to choose the name\"},\"fab\":{\"type\":\"string\",\"enum\":[\"jlcpcb\",\"pcbway\",\"generic\",\"kicad\",\"dxf\"]},\"zones\":{\"type\":\"string\",\"enum\":[\"filled\",\"outline\"]}},\"required\":[\"path\"]}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_save\",\"description\":\"Save the project JSON (.fragua) to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}")
+        (buf_push_str (inout out) "{\"name\":\"fragua_save\",\"description\":\"Save the project (.fragua). From then on every change is saved there by itself; a session opened with a file already does.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File to write. Empty: the one already in use\"}}}}")
         (buf_push_str (inout out) "]}}")
         (return true)))
 
@@ -303,8 +376,12 @@
 
         (if (buf_eq_str (read tname) "fragua_help")
           (then
-            (buf_push_str (inout reply) (script_usage_text))
-            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (let (1 v) (dbuf_new U8 32))
+            (defer (dbuf_free v))
+            (mcp_arg_text (read doc) args_node "verb" (inout v))
+            (var ok Bool true)
+            (if (eq32 (dbuf_len v) 0) (then (buf_push_str (inout reply) (script_usage_text))) (else (assign ok (help_verb (read v) (inout reply)))))
+            (mcp_wrap_tool_text (read id_raw) (read reply) (notb ok) (inout out))
             (return true)))
 
         (if (buf_eq_str (read tname) "fragua_status")
@@ -315,8 +392,11 @@
 
         (if (buf_eq_str (read tname) "fragua_state")
           (then
-            (project_to_json (read p) (inout reply))
-            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (let (1 v) (dbuf_new U8 32))
+            (defer (dbuf_free v))
+            (mcp_arg_text (read doc) args_node "section" (inout v))
+            (let (w ok) (session_state (read p) (read v) (inout reply)))
+            (mcp_wrap_tool_text (read id_raw) (read reply) (notb ok) (inout out))
             (return true)))
 
         (if (buf_eq_str (read tname) "fragua_drc")
@@ -328,19 +408,22 @@
 
         (if (buf_eq_str (read tname) "fragua_route")
           (then
-            (let (w rs) (router_auto_route (inout p)))
-            (let (w _e) (drc_run_all (inout p)))
-            (buf_push_str (inout reply) "routed ")
-            (buf_push_u32 (inout reply) (get rs nets_routed))
-            (dbuf_push reply '/')
-            (buf_push_u32 (inout reply) (get rs nets_total))
-            (buf_push_str (inout reply) " nets, ")
-            (buf_push_u32 (inout reply) (get rs traces_added))
-            (buf_push_str (inout reply) " traces, ")
-            (buf_push_u32 (inout reply) (get rs vias_added))
-            (buf_push_str (inout reply) " vias (")
-            (buf_push_u32 (inout reply) (get rs stitch_vias_added))
-            (buf_push_str (inout reply) " stitch)\n")
+            (let (1 ln) (dbuf_new U8 64))
+            (defer (dbuf_free ln))
+            (buf_push_str (inout ln) "route")
+            (mcp_arg_opt (read doc) args_node "nets" (inout ln))
+            (mcp_arg_opt (read doc) args_node "grid" (inout ln))
+            (mcp_arg_opt (read doc) args_node "passes" (inout ln))
+            (mcp_arg_opt (read doc) args_node "max_seconds" (inout ln))
+            (mcp_arg_opt (read doc) args_node "clearance" (inout ln))
+            (mcp_arg_opt (read doc) args_node "organic" (inout ln))
+            (mcp_arg_opt (read doc) args_node "teardrop" (inout ln))
+            (let (w ok) (script_run (inout p) (read ln) (inout reply)))
+            (if (notb ok)
+              (then
+                (mcp_wrap_tool_text (read id_raw) (read reply) true (inout out))
+                (return true)))
+            (mcp_autosave (read p) (inout reply))
             (drc_format_detail (read p) (inout reply))
             (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
             (return true)))
@@ -361,6 +444,7 @@
             (buf_push_str (inout reply) "placed ")
             (buf_push_u32 (inout reply) added)
             (buf_push_str (inout reply) " stitch vias\n")
+            (mcp_autosave (read p) (inout reply))
             (drc_format_detail (read p) (inout reply))
             (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
             (return true)))
@@ -390,6 +474,7 @@
                   (None)
                   ((Some sn) (let (w _ok) (json_str_push (read doc) sn (inout sc)))))))
             (let (w ok) (script_run (inout p) (read sc) (inout reply)))
+            (mcp_autosave (read p) (inout reply))
             (mcp_wrap_tool_text (read id_raw) (read reply) (notb ok) (inout out))
             (return true)))
 
@@ -437,16 +522,16 @@
         (if (buf_eq_str (read tname) "fragua_save")
           (then
             (let (1 pth) (dbuf_new U8 128))
-            (let (1 jb) (dbuf_new U8 2048))
-            (defer (dbuf_free jb) (dbuf_free pth))
+            (defer (dbuf_free pth))
             (if (ne32 args_node FRAGUA_NONE)
               (then
                 (match (json_obj_get_str (read doc) args_node "path")
                   (None)
                   ((Some pn) (let (w _ok) (json_str_push (read doc) pn (inout pth)))))))
-            (project_to_json (read p) (inout jb))
-            (if (andb (gt32 (dbuf_len pth) 0) (res_unit_is_ok (fs_write_file_all_buf (read pth) (read jb))))
+            (if (eq32 (dbuf_len pth) 0) (then (proj_span_push (read p) (get p autosave) (inout pth))))
+            (if (session_save (read p) (read pth))
               (then
+                (session_bind (inout p) (read pth))
                 (buf_push_str (inout reply) "saved ")
                 (buf_push_buf (inout reply) (read pth))
                 (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out)))

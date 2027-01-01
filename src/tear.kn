@@ -4,6 +4,7 @@
 ; drawn or exported, and taken off before routing.
 
 (import "model.kn")
+(import "drc.kn")
 
 (const TEAR_STEPS U32 6)
 
@@ -47,6 +48,21 @@
     (if (ltf64 seg 0.000001) (then (return false)))
     (let (w len) (minf64 (mulf64 (get j half) 2.25) (mulf64 seg 0.8)))
     (if (ltf64 len (addf64 (get j half) 0.05)) (then (return false)))
+    ; The flare starts at the joint and narrows: all of it, or nothing, if it comes near
+    ; other copper
+    (var clear Bool true)
+    (for (k 0..TEAR_STEPS)
+      (let (w f) (divf64 (cast F64 k) (cast F64 TEAR_STEPS)))
+      (let (w h) (addf64 (mulf64 (get j half) (subf64 1.0 f)) (mulf64 th f)))
+      (let (w d) (divf64 (mulf64 (subf64 len h) f) seg))
+      (if (lef64 d 0.0) (then (continue)))
+      (let (w qx) (mm_to_nm (addf64 (get j x) (mulf64 dx d))))
+      (let (w qy) (mm_to_nm (addf64 (get j y) (mulf64 dy d))))
+      (if (notb (fab_track_is_clear (read p) (get t layer) (get t net) (get (get p rules) min_clearance_nm) (mm_to_nm (mulf64 h 2.0)) (mm_to_nm (get j x)) (mm_to_nm (get j y)) qx qy))
+        (then
+          (assign clear false)
+          (break))))
+    (if (notb clear) (then (return false)))
     (for (k 0..TEAR_STEPS)
       (let (w f) (divf64 (cast F64 k) (cast F64 TEAR_STEPS)))
       ; Half width falls in a straight line from the joint's to the track's.

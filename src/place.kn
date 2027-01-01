@@ -1,0 +1,392 @@
+; place.kn - state shared by the placement stages: where everything is, what a position
+; costs and whether it is allowed.
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "model.kn")
+(import "drc.kn")
+(import "component.kn")
+
+(struct PlaceOpts
+  (seed U64)
+  (iters U32) ; annealing steps; 0: according to the number of parts
+  (global Bool)
+  (decouple Bool)
+  (solder_gap F64) ; mm wanted between parts, costly to break
+  (min_gap F64) ; mm below which closeness starts to cost
+  (min_clear F64) ; mm never to go below
+  (edge F64) ; mm from copper to board edge
+  (step F64) ; longest annealing move, mm; 0: default
+  (bins U32)
+  (density F64)
+  (overflow F64)
+  (global_iters U32))
+
+(fn place_opts_default (params) (ret PlaceOpts)
+  (body
+    (return (PlaceOpts 42 0 true true 2.0 2.0 0.5 0.8 0.0 64 1.0 0.08 600))))
+
+(const PLACE_FIXED U8 0)
+(const PLACE_FREE U8 1)
+(const PLACE_SLIDE_X U8 2) ; edge-mounted: only along a horizontal edge
+(const PLACE_SLIDE_Y U8 3)
+
+(struct Plc linear
+  (pad_at (DynBuf U32)) ; pads grouped by part
+  (pad_first (DynBuf U32))
+  (pad_net (DynBuf U32)) ; net of each pad, or FRAGUA_NONE
+  (pad_x (DynBuf F64)) ; pad centres, mm
+  (pad_y (DynBuf F64))
+  (net_pads (DynBuf U32)) ; pads grouped by net
+  (net_first (DynBuf U32))
+  (fp_nets (DynBuf U32)) ; nets of each part, without repeats
+  (fp_nets_first (DynBuf U32))
+  (pbox (DynBuf RectNm)) ; union of the pads
+  (solid (DynBuf RectNm)) ; body and pads
+  (box (DynBuf CompBox))
+  (mv (DynBuf U8)) ; PLACE_*
+  (gone (DynBuf U8)) ; 1: lifted from the board for now
+  (court_nm I64)
+  (body_gap_nm I64)
+  (module_gap_nm I64)
+  (edge_nm I64)
+  (solder_gap F64)
+  (min_gap F64)
+  (min_clear F64))
+
+; Groups `item` (values 0..n, FRAGUA_NONE skipped): `first` has n+1 entries into `at`.
+(fn group_by (params (read item (DynBuf U32)) (w n U32) (inout first (DynBuf U32)) (inout at (DynBuf U32))) (ret Unit)
+  (body
+    (dbuf_clear first)
+    (dbuf_clear at)
+    (for (_i 0.. (add32 n 2)) (dbuf_push first 0))
+    (var total U32 0)
+    (for (i 0.. (dbuf_len item))
+      (let (w v) (dbuf_get item i))
+      (if (lt32 v n)
+        (then
+          (dbuf_set first (add32 v 2) (add32 (dbuf_get first (add32 v 2)) 1))
+          (assign total (add32 total 1)))))
+    (for (i 2.. (add32 n 2)) (dbuf_set first i (add32 (dbuf_get first i) (dbuf_get first (sub32 i 1)))))
+    (for (_i 0..total) (dbuf_push at 0))
+    (for (i 0.. (dbuf_len item))
+      (let (w v) (dbuf_get item i))
+      (if (lt32 v n)
+        (then
+          (let (w k) (dbuf_get first (add32 v 1)))
+          (dbuf_set at k i)
+          (dbuf_set first (add32 v 1) (add32 k 1)))))
+    (dbuf_trunc first (add32 n 1))))
+
+(fn plc_new (params (read p Project) (w o PlaceOpts)) (ret Plc)
+  (body
+    (let (w r) (get p rules))
+    (let (1 s)
+      (Plc
+        :pad_at (dbuf_new U32 256)
+        :pad_first (dbuf_new U32 64)
+        :pad_net (dbuf_new U32 256)
+        :pad_x (dbuf_new F64 256)
+        :pad_y (dbuf_new F64 256)
+        :net_pads (dbuf_new U32 256)
+        :net_first (dbuf_new U32 64)
+        :fp_nets (dbuf_new U32 256)
+        :fp_nets_first (dbuf_new U32 64)
+        :pbox (dbuf_new RectNm 64)
+        :solid (dbuf_new RectNm 64)
+        :box (dbuf_new CompBox 64)
+        :mv (dbuf_new U8 64)
+        :gone (dbuf_new U8 64)
+        :court_nm (get r courtyard_nm)
+        :body_gap_nm (get r min_body_gap_nm)
+        :module_gap_nm (get r module_gap_nm)
+        :edge_nm (i64_max (mm_to_nm (get o edge)) (get r edge_clearance_nm))
+        :solder_gap (get o solder_gap)
+        :min_gap (get o min_gap)
+        :min_clear (get o min_clear)))
+    (let (w nfp) (dbuf_len (field p footprints)))
+    (let (w np) (dbuf_len (field p pads)))
+    (let (1 owner) (dbuf_new U32 256))
+    (for (i 0..np)
+      (let (w pd) (dbuf_get (field p pads) i))
+      (dbuf_push owner (get pd fp_idx))
+      (var ni U32 FRAGUA_NONE)
+      (if (gt32 (get (get pd net) len) 0) (then (assign ni (proj_find_net_span (read p) (get pd net)))))
+      (dbuf_push (field s pad_net) ni)
+      (dbuf_push (field s pad_x) 0.0)
+      (dbuf_push (field s pad_y) 0.0))
+    (group_by (read owner) nfp (inout (field s pad_first)) (inout (field s pad_at)))
+    (dbuf_free owner)
+    (let (1 nets) (dbuf_new U32 256))
+    (for (i 0..np) (dbuf_push nets (dbuf_get (field s pad_net) i)))
+    (group_by (read nets) (dbuf_len (field p nets)) (inout (field s net_first)) (inout (field s net_pads)))
+    (dbuf_free nets)
+    (comp_boxes (read p) (inout (field s box)))
+    (for (i 0..nfp)
+      (dbuf_push (field s pbox) (RectNm 0 0 0 0))
+      (dbuf_push (field s solid) (RectNm 0 0 0 0))
+      (dbuf_push (field s mv) PLACE_FIXED)
+      (dbuf_push (field s gone) 0)
+      (let (w from) (dbuf_len (field s fp_nets)))
+      (dbuf_push (field s fp_nets_first) from)
+      (for (k (dbuf_get (field s pad_first) i) (dbuf_get (field s pad_first) (add32 i 1)))
+        (let (w ni) (dbuf_get (field s pad_net) (dbuf_get (field s pad_at) k)))
+        (if (eq32 ni FRAGUA_NONE) (then (continue)))
+        (var seen Bool false)
+        (for (m from (dbuf_len (field s fp_nets)))
+          (if (eq32 (dbuf_get (field s fp_nets) m) ni) (then (assign seen true))))
+        (if (notb seen) (then (dbuf_push (field s fp_nets) ni)))))
+    (dbuf_push (field s fp_nets_first) (dbuf_len (field s fp_nets)))
+    (for (i 0..nfp) (plc_update (read p) (inout s) i))
+    (return s)))
+
+(fn plc_free (params (1 s Plc)) (ret Unit)
+  (body
+    (unpack s (:pad_at pad_at :pad_first pad_first :pad_net pad_net :pad_x pad_x :pad_y pad_y :net_pads net_pads :net_first net_first :fp_nets fp_nets :fp_nets_first fp_nets_first :pbox pbox :solid solid :box box :mv mv :gone gone))
+    (dbuf_free pad_at)
+    (dbuf_free pad_first)
+    (dbuf_free pad_net)
+    (dbuf_free pad_x)
+    (dbuf_free pad_y)
+    (dbuf_free net_pads)
+    (dbuf_free net_first)
+    (dbuf_free fp_nets)
+    (dbuf_free fp_nets_first)
+    (dbuf_free pbox)
+    (dbuf_free solid)
+    (dbuf_free box)
+    (dbuf_free mv)
+    (dbuf_free gone)))
+
+; Recomputes what depends on the position of part `i`.
+(fn plc_update (params (read p Project) (inout s Plc) (w i U32)) (ret Unit)
+  (body
+    (let (w f) (dbuf_get (field p footprints) i))
+    (let (w a) (dbuf_get (field s pad_first) i))
+    (let (w b) (dbuf_get (field s pad_first) (add32 i 1)))
+    (let (w has) (lt32 a b))
+    (var bx RectNm (RectNm (get f x_nm) (get f y_nm) (get f x_nm) (get f y_nm)))
+    (for (k a b)
+      (let (w q) (dbuf_get (field s pad_at) k))
+      (let (w pd) (dbuf_get (field p pads) q))
+      (let (w c) (pad_world_center f pd))
+      (dbuf_set (field s pad_x) q (nm_to_mm (get c x)))
+      (dbuf_set (field s pad_y) q (nm_to_mm (get c y)))
+      (let (w r) (pad_world_rect f pd))
+      (if (eq32 k a) (then (assign bx r)) (else (assign bx (rect_union bx r)))))
+    (dbuf_set (field s pbox) i bx)
+    (let (w old) (dbuf_get (field s box) i))
+    (let (w nb) (comp_box f has bx (get old layer) (get old drilled) (get old module) (get s court_nm)))
+    (dbuf_set (field s box) i nb)
+    (if (notb (get nb ok)) (then (return unit)))
+    (if has (then (dbuf_set (field s solid) i (rect_union (get nb body) bx))) (else (dbuf_set (field s solid) i (get nb body))))))
+
+(fn plc_put (params (inout p Project) (inout s Plc) (w i U32) (w f Footprint)) (ret Unit)
+  (body
+    (dbuf_set (field p footprints) i f)
+    (plc_update (read p) (inout s) i)))
+
+; ---- Wire length --------------------------------------------------------------
+
+; Half the perimeter of the box around the pads of net `n`, mm.
+(fn plc_net_len (params (read s Plc) (w n U32)) (ret F64)
+  (body
+    (let (w a) (dbuf_get (field s net_first) n))
+    (let (w b) (dbuf_get (field s net_first) (add32 n 1)))
+    (if (lt32 b (add32 a 2)) (then (return 0.0)))
+    (let (w q0) (dbuf_get (field s net_pads) a))
+    (var x0 F64 (dbuf_get (field s pad_x) q0))
+    (var y0 F64 (dbuf_get (field s pad_y) q0))
+    (var x1 F64 x0)
+    (var y1 F64 y0)
+    (for (k (add32 a 1) b)
+      (let (w q) (dbuf_get (field s net_pads) k))
+      (let (w x) (dbuf_get (field s pad_x) q))
+      (let (w y) (dbuf_get (field s pad_y) q))
+      (assign x0 (minf64 x0 x))
+      (assign x1 (maxf64 x1 x))
+      (assign y0 (minf64 y0 y))
+      (assign y1 (maxf64 y1 y)))
+    (return (addf64 (subf64 x1 x0) (subf64 y1 y0)))))
+
+; Wire length of the whole board, mm.
+(fn plc_total_len (params (read s Plc)) (ret F64)
+  (body
+    (var t F64 0.0)
+    (for (n 0.. (sub32 (dbuf_len (field s net_first)) 1)) (assign t (addf64 t (plc_net_len (read s) n))))
+    (return t)))
+
+; A net with few pads pulls harder than a supply that goes everywhere.
+(fn plc_net_weight (params (read s Plc) (w n U32)) (ret F64)
+  (body
+    (let (w c) (sub32 (dbuf_get (field s net_first) (add32 n 1)) (dbuf_get (field s net_first) n)))
+    (if (lt32 c 2) (then (return 0.0)))
+    (return (divf64 4.0 (cast F64 (sub32 c 1))))))
+
+(fn plc_wire_cost (params (read s Plc) (w i U32)) (ret F64)
+  (body
+    (var t F64 0.0)
+    (for (k (dbuf_get (field s fp_nets_first) i) (dbuf_get (field s fp_nets_first) (add32 i 1)))
+      (let (w n) (dbuf_get (field s fp_nets) k))
+      (assign t (addf64 t (mulf64 (plc_net_weight (read s) n) (plc_net_len (read s) n)))))
+    (return t)))
+
+; ---- Room between parts ---------------------------------------------------------
+
+; True if two parts can hit each other: same face, or leads through the board.
+(fn plc_meet (params (w a CompBox) (w b CompBox)) (ret Bool)
+  (body
+    (if (notb (andb (get a ok) (get b ok))) (then (return false)))
+    (if (eq32 (get a layer) (get b layer)) (then (return true)))
+    (return (orb (get a drilled) (get b drilled)))))
+
+; Distance between two parts that meet, mm. Under a raised module only its leads count.
+(fn plc_gap (params (read p Project) (read s Plc) (w i U32) (w j U32)) (ret F64)
+  (body
+    (let (w ei) (get (dbuf_get (field s box) i) elevated))
+    (let (w ej) (get (dbuf_get (field s box) j) elevated))
+    (if (notb (neb_bool ei ej)) (then (return (nm_to_mm (rect_gap_signed (dbuf_get (field s solid) i) (dbuf_get (field s solid) j))))))
+    (let (w fi) (dbuf_get (field p footprints) i))
+    (let (w fj) (dbuf_get (field p footprints) j))
+    (var g I64 1000000000)
+    (for (a (dbuf_get (field s pad_first) i) (dbuf_get (field s pad_first) (add32 i 1)))
+      (let (w pa) (dbuf_get (field p pads) (dbuf_get (field s pad_at) a)))
+      (let (w ra) (pad_world_rect fi pa))
+      (for (b (dbuf_get (field s pad_first) j) (dbuf_get (field s pad_first) (add32 j 1)))
+        (let (w pb) (dbuf_get (field p pads) (dbuf_get (field s pad_at) b)))
+        (if (pads_share_layer (read p) pa pb) (then (assign g (i64_min g (rect_gap_signed ra (pad_world_rect fj pb))))))))
+    (return (nm_to_mm g))))
+
+(const PLACE_BAD F64 200.0) ; something DRC would reject
+
+(fn plc_pair_cost (params (read p Project) (read s Plc) (w i U32) (w j U32)) (ret F64)
+  (body
+    (let (w a) (dbuf_get (field s box) i))
+    (let (w b) (dbuf_get (field s box) j))
+    (if (notb (plc_meet a b)) (then (return 0.0)))
+    ; Far apart, the usual case: nothing to look at
+    (let (w far) (mm_to_nm (maxf64 (get s min_gap) (get s solder_gap))))
+    (let (w quick) (rect_gap_signed (dbuf_get (field s solid) i) (dbuf_get (field s solid) j)))
+    (if (gti64 quick (i64_max far (addi64 (get s module_gap_nm) 2000000))) (then (return 0.0)))
+    (let (w g) (plc_gap (read p) (read s) i j))
+    (var c F64 0.0)
+    (if (ltf64 g (get s min_gap))
+      (then
+        (let (w short) (subf64 (get s min_gap) (maxf64 g 0.0)))
+        (assign c (mulf64 16.0 (mulf64 short short)))))
+    (if (ltf64 g (subf64 (get s solder_gap) 0.001)) (then (assign c (addf64 c 10.0))))
+    (if (ltf64 g (subf64 (get s min_clear) 0.001)) (then (assign c (addf64 c (addf64 PLACE_BAD (mulf64 100.0 (subf64 (get s min_clear) g)))))))
+    (let (w h) (comp_check a b (get s body_gap_nm) (get s module_gap_nm)))
+    (if (ne32 (get h kind) COMP_OK)
+      (then (assign c (addf64 c (addf64 PLACE_BAD (mulf64 100.0 (nm_to_mm (subi64 (get h need_nm) (get h gap_nm)))))))))
+    (return c)))
+
+(fn plc_rect_hit_cost (params (w a RectNm) (w b RectNm)) (ret F64)
+  (body
+    (let (w ov) (rect_overlap_mm2 a b))
+    (if (gtf64 ov 0.0) (then (return (addf64 PLACE_BAD (mulf64 100.0 ov)))))
+    (return 0.0)))
+
+; What is wrong with where part `i` sits, other parts aside. 0: nothing.
+(fn plc_site_cost (params (read p Project) (read s Plc) (w i U32)) (ret F64)
+  (body
+    (let (w f) (dbuf_get (field p footprints) i))
+    (let (w solid) (dbuf_get (field s solid) i))
+    (let (w m) (dbuf_get (field s mv) i))
+    (var c F64 0.0)
+    (if (orb (eq8 m PLACE_SLIDE_X) (eq8 m PLACE_SLIDE_Y))
+      (then
+        ; Against the edge on purpose: it only has to stay within its length
+        (var over Bool false)
+        (if (eq8 m PLACE_SLIDE_X)
+          (then (assign over (orb (lti64 (get solid min_x) 0) (gti64 (get solid max_x) (get p outline_w_nm)))))
+          (else (assign over (orb (lti64 (get solid min_y) 0) (gti64 (get solid max_y) (get p outline_h_nm))))))
+        (if over (then (assign c PLACE_BAD))))
+      (else
+        (for (k (dbuf_get (field s pad_first) i) (dbuf_get (field s pad_first) (add32 i 1)))
+          (if (notb (board_pad_ok (read p) f (dbuf_get (field p pads) (dbuf_get (field s pad_at) k)) (get s edge_nm))) (then (assign c (addf64 c PLACE_BAD)))))
+        (if (get (dbuf_get (field s box) i) ok)
+          (then (if (notb (board_rect_ok (read p) solid 0)) (then (assign c (addf64 c PLACE_BAD))))))))
+    (for (k 0.. (dbuf_len (field p keepouts)))
+      (let (w ko) (dbuf_get (field p keepouts) k))
+      (let (w kr) (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))
+      (if (get ko no_place)
+        (then (assign c (addf64 c (plc_rect_hit_cost solid kr))))
+        (else
+          (if (andb (get ko no_copper) (gtf64 (rect_overlap_mm2 solid kr) 0.0))
+            (then
+              (for (q (dbuf_get (field s pad_first) i) (dbuf_get (field s pad_first) (add32 i 1)))
+                (let (w pd) (dbuf_get (field p pads) (dbuf_get (field s pad_at) q)))
+                (var on Bool false)
+                (for (l 0.. (proj_copper_count (read p)))
+                  (if (andb (keepout_has_layer ko l) (pad_occupies_layer (read p) pd l)) (then (assign on true))))
+                (if on (then (assign c (addf64 c (plc_rect_hit_cost (pad_world_rect f pd) kr)))))))))))
+    (for (k 0.. (dbuf_len (field p holes)))
+      (let (w h) (dbuf_get (field p holes) k))
+      (let (w hr) (addi64 (divi64 (get h diam_nm) 2) (get h keepout_nm)))
+      (assign c (addf64 c (plc_rect_hit_cost solid (rect_grow (RectNm (get h x_nm) (get h y_nm) (get h x_nm) (get h y_nm)) hr)))))
+    (return c)))
+
+; Everything that depends on where part `i` is.
+(fn plc_cost (params (read p Project) (read s Plc) (w i U32)) (ret F64)
+  (body
+    (var c F64 (addf64 (plc_wire_cost (read s) i) (plc_site_cost (read p) (read s) i)))
+    (for (j 0.. (dbuf_len (field s box)))
+      (if (ne32 j i) (then (if (eq8 (dbuf_get (field s gone) j) 0) (then (assign c (addf64 c (plc_pair_cost (read p) (read s) i j))))))))
+    (return c)))
+
+; True if part `i` is allowed where it is, at least `gap` mm from every other.
+(fn plc_fits (params (read p Project) (read s Plc) (w i U32) (w gap F64)) (ret Bool)
+  (body
+    (if (gtf64 (plc_site_cost (read p) (read s) i) 0.0) (then (return false)))
+    (let (w a) (dbuf_get (field s box) i))
+    (for (j 0.. (dbuf_len (field s box)))
+      (if (orb (eq32 j i) (ne8 (dbuf_get (field s gone) j) 0)) (then (continue)))
+      (let (w b) (dbuf_get (field s box) j))
+      (if (notb (plc_meet a b)) (then (continue)))
+      (if (ltf64 (plc_gap (read p) (read s) i j) (subf64 gap 0.001)) (then (return false)))
+      (if (ne32 (get (comp_check a b (get s body_gap_nm) (get s module_gap_nm)) kind) COMP_OK) (then (return false))))
+    (return true)))
+
+; Movable parts that still sit where DRC would object.
+(fn plc_count_bad (params (read p Project) (read s Plc)) (ret U32)
+  (body
+    (var n U32 0)
+    (for (i 0.. (dbuf_len (field s mv)))
+      (if (ne8 (dbuf_get (field s mv) i) PLACE_FIXED)
+        (then (if (notb (plc_fits (read p) (read s) i -1000.0)) (then (assign n (add32 n 1)))))))
+    (return n)))
+
+; Positions go to a 0.05 mm grid: readable numbers, and no worse a placement.
+(fn place_snap (params (w mm F64)) (ret I64)
+  (body
+    (return (muli64 (cast I64 (floorf64 (addf64 (mulf64 mm 20.0) 0.5))) 50000))))
+
+; ---- Random numbers (xorshift64*) -----------------------------------------------
+
+(struct Rng
+  (s U64))
+
+(fn rng_new (params (w seed U64)) (ret Rng)
+  (body
+    (let (w zero U64) 88172645463325252)
+    (if (eq64 seed 0) (then (return (Rng zero))))
+    (return (Rng seed))))
+
+(fn rng_u64 (params (inout r Rng)) (ret U64)
+  (body
+    (var x U64 (get r s))
+    (assign x (xor64 x (shr64 x 12)))
+    (assign x (xor64 x (shl64 x 25)))
+    (assign x (xor64 x (shr64 x 27)))
+    (set! r s x)
+    (let (w m U64) 2685821657736338717)
+    (return (mul64 x m))))
+
+; In [0, 1)
+(fn rng_f64 (params (inout r Rng)) (ret F64)
+  (body
+    (return (divf64 (cast F64 (shr64 (rng_u64 (inout r)) 11)) 9007199254740992.0))))
+
+(fn rng_below (params (inout r Rng) (w n U32)) (ret U32)
+  (body
+    (return (cast U32 (mod64 (shr64 (rng_u64 (inout r)) 8) (cast U64 n))))))

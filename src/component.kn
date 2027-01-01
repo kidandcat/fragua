@@ -1,0 +1,207 @@
+; component.kn - distance between parts: outlines, courtyards and the minimum gap.
+; DRC and the placer share these rules, so a placement the placer accepts passes DRC.
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "model.kn")
+(import "partlib.kn")
+(import "partbuild.kn")
+
+; What the rules need to know of a part, already in world coordinates.
+(struct CompBox
+  (court RectNm)
+  (body RectNm)
+  (layer U32)
+  (ok Bool) ; false: no body and no pads
+  (elevated Bool)
+  (drilled Bool)
+  (module Bool))
+
+(const COMP_OK U32 0)
+(const COMP_OVERLAP U32 1) ; bodies on top of each other
+(const COMP_BODY_GAP U32 2) ; bodies too close
+(const COMP_COURTYARD U32 3) ; only the courtyards touch
+
+(struct CompHit
+  (kind U32)
+  (gap_nm I64)
+  (need_nm I64))
+
+(fn rect_union (params (w a RectNm) (w b RectNm)) (ret RectNm)
+  (body
+    (return (RectNm (i64_min (get a min_x) (get b min_x)) (i64_min (get a min_y) (get b min_y)) (i64_max (get a max_x) (get b max_x)) (i64_max (get a max_y) (get b max_y))))))
+
+(fn rect_grow (params (w a RectNm) (w m I64)) (ret RectNm)
+  (body
+    (return (RectNm (subi64 (get a min_x) m) (subi64 (get a min_y) m) (addi64 (get a max_x) m) (addi64 (get a max_y) m)))))
+
+; Distance between two rectangles; negative (how far to part them) when they overlap.
+(fn rect_gap_signed (params (w a RectNm) (w b RectNm)) (ret I64)
+  (body
+    (let (w dx) (i64_max (subi64 (get b min_x) (get a max_x)) (subi64 (get a min_x) (get b max_x))))
+    (let (w dy) (i64_max (subi64 (get b min_y) (get a max_y)) (subi64 (get a min_y) (get b max_y))))
+    (if (andb (gei64 dx 0) (gei64 dy 0)) (then (return (mm_to_nm (dist_pt_pt_mm 0.0 0.0 (nm_to_mm dx) (nm_to_mm dy))))))
+    (return (i64_max dx dy))))
+
+(fn rect_overlap_mm2 (params (w a RectNm) (w b RectNm)) (ret F64)
+  (body
+    (let (w dx) (subi64 (i64_min (get a max_x) (get b max_x)) (i64_max (get a min_x) (get b min_x))))
+    (let (w dy) (subi64 (i64_min (get a max_y) (get b max_y)) (i64_max (get a min_y) (get b min_y))))
+    (if (orb (lei64 dx 0) (lei64 dy 0)) (then (return 0.0)))
+    (return (mulf64 (nm_to_mm dx) (nm_to_mm dy)))))
+
+; Hand-assembly margins of a part, turned with it. `m` is (left, bottom, right, top).
+(fn margin_turned (params (w m RectNm) (w rot I32)) (ret RectNm)
+  (body
+    (if (eqi32 rot 90) (then (return (RectNm (get m max_y) (get m min_x) (get m min_y) (get m max_x)))))
+    (if (eqi32 rot 180) (then (return (RectNm (get m max_x) (get m max_y) (get m min_x) (get m min_y)))))
+    (if (eqi32 rot 270) (then (return (RectNm (get m min_y) (get m max_x) (get m max_y) (get m min_x)))))
+    (return m)))
+
+(fn margin_is_set (params (w m RectNm)) (ret Bool)
+  (body
+    (return (orb (orb (nei64 (get m min_x) 0) (nei64 (get m min_y) 0)) (orb (nei64 (get m max_x) 0) (nei64 (get m max_y) 0))))))
+
+; Courtyard and body of a part. `pads` is the union of its pads (only if `has_pads`).
+; A body drawn well clear of the pads is already a courtyard, as libraries do: the
+; real body is that rectangle less the margin. A tight one is the body itself.
+(fn comp_box (params (w f Footprint) (w has_pads Bool) (w pads RectNm) (w layer U32) (w drilled Bool) (w module Bool) (w margin I64)) (ret CompBox)
+  (body
+    (let (w el) (get f elevated))
+    (let (w decl) (gti64 (get f body_w_nm) 0))
+    (if decl
+      (then
+        (let (w d) (fp_world_body_rect f))
+        (if (andb has_pads (gti64 margin 0))
+          (then
+            (let (w ex) (i64_min (i64_min (subi64 (get pads min_x) (get d min_x)) (subi64 (get d max_x) (get pads max_x))) (i64_min (subi64 (get pads min_y) (get d min_y)) (subi64 (get d max_y) (get pads max_y)))))
+            (if (gei64 (muli64 ex 100) (muli64 margin 45))
+              (then
+                (var b RectNm (rect_grow d (subi64 0 margin)))
+                (if (orb (gei64 (get b min_x) (get b max_x)) (gei64 (get b min_y) (get b max_y))) (then (assign b d)))
+                (return (CompBox d b layer true el drilled module))))))
+        (var b2 RectNm d)
+        (if has_pads (then (assign b2 (rect_union d pads))))
+        (return (CompBox (rect_grow b2 margin) b2 layer true el drilled module))))
+    (if (notb has_pads) (then (return (CompBox (RectNm 0 0 0 0) (RectNm 0 0 0 0) layer false el drilled module))))
+    (let (w pm) (get f margin))
+    (if (margin_is_set pm)
+      (then
+        (let (w t) (margin_turned pm (norm_rot_deg (get f rot_deg))))
+        (return (CompBox (RectNm (subi64 (get pads min_x) (get t min_x)) (subi64 (get pads min_y) (get t min_y)) (addi64 (get pads max_x) (get t max_x)) (addi64 (get pads max_y) (get t max_y))) pads layer true el drilled module))))
+    (return (CompBox (rect_grow pads margin) pads layer true el drilled module))))
+
+; Two parts share the space above the board if they sit on the same face, or if one
+; has through-hole leads. A raised part may sit over one that is not.
+(fn comp_same_space (params (w a CompBox) (w b CompBox)) (ret Bool)
+  (body
+    (if (notb (andb (get a ok) (get b ok))) (then (return false)))
+    (if (neb_bool (get a elevated) (get b elevated)) (then (return false)))
+    (if (eq32 (get a layer) (get b layer)) (then (return true)))
+    (return (orb (get a drilled) (get b drilled)))))
+
+(fn neb_bool (params (w a Bool) (w b Bool)) (ret Bool)
+  (body
+    (if a (then (return (notb b))))
+    (return b)))
+
+; Worst fault between two parts, one per pair.
+(fn comp_check (params (w a CompBox) (w b CompBox) (w body_gap I64) (w module_gap I64)) (ret CompHit)
+  (body
+    (if (notb (comp_same_space a b)) (then (return (CompHit COMP_OK 0 0))))
+    (let (w need) (if_i64 (andb (get a module) (get b module)) module_gap body_gap))
+    (let (w g) (rect_gap_signed (get a body) (get b body)))
+    (if (lti64 g 0) (then (return (CompHit COMP_OVERLAP g need))))
+    (if (lti64 (addi64 g 1000) need) (then (return (CompHit COMP_BODY_GAP g need))))
+    (let (w c) (rect_gap_signed (get a court) (get b court)))
+    (if (lti64 c -1) (then (return (CompHit COMP_COURTYARD c 0))))
+    (return (CompHit COMP_OK g need))))
+
+(fn if_i64 (params (w c Bool) (w a I64) (w b I64)) (ret I64)
+  (body
+    (if c (then (return a)))
+    (return b)))
+
+; ---- Modules ----------------------------------------------------------------
+
+; True if a word of `b` starts with `w` (three letters) followed by a digit or nothing.
+(fn name_word3 (params (read b (DynBuf U8)) (w w3 Str)) (ret Bool)
+  (body
+    (var at U32 0)
+    (while true
+      (match (buf_find_str (read b) w3 at)
+        ((Some i)
+          (var start Bool true)
+          (if (gt32 i 0) (then (if (byte_is_alnum (dbuf_get b (sub32 i 1))) (then (assign start false)))))
+          (let (w e) (add32 i 3))
+          (var fin Bool true)
+          (if (lt32 e (dbuf_len b)) (then (assign fin (orb (notb (byte_is_alnum (dbuf_get b e))) (byte_is_digit (dbuf_get b e))))))
+          (if (andb start fin) (then (return true)))
+          (assign at e))
+        (None (return false))))
+    (return false)))
+
+(fn name_is_chip (params (read b (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (dbuf_len b))
+    (if (lt32 n 5) (then (return false)))
+    (let (w c) (dbuf_get b 0))
+    (if (notb (orb (eq8 c 'r') (orb (eq8 c 'c') (eq8 c 'l')))) (then (return false)))
+    (var i U32 1)
+    (if (orb (eq8 (dbuf_get b 1) '_') (eq8 (dbuf_get b 1) '-')) (then (assign i 2)))
+    (let (w e) (add32 i 4))
+    (if (gt32 e n) (then (return false)))
+    (if (lt32 e n) (then (if (notb (orb (eq8 (dbuf_get b e) '_') (eq8 (dbuf_get b e) '-'))) (then (return false)))))
+    (var v U32 0)
+    (for (k i e)
+      (let (w d) (dbuf_get b k))
+      (if (notb (byte_is_digit d)) (then (return false)))
+      (assign v (add32 (mul32 v 10) (cast U32 (sub8 d '0')))))
+    (if (orb (eq32 v 201) (orb (eq32 v 402) (orb (eq32 v 603) (eq32 v 805)))) (then (return true)))
+    (return (orb (eq32 v 1206) (orb (eq32 v 1210) (orb (eq32 v 2010) (eq32 v 2512)))))))
+
+; A module is a small board or radio soldered on this one. Chip passives, SOT, SOD and
+; LED packages never are; otherwise the part says so, or its footprint name or
+; description does.
+(fn comp_is_module (params (read p Project) (w f Footprint)) (ret Bool)
+  (body
+    (let (1 b) (dbuf_new U8 64))
+    (defer (dbuf_free b))
+    (proj_span_push (read p) (get f key) (inout b))
+    (buf_to_lower_inplace (inout b))
+    (if (orb (name_is_chip (read b)) (orb (name_word3 (read b) "led") (orb (name_word3 (read b) "sod") (name_word3 (read b) "sot")))) (then (return false)))
+    (if (get f module) (then (return true)))
+    (if (gt32 (get (get f key) len) 0)
+      (then
+        (let (w li) (lib_find_span (read p) (get f key)))
+        (if (ne32 li FRAGUA_NONE)
+          (then
+            (dbuf_push b ' ')
+            (proj_span_push (read p) (get (dbuf_get (field p lib_fps) li) ref) (inout b))
+            (buf_to_lower_inplace (inout b))))))
+    (if (orb (buf_has_str (read b) "module") (orb (buf_has_str (read b) "lora") (buf_has_str (read b) "castellat"))) (then (return true)))
+    (if (notb (orb (buf_has_str (read b) "esp32") (buf_has_str (read b) "esp8266"))) (then (return false)))
+    (if (orb (buf_has_str (read b) "qfn") (orb (buf_has_str (read b) "qfp") (buf_has_str (read b) "bga"))) (then (return false)))
+    (return (notb (orb (buf_has_str (read b) "wlp") (buf_has_str (read b) "sot"))))))
+
+; Boxes of every part, in board order.
+(fn comp_boxes (params (read p Project) (inout out (DynBuf CompBox))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w n) (dbuf_len (field p footprints)))
+    (let (1 acc) (dbuf_new RectNm 64))
+    (let (1 flg) (dbuf_new U8 64))
+    (defer (dbuf_free acc) (dbuf_free flg))
+    (for (i 0..n)
+      (dbuf_push acc (RectNm 0 0 0 0))
+      (dbuf_push flg 0))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (let (w fi) (get pd fp_idx))
+      (let (w r) (pad_world_rect (dbuf_get (field p footprints) fi) pd))
+      (let (w fl) (dbuf_get flg fi))
+      (if (eq8 fl 0) (then (dbuf_set acc fi r)) (else (dbuf_set acc fi (rect_union (dbuf_get acc fi) r))))
+      (if (orb (gti64 (get pd drill_nm) 0) (eq8 fl 2)) (then (dbuf_set flg fi 2)) (else (dbuf_set flg fi 1))))
+    (for (i 0..n)
+      (let (w f) (dbuf_get (field p footprints) i))
+      (let (w fl) (dbuf_get flg i))
+      (dbuf_push out (comp_box f (ne8 fl 0) (dbuf_get acc i) (proj_resolve_layer (read p) (get f layer)) (eq8 fl 2) (comp_is_module (read p) f) (get (field p rules) courtyard_nm))))))

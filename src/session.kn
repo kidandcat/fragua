@@ -1,0 +1,120 @@
+; session.kn - what a long session with a board needs: saving without ever leaving a file
+; half written, saving by itself after each change, and the project in pieces.
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "github.com/kidandcat/kernite/std/fs.kn")
+(import "model.kn")
+
+; Writes the whole project next to `path` and then puts it in its place.
+(fn session_save (params (read p Project) (read path (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 (dbuf_len path) 0) (then (return false)))
+    (let (1 tmp) (dbuf_new U8 128))
+    (let (1 js) (dbuf_new U8 65536))
+    (defer (dbuf_free js) (dbuf_free tmp))
+    (buf_push_buf (inout tmp) (read path))
+    (buf_push_str (inout tmp) ".tmp")
+    (project_to_json (read p) (inout js))
+    (if (notb (res_unit_is_ok (fs_write_file_all_buf (read tmp) (read js)))) (then (return false)))
+    (if (fs_rename_buf (read tmp) (read path)) (then (return true)))
+    (let (w _r) (fs_remove_buf (read tmp)))
+    (return false)))
+
+; From now on `session_autosave` writes to `path`.
+(fn session_bind (params (inout p Project) (read path (DynBuf U8))) (ret Unit)
+  (body
+    (let (w sp) (proj_intern_buf (inout p) (read path)))
+    (set! p autosave sp)))
+
+; Saves to the bound file, if there is one. False only when writing fails.
+(fn session_autosave (params (read p Project)) (ret Bool)
+  (body
+    (if (eq32 (get (get p autosave) len) 0) (then (return true)))
+    (let (1 path) (dbuf_new U8 128))
+    (defer (dbuf_free path))
+    (proj_span_push (read p) (get p autosave) (inout path))
+    (return (session_save (read p) (read path)))))
+
+; Value of `key` at the top level of the JSON object in `js`; FRAGUA_NONE if missing.
+(fn session_json_value (params (read js (DynBuf U8)) (read key (DynBuf U8))) (ret StrSpan)
+  (body
+    (let (w n) (dbuf_len js))
+    (var depth U32 0)
+    (var in_str Bool false)
+    (var from U32 0)
+    (var hit Bool false)
+    (var i U32 0)
+    (while (lt32 i n)
+      (let (w ch) (dbuf_get js i))
+      (if in_str
+        (then
+          (if (eq8 ch '\\') (then (assign i (add32 i 2)) (continue)))
+          (if (eq8 ch '"') (then (assign in_str false)))
+          (assign i (add32 i 1))
+          (continue)))
+      (if (eq8 ch '"')
+        (then
+          (assign in_str true)
+          (if (andb (eq32 depth 1) (notb hit))
+            (then
+              (let (w k) (dbuf_len key))
+              (if (lt32 (add32 i (add32 k 2)) n)
+                (then
+                  (if (andb (eq8 (dbuf_get js (add32 i (add32 k 1))) '"') (eq8 (dbuf_get js (add32 i (add32 k 2))) ':'))
+                    (then
+                      (var same Bool true)
+                      (for (q 0..k) (if (ne8 (dbuf_get js (add32 i (add32 q 1))) (dbuf_get key q)) (then (assign same false))))
+                      (if same
+                        (then
+                          (assign hit true)
+                          (assign in_str false)
+                          (assign i (add32 i (add32 k 3)))
+                          (assign from i)
+                          (continue)))))))))))
+      (if (orb (eq8 ch '{') (eq8 ch '[')) (then (assign depth (add32 depth 1))))
+      (if (orb (eq8 ch '}') (eq8 ch ']'))
+        (then
+          (if (andb hit (eq32 depth 1)) (then (return (StrSpan from (sub32 i from)))))
+          (assign depth (sub32 depth 1))))
+      (if (andb hit (andb (eq8 ch ',') (eq32 depth 1))) (then (return (StrSpan from (sub32 i from)))))
+      (assign i (add32 i 1)))
+    (return (StrSpan FRAGUA_NONE 0))))
+
+; The project as JSON, or one piece of it: a top level key, `schematic` (symbols and nets)
+; or `palette` (the library of the project). False, with the names there are, if unknown.
+(fn session_state (params (read p Project) (read section (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 (dbuf_len section) 0)
+      (then
+        (project_to_json (read p) (inout out))
+        (return true)))
+    (let (1 js) (dbuf_new U8 65536))
+    (let (1 key) (dbuf_new U8 16))
+    (defer (dbuf_free key) (dbuf_free js))
+    (project_to_json (read p) (inout js))
+    (if (buf_eq_str (read section) "schematic")
+      (then
+        (buf_push_str (inout out) "{\"symbols\":")
+        (buf_push_str (inout key) "symbols")
+        (buf_push_span (inout out) (read js) (session_json_value (read js) (read key)))
+        (buf_push_str (inout out) ",\"nets\":")
+        (dbuf_clear key)
+        (buf_push_str (inout key) "nets")
+        (buf_push_span (inout out) (read js) (session_json_value (read js) (read key)))
+        (dbuf_push out '}')
+        (return true)))
+    (let (w pal) (buf_eq_str (read section) "palette"))
+    (if pal (then (buf_push_str (inout key) "library")) (else (buf_push_buf (inout key) (read section))))
+    (let (w v) (session_json_value (read js) (read key)))
+    (if (ne32 (get v off) FRAGUA_NONE)
+      (then
+        (buf_push_span (inout out) (read js) v)
+        (return true)))
+    (if pal
+      (then
+        (buf_push_str (inout out) "[]")
+        (return true)))
+    (buf_push_str (inout out) "no section ")
+    (buf_push_buf (inout out) (read section))
+    (buf_push_str (inout out) "; there are: name, rules, board, schematic, symbols, nets, palette, drc")
+    (return false)))
