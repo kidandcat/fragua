@@ -1,0 +1,73 @@
+ok outline: 40.00 x 30.00 mm
+ok fab-rules: jlcpcb-2l track=0.15 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.4 module_gap=1 mm
+ok sym: U1 (3 pins)
+ok sym: R1 (2 pins)
+ok sym: C1 (2 pins)
+ok net: GND (3 pins)
+ok net: VCC (2 pins)
+ok net: SIG (2 pins)
+ok palette: U1 from soic8
+ok palette: R1 from r_0603
+ok palette: C1 from c_0603
+ok place: U1 at 16,15 rot=0
+ok part: R2 r_0603
+ok part: J1 header_1x04_2.54mm
+ok edge-place: J1 bottom at 20,1.4 rot=0
+ok auto-place: moved=3/3 seated=2 wires=39.2->9.7mm iters=8000 conflicts=0
+ok save: a.fragua
+ok drc: drc: 3 errors, 0 warnings | erc: 0 errors, 6 warnings
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin R2.1
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin R2.2
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin J1.1
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin J1.2
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin J1.3
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin J1.4
+  ERROR unconnected_pad net=GND @9.85,14.35: Unrouted / split net GND at R1.2
+  ERROR unconnected_pad net=VCC @11.45,16.90: Unrouted / split net VCC at C1.1
+  ERROR unconnected_pad net=SIG @11.45,14.35: Unrouted / split net SIG at R1.1
+ok reset
+ok outline: 40.00 x 30.00 mm
+ok fab-rules: jlcpcb-2l track=0.15 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.4 module_gap=1 mm
+ok sym: U1 (3 pins)
+ok sym: R1 (2 pins)
+ok sym: C1 (2 pins)
+ok net: GND (3 pins)
+ok net: VCC (2 pins)
+ok net: SIG (2 pins)
+ok palette: U1 from soic8
+ok palette: R1 from r_0603
+ok palette: C1 from c_0603
+ok place: U1 at 16,15 rot=0
+ok part: R2 r_0603
+ok part: J1 header_1x04_2.54mm
+ok edge-place: J1 bottom at 20,1.4 rot=0
+ok auto-place: moved=3/3 seated=2 wires=39.2->9.7mm iters=8000 conflicts=0
+ok save: b.fragua
+ok reset
+ok outline: 40.00 x 20.00 mm
+ok fab-rules: jlcpcb-2l track=0.15 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.5 module_gap=1.5 mm
+ok lib: mod_box (1 pads)
+ok part: M1 mod_box
+ok part: M2 mod_box
+ok part: C_BYP c_0603
+ok drc: drc: 1 errors, 0 warnings | erc: 0 errors, 4 warnings
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin M1.1
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin M2.1
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin C_BYP.1
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin C_BYP.2
+  ERROR body_clearance @13.40,10.00: Parts too close: M1 & M2 (1.30 mm between bodies, 1.50 needed)
+ok reset
+ok outline: 30.00 x 20.00 mm
+ok fab-rules: jlcpcb-2l track=0.15 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.4 module_gap=1 mm
+ok part: J1 header_1x04_2.54mm
+ok part: J2 header_1x04_2.54mm
+ok part: R1 r_0603
+ok part: R2 r_0603
+ok net: A (2 pins)
+ok net: B (3 pins)
+ok net: GND (3 pins)
+ok edge-plan: J1 top at 15,18.6 rot=180; J2 right at 28.6,15.04 rot=90
+ok place-legal: R2 at 4.85,11.95
+ok compact: 30.0x20.0 -> 15.9x10.6 mm (28% of the area) trials=8
+ok status: project=script-board layers=2L outline=15.9x10.6mm parts=4 nets=3/3 traces=19 vias=1 stitch=0 pours=0 drc_err=0 drc_warn=1
+deterministic: True u1_kept: True

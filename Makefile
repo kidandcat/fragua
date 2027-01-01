@@ -11,7 +11,7 @@ TEST_BIN := $(BUILD_DIR)/fragua_test
 
 SRC_KN := $(wildcard src/*.kn)
 
-.PHONY: all cli test cases check fmt clean
+.PHONY: all cli test cases verify-kicad check fmt clean
 
 all: cli
 
@@ -50,3 +50,6 @@ fmt:
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+verify-kicad: $(CLI_BIN)
+	tests/verify_kicad.sh $(CLI_BIN)

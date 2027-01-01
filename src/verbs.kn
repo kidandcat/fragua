@@ -568,7 +568,12 @@
 ))
 (fn v_class (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
   (body
-    (if (notb (args_ok (read line) (read toks) "s" "width:n clearance:n impedance:n diff:b via_drill:n via_dia:n skew:n" "class NAME [width=] [clearance=] [impedance=] [diff=true] [via_drill=] [via_dia=] [skew=]" (inout out))) (then (return false)))
+    (if (notb (args_ok (read line) (read toks) "s" "width:n clearance:n impedance:n diff:b via_drill:n via_dia:n skew:n pour:s" "class NAME [width=] [clearance=] [impedance=] [diff=true] [via_drill=] [via_dia=] [skew=] [pour=both|top|bottom|none]" (inout out))) (then (return false)))
+    (let (w pv) (kv_get (read line) (read toks) "pour"))
+    (if (ne32 (get pv off) FRAGUA_NONE)
+      (then
+        (if (notb (tok_is (read line) pv "both|top|bottom|none|inner|f.cu|b.cu"))
+          (then (return (err_tok (read line) (read toks) "pour is both, top, bottom, inner or none, not" pv (inout out)))))))
     (let (w z) (kv_mm (read line) (read toks) "impedance" 0))
     (if (lti64 z 0) (then (return (err_str (read line) (read toks) "impedance cannot be negative" (inout out)))))
     (let (w sl) (si_line (read p) 0))

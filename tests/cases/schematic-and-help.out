@@ -1,0 +1,23 @@
+ok lib: my_ic (2 pads)
+ok confirm-lib: my_ic
+ok body-rect: my_ic 5.00x4.00 mm
+ok edge-mount: my_ic left
+ok outline: 30.00 x 20.00 mm
+ok fab-rules: jlcpcb-2l track=0.15 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.4 module_gap=1 mm
+ok part: U1 my_ic
+ok part: R1 r_0603
+ok net: VCC (2 pins)
+ok net: GND (2 pins)
+ok render: sch.svg
+ok render: sch.png
+route [nets=A,B] [max_seconds=120] [grid=MM] [passes=N] [clearance=MM] [organic=true] [teardrop=true] [engine=grid|fine|auto]
+  Routes the nets that are still open, or only `nets`, and keeps the copper there is. Says how many nets are joined and which are not.
+  Example: route max_seconds=60
+ok save: s.fragua
+1
+00000190000000bc
+route [nets=A,B] [max_seconds=120] [grid=MM] [passes=N] [clearance=MM] [organic=true] [teardrop=true] [engine=grid|fine|auto]
+unknown_help_exit=1
+2
+render3d_default_ok
+render_flags_ok

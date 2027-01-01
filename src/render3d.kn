@@ -845,6 +845,13 @@
 ; PNG of the board in 3D in `out`, and what every part was drawn with in `report`.
 (fn render_board_3d (params (read p Project) (w o Render3dOpts) (inout out (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
   (body
+    (let (1 none) (dbuf_new U8 1))
+    (let (w ok) (render_board_3d_cache (read p) o (read none) (inout out) (inout report)))
+    (dbuf_free none)
+    (return ok)))
+
+(fn render_board_3d_cache (params (read p Project) (w o Render3dOpts) (read cache_dir (DynBuf U8)) (inout out (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
+  (body
     (let (w ow) (nm_to_mm (get p outline_w_nm)))
     (let (w oh) (nm_to_mm (get p outline_h_nm)))
     (if (orb (lef64 ow 0.0) (lef64 oh 0.0))
@@ -855,7 +862,7 @@
     (let (1 tris) (dbuf_new R3Tri 4096))
     (defer (dbuf_free tris))
     (r3_board (read p) (inout tris) thick (get o bottom))
-    (r3_parts (read p) o thick (inout tris) (inout report))
+    (r3_parts (read p) o (read cache_dir) thick (inout tris) (inout report))
 
     ; Camera: from the front and above, a little to the right
     (var az F64 (get o azimuth))
@@ -967,14 +974,16 @@
     (dbuf_free raw)
     (return true)))
 
-(fn r3_parts (params (read p Project) (w o Render3dOpts) (w thick F64) (inout tris (DynBuf R3Tri)) (inout report (DynBuf U8))) (ret Unit)
+(fn r3_parts (params (read p Project) (w o Render3dOpts) (read cache_dir (DynBuf U8)) (w thick F64) (inout tris (DynBuf R3Tri)) (inout report (DynBuf U8))) (ret Unit)
   (body
     (let (1 set) (models_new))
     (let (1 cache) (dbuf_new U8 128))
     (let (1 why) (dbuf_new U8 128))
     (let (1 list) (dbuf_new U8 512))
     (defer (dbuf_free cache) (dbuf_free why) (dbuf_free list))
-    (model_cache_dir (inout cache))
+    (if (gt32 (dbuf_len cache_dir) 0)
+      (then (buf_push_buf (inout cache) (read cache_dir)))
+      (else (model_cache_dir (inout cache))))
     (let (1 env) (env_get_or "FRAGUA_OFFLINE" ""))
     (let (w off) (orb (get o offline) (gt32 (dbuf_len env) 0)))
     (dbuf_free env)
@@ -1036,6 +1045,13 @@
 ; Same, straight to a file. `report` starts with the path when it worked.
 (fn render_3d_to_file (params (read p Project) (w o Render3dOpts) (read path (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
   (body
+    (let (1 none) (dbuf_new U8 1))
+    (let (w ok) (render_3d_to_file_cache (read p) o (read none) (read path) (inout report)))
+    (dbuf_free none)
+    (return ok)))
+
+(fn render_3d_to_file_cache (params (read p Project) (w o Render3dOpts) (read cache_dir (DynBuf U8)) (read path (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
+  (body
     (if (notb (path_has_ext (read path) ".png"))
       (then
         (buf_push_str (inout report) "the 3D picture is a PNG: give a name ending in .png\n")
@@ -1043,7 +1059,7 @@
     (let (1 img) (dbuf_new U8 65536))
     (let (1 rep) (dbuf_new U8 512))
     (defer (dbuf_free img) (dbuf_free rep))
-    (if (notb (render_board_3d (read p) o (inout img) (inout rep)))
+    (if (notb (render_board_3d_cache (read p) o (read cache_dir) (inout img) (inout rep)))
       (then
         (buf_push_buf (inout report) (read rep))
         (return false)))

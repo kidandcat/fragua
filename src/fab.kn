@@ -1,4 +1,4 @@
-; Fragua 3.0 fab-ready multilayer manufacturing exporter (100% Pure Kernite):
+; Fragua 3.1 fab-ready multilayer manufacturing exporter (100% Pure Kernite):
 ;   - Dynamic N-layer Gerber RS-274X / X2 (F.Cu, In1.Cu, In2.Cu, ..., B.Cu)
 ;     with real G36*/G37* copper planes, %LPC*% clearance cutouts, keepout voids,
 ;     and 4-spoke thermal reliefs (%LPD*%)
@@ -1011,7 +1011,7 @@
 
 (fn fab_write_readme (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
   (body
-    (buf_push_str (inout out) "Fragua 3.0 Manufacturing Pack (100% Pure Kernite)\nSoftware: Fragua ")
+    (buf_push_str (inout out) "Fragua 3.1 Manufacturing Pack (100% Pure Kernite)\nSoftware: Fragua ")
     (buf_push_str (inout out) FRAGUA_VERSION)
     (buf_push_str (inout out) "\nProject: ")
     (proj_span_push (read p) (get p name) (inout out))

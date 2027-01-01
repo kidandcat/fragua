@@ -14,7 +14,8 @@
   (passes U32)
   (limit_ms U64)
   (clearance_nm I64) ; more air than the rules ask for, or 0
-  (organic Bool))
+  (organic Bool)
+  (force_fine Bool))
 
 (struct RouteReport
   (fine Bool)
@@ -32,7 +33,7 @@
   (drc_errors U32))
 
 (fn route_opts_default (params) (ret RouteOpts)
-  (body (return (RouteOpts 0 80 (cast U64 120000) 0 false))))
+  (body (return (RouteOpts 0 80 (cast U64 120000) 0 false false))))
 
 (fn copper_copy (params (read p Project) (inout tr (DynBuf Trace)) (inout vi (DynBuf Via))) (ret Unit)
   (body
@@ -129,7 +130,7 @@
     (defer (dbuf_free tr0) (dbuf_free vi0) (dbuf_free trb) (dbuf_free vib))
     (copper_copy (read p) (inout tr0) (inout vi0))
     (var best RouteReport (RouteReport false 0 0 0 0 0 0 0 0 0 0 0 FRAGUA_NONE))
-    (if (andb (eqi64 (get o grid_nm) 0) (andb (eq32 (dbuf_len only) 0) (eq32 (add32 (dbuf_len tr0) (dbuf_len vi0)) 0)))
+    (if (andb (notb (get o force_fine)) (andb (eqi64 (get o grid_nm) 0) (andb (eq32 (dbuf_len only) 0) (eq32 (add32 (dbuf_len tr0) (dbuf_len vi0)) 0))))
       (then
         (let (w rs) (router_auto_route (inout p)))
         (assign best (route_finish (inout p) (setf best stitch (get rs stitch_vias_added))))

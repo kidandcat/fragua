@@ -1,0 +1,20 @@
+ok status: project=script-board layers=2L outline=60.0x40.0mm parts=0 nets=0/0 traces=0 vias=0 stitch=0 pours=0 drc_err=0 drc_warn=0
+  appended   AGENTS.md (## Fragua section)
+  wrote      CLAUDE.md
+  wrote      .claude/skills/fragua/SKILL.md
+  wrote      .cursor/rules/fragua.mdc
+  merged     .mcp.json (fragua server)
+  unchanged  AGENTS.md
+  unchanged  CLAUDE.md
+  unchanged  .claude/skills/fragua/SKILL.md
+  unchanged  .cursor/rules/fragua.mdc
+  unchanged  .mcp.json
+mcp_keys: ['extra', 'mcpServers'] servers: ['fragua', 'other']
+  kept       AGENTS.md (## Fragua section edited locally; --force to refresh)
+  refreshed  AGENTS.md (## Fragua section)
+1
+1
+bench_exit=0
+bench: kernite 42 tiny True 2 2 0
+1
+dirty_strict_exit=1

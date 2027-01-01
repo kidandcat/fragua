@@ -1,18 +1,25 @@
 # fragua
 
-> PCB design engine for AI agents. One native binary with a script language and an
-> MCP stdio server: schematic, placement, routing, DRC/ERC, PNG/SVG renders and
-> fab-ready Gerber + drill + BOM + CPL packs. No graphical interface, no HTTP server.
+> Headless PCB design engine for AI agents. One native Kernite binary with a script
+> language, CLI, and MCP stdio server: schematic, LCSC/KiCad part import, placement,
+> routing, DRC/ERC, 2D/schematic/3D renders, KiCad 9 export, benchmarks, and fab-ready
+> Gerber + drill + BOM + CPL + DXF packs. No graphical interface, no HTTP server.
 
 ```sh
-fragua help                                # commands and full script reference
-fragua mcp board.fragua                    # MCP server on stdio
+fragua help [verb]                         # commands and script reference, or one command
+fragua init [dir] [--force]                # AGENTS.md, skill, Cursor rule, .mcp.json
+fragua mcp board.fragua                    # MCP server on stdio (autosaves)
 fragua script design.txt                   # run a script
 fragua drc board.fragua                    # exit code 1 if there are errors
 fragua render board.fragua out.png view=all
-fragua pack board.fragua fab.zip
+fragua render board.fragua sch.svg view=schematic
+fragua render board.fragua shot.png view=3d
+fragua pack board.fragua fab.zip fab=jlcpcb
+fragua pack board.fragua board.kicad_pcb   # KiCad 9 export
+fragua bench bench/boards --seed 42 --budget 60
 ```
 
 - [README](https://github.com/kidandcat/fragua/blob/master/README.md)
+- [1.x parity inventory](https://github.com/kidandcat/fragua/blob/master/docs/parity-1x.md)
 - [Releases](https://github.com/kidandcat/fragua/releases/latest)
 - Fragua 1.x (Go, browser interface): branch `legacy/1.x`

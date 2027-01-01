@@ -573,20 +573,45 @@
     (return t)))
 
 ; Chooses the side with the shortest wires for a part, centred on it. True if it moved.
+(fn edge_fp_overlaps (params (read p Project) (w fi U32)) (ret Bool)
+  (body
+    (let (w me) (get (edge_box (read p) fi) r))
+    (let (w gap) (cast I64 500000))
+    (for (j 0.. (dbuf_len (field p footprints)))
+      (if (eq32 j fi) (then (continue)))
+      (let (w ot) (get (edge_box (read p) j) r))
+      (if (andb (lti64 (subi64 (get me min_x) gap) (get ot max_x))
+          (andb (gti64 (addi64 (get me max_x) gap) (get ot min_x))
+            (andb (lti64 (subi64 (get me min_y) gap) (get ot max_y))
+              (gti64 (addi64 (get me max_y) gap) (get ot min_y)))))
+        (then (return true))))
+    (return false)))
+
 (fn edge_plan (params (inout p Project) (w fi U32)) (ret Bool)
   (body
     (let (w old) (dbuf_get (field p footprints) fi))
     (var best U32 EDGE_BOTTOM)
+    (var best_along I64 EDGE_CENTRED)
     (var low F64 1.0e18)
     (for (k 1..5)
-      (edge_place (inout p) fi k EDGE_CENTRED)
-      (let (w t) (board_wire_len (read p)))
-      (if (ltf64 t (subf64 low 1.0e-6))
-        (then
-          (assign low t)
-          (assign best k))))
-    (edge_place (inout p) fi best EDGE_CENTRED)
+      (let (w span) (if_i64 (orb (eq32 k EDGE_LEFT) (eq32 k EDGE_RIGHT)) (get p outline_h_nm) (get p outline_w_nm)))
+      (for (slot 0..5)
+        (var along I64 (divi64 span 2))
+        (if (eq32 slot 1) (then (assign along (divi64 span 4))))
+        (if (eq32 slot 2) (then (assign along (divi64 (muli64 span 3) 4))))
+        (if (eq32 slot 3) (then (assign along (divi64 span 6))))
+        (if (eq32 slot 4) (then (assign along (divi64 (muli64 span 5) 6))))
+        (edge_place (inout p) fi k along)
+        (var t F64 (board_wire_len (read p)))
+        (if (edge_fp_overlaps (read p) fi) (then (assign t (addf64 t 1000000.0))))
+        (if (ltf64 t (subf64 low 1.0e-6))
+          (then
+            (assign low t)
+            (assign best k)
+            (assign best_along along)))))
+    (edge_place (inout p) fi best best_along)
     (let (w f) (dbuf_get (field p footprints) fi))
+    (dbuf_set (field p footprints) fi (setf f pinned true))
     (return (orb (nei64 (get f x_nm) (get old x_nm)) (orb (nei64 (get f y_nm) (get old y_nm)) (nei32 (get f rot_deg) (get old rot_deg)))))))
 
 ; ---- The whole placement ---------------------------------------------------------------

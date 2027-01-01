@@ -83,7 +83,7 @@
 
 (fn v_route (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
   (body
-    (if (notb (args_ok (read line) (read toks) "" "grid:n passes:n max_seconds:n clearance:n nets:s organic:b teardrop:b" "route [nets=A,B,...] [grid=MM] [passes=N] [max_seconds=120] [clearance=MM] [organic=true] [teardrop=true]" (inout out))) (then (return false)))
+    (if (notb (args_ok (read line) (read toks) "" "grid:n passes:n max_seconds:n clearance:n nets:s organic:b teardrop:b engine:s" "route [nets=A,B,...] [grid=MM] [passes=N] [max_seconds=120] [clearance=MM] [organic=true] [teardrop=true] [engine=grid|fine|auto]" (inout out))) (then (return false)))
     (let (1 only) (dbuf_new U32 8))
     (defer (dbuf_free only))
     (let (w ns) (kv_get (read line) (read toks) "nets"))
@@ -106,6 +106,16 @@
     (if (ne32 (get unknown off) FRAGUA_NONE) (then (return (err_tok (read line) (read toks) "unknown net" unknown (inout out)))))
     (if (kv_has (read line) (read toks) "teardrop") (then (set! p teardrops (kv_bool (read line) (read toks) "teardrop" true))))
     (var o RouteOpts (route_opts_default))
+    (let (w eng) (kv_get (read line) (read toks) "engine"))
+    (if (ne32 (get eng off) FRAGUA_NONE)
+      (then
+        (if (tok_is (read line) eng "topo")
+          (then (return (err_str (read line) (read toks) "engine=topo (experimental in 1.x) is not ported; use engine=grid (default) or engine=fine (grid=MM)" (inout out)))))
+        (if (tok_is (read line) eng "fine")
+          (then (assign o (setf o force_fine true)))
+          (else
+            (if (notb (tok_is (read line) eng "grid|auto"))
+              (then (return (err_tok (read line) (read toks) "engine is grid, fine or auto, not" eng (inout out)))))))))
     (assign o (setf o grid_nm (i64_max 0 (kv_mm (read line) (read toks) "grid" 0))))
     (assign o (setf o passes (cast U32 (i64_max 1 (i64_min 10000 (kv_int (read line) (read toks) "passes" 80))))))
     (assign o (setf o limit_ms (cast U64 (muli64 1000 (i64_max 1 (i64_min 3600 (kv_int (read line) (read toks) "max_seconds" 120)))))))
@@ -347,7 +357,7 @@
     (let (w t) (pos_tok (read line) (read toks) 0))
     (if (eq32 (get t off) FRAGUA_NONE)
       (then
-        (buf_push_str (inout out) (script_usage_text))
+        (help_overview (inout out))
         (return true)))
     (let (1 vb) (dbuf_new U8 32))
     (for (i 0.. (get t len)) (dbuf_push vb (tok_fold (dbuf_get line (add32 (get t off) i)))))
@@ -403,6 +413,9 @@
     (if (verb_is (read line) (read toks) "clear-silk") (then (return (v_clear_silk (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "lib-gen|lib_gen") (then (return (v_lib_gen (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "lib-import|lib_import") (then (return (v_lib_import (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "confirm-lib|confirm_lib") (then (return (v_confirm_lib (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "body-rect|body_rect") (then (return (v_body_rect (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "edge-mount|edge_mount") (then (return (v_edge_mount (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "part")
       (then (if (part_is_import (read line) (read toks)) (then (return (v_part_import (inout p) (read line) (read toks) (inout out)))))))
     (if (verb_is (read line) (read toks) "part") (then (return (v_part (inout p) (read line) (read toks) (inout out)))))

@@ -10,7 +10,7 @@
 
 ; ---- Constants --------------------------------------------------------------
 
-(const FRAGUA_VERSION Str "3.0.0")
+(const FRAGUA_VERSION Str "3.1.0")
 (const FRAGUA_NONE U32 0xFFFFFFFF)
 (const NM_PER_MM I64 1000000)
 

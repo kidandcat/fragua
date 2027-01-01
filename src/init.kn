@@ -1,0 +1,425 @@
+; Fragua — `fragua init [dir] [--force]`: writes agent onboarding files into a project.
+; Idempotent: unchanged files are untouched, locally edited files are preserved unless
+; --force is given, and only the `## Fragua` section of AGENTS.md and the `fragua` entry
+; of .mcp.json are owned by Fragua.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+(import "github.com/kidandcat/kernite/std/io.kn")
+(import "github.com/kidandcat/kernite/std/json.kn")
+(import "github.com/kidandcat/kernite/std/str.kn")
+(import "model.kn")
+
+(const INIT_AGENTS_SECTION Str
+  "## Fragua\n\nFragua is a headless PCB design engine (CLI + MCP stdio server). One native binary written in Kernite — no browser UI, no HTTP daemon, no external CAD required for routing or manufacturing output.\n\n### Launch\n\n```sh\nfragua help [verb]           # script reference, or one command\nfragua mcp board.fragua      # MCP server on stdio (autosaves to board.fragua)\nfragua script design.txt     # run a DSL script\nfragua drc board.fragua      # N-layer DRC + ERC (exit 1 on errors)\nfragua route board.fragua out.fragua max_seconds=120\nfragua render board.fragua out.png view=all        # 2D views + error markers\nfragua render board.fragua sch.svg view=schematic  # schematic drawing\nfragua render board.fragua shot.png view=3d        # 3D render (KiCad/EasyEDA models + heights)\nfragua pack board.fragua fab.zip fab=jlcpcb        # Gerbers, drills, BOM, CPL, DXF, KiCad 9\nfragua bench bench/boards --seed 42 --budget 60    # place -> route -> drc benchmark\n```\n\nOmit the file on `fragua mcp` to start in memory — call `fragua_save` with an absolute path early so work is saved.\n\n### MCP tools\n\nConfigured in `.mcp.json` (`fragua mcp`):\n\n| Tool | Use it for |\n|------|-----------|\n| `fragua_script` | Main API: run DSL lines (outline, sym, lib, part, net, place, auto-place, route, pour, drc, pack, render) |\n| `fragua_help` | Reference; pass `verb` for one command's usage and example |\n| `fragua_status` | Cheap one-line board summary |\n| `fragua_state` | JSON state; pass `section` (`board`/`schematic`/`palette`/`rules`/`drc`) to keep replies small |\n| `fragua_drc` | Runs ERC + N-layer DRC and lists findings |\n| `fragua_route` | Routes open nets (`max_seconds`, `nets`, `grid`, `passes`, `clearance`, `organic`, `teardrop`, `engine`) |\n| `fragua_stitch` | Places thermal/GND stitching vias and re-runs DRC |\n| `fragua_si` | Closed-form IPC-2141 impedance and SI audit |\n| `fragua_render` | PNG image (`top`, `bottom`, `copper`, layer, `schematic`, `3d`) |\n| `fragua_screenshot` | SVG text of the board or schematic |\n| `fragua_pack` | Writes fab `.zip`, KiCad 9 `.kicad_pcb`, or mechanical `.dxf` |\n| `fragua_save` | Saves the `.fragua` file and binds autosave |\n\nResources: `fragua://help` and `fragua://state`.\n\n### End-to-end recipe\n\n```text\noutline 30 20 radius=2          # or: outline-poly X1 Y1 X2 Y2 ...\nfab-rules jlcpcb-4l             # fab minimums + component clearance rules\nlayer 4l in1=GND in2=signal\nclass ground pour=both\nclass power width=0.4\n\nsym U1 ic key=soic8\n  pin 1 L VCC role=power_in\n  pin 2 L GND role=power_in\n  pin 3 R SIG role=bidir\nsym R1 r key=r_0603\nsym C1 c key=c_0603\n\nnet GND  U1.GND C1.2 R1.2 class=ground\nnet +3V3 U1.VCC C1.1      class=power\nnet SIG  U1.SIG R1.1\n\npalette U1 soic8\npalette R1 r_0603 value=10k\npalette C1 c_0603 value=100nF\nplace U1 15 10                  # anchor critical parts; R1/C1 wait for auto-place\nauto-place seed=42              # seats pending parts, keeps anchors pinned\nroute max_seconds=120           # keeps existing copper; engine=grid|fine|auto\nauto-pour GND\nstitch\ndrc                             # must reach 0 errors before ordering\npack out/fab.zip fab=jlcpcb\nrender out/board.png view=all\nrender out/shot.png view=3d\nsave board.fragua\n```\n\nReal parts can be imported with `part C2040 as=U1`, `part kicad:Lib:Footprint sym=Lib:Sym`, `lib-gen`, and `lib-import kicad PATH`. Set `FRAGUA_OFFLINE=1` to avoid network downloads.\n\n### Common mistakes\n\n- Check `list-lib` before authoring a custom footprint.\n- Set `fab-rules` before routing. Component clearances default to IPC-7351 nominal courtyard 0.25 mm, body gap 0.50 mm, module-to-module gap 1.00 mm.\n- Never ship a ZIP with `drc_err>0` (check `drc` and inspect renders).\n- Re-routing order when pours exist: `clear-pour` -> `route` -> `auto-pour` -> `stitch`.\n- Distinguish real vs estimated component heights with `height list` and `height REF MM`.\n")
+
+(const INIT_CLAUDE_MD Str "See AGENTS.md\n")
+
+(const INIT_SKILL_MD Str
+  "---\nname: fragua\ndescription: Design printed circuit boards with Fragua — schematic, footprints (built-in, LCSC/EasyEDA, KiCad), placement, routing, DRC/ERC, 2D/schematic/3D renders, and JLCPCB/PCBWay/KiCad/DXF packs. Use whenever the task involves a PCB, schematic, layout, Gerbers, BOM/CPL, or .fragua project files.\n---\n\n# Fragua\n\nHeadless AI-native PCB design engine written in Kernite. One native binary with a line-oriented DSL, CLI, and MCP stdio server.\n\n## 1. Discover Commands\n\n- `fragua help` or `fragua_help` — full script reference.\n- `fragua help route` or `fragua_help {verb: \"route\"}` — one command's usage and example.\n- `list-lib` — built-in, project, and disk library footprints.\n\n## 2. Launch\n\n```sh\nfragua mcp path/to/board.fragua     # MCP stdio server with autosave\nfragua script path/to/design.txt    # Run DSL script\nfragua drc board.fragua             # Check ERC + N-layer DRC\nfragua render board.fragua out.png view=all\nfragua render board.fragua sch.svg view=schematic\nfragua render board.fragua shot.png view=3d\nfragua pack board.fragua fab.zip fab=jlcpcb\nfragua bench bench/boards --seed 42 --budget 60\n```\n\n## 3. Recipe\n\n1. Define board shape (`outline W H [radius=R]` or `outline-poly ...`, `cutout ...`, `hole ...`) and rules (`fab-rules`, `rules`, `rule-area`, `class`, `layer`).\n2. Capture schematic (`sym`, `net`, `nc`) or import real parts (`part C2040`, `part kicad:Lib:Footprint`, `lib-gen`, `lib-import kicad`).\n3. Bind footprints (`palette`) and anchor key parts (`place`, `edge-place`, `edge-plan`).\n4. Run `auto-place seed=42`, then `route max_seconds=120`, `auto-pour`, `stitch`, and `drc`.\n5. Inspect renders (`view=all`, `view=schematic`, `view=3d`), export (`pack fab=jlcpcb|pcbway|generic|kicad|dxf`), and `save board.fragua`.\n\n## 4. Rules\n\n- Execution stops at the first failing line — read every `ok`/`error` result.\n- `pack` refuses fab bundles while ERC has errors, and reports `drc_err=N`.\n- Never ship a board with `drc_err>0`.\n- Use `FRAGUA_OFFLINE=1` for deterministic offline builds.\n- Set measured heights with `height REF MM`; `height list` shows real vs estimated heights.\n")
+
+(const INIT_CURSOR_MDC Str
+  "---\ndescription: Design PCBs with Fragua — schematic, placement, routing, DRC, 2D/3D renders, Gerber/BOM/KiCad/DXF packs, .fragua files\nglobs: [\"**/*.fragua\"]\nalwaysApply: false\n---\n\n# Fragua\n\nHeadless PCB design engine (CLI + MCP stdio server). No browser UI or HTTP server.\n\n## Workflow\n\n- Run `fragua help [verb]` or `fragua_help` instead of guessing arguments.\n- Build with `fragua_script` or `fragua script design.txt`.\n- Check `fragua_drc` / `fragua drc board.fragua` (must reach 0 errors).\n- Inspect `fragua_render` (`top`, `bottom`, `copper`, layer, `schematic`, `3d`) and `fragua_screenshot` (SVG).\n- Export with `fragua pack` (`jlcpcb`, `pcbway`, `generic`, `kicad`, `dxf`).\n- Benchmark suites with `fragua bench [dir] --seed 42 --budget 60`.\n\n## Key Rules\n\n- `palette` binds a footprint; `place`/`edge-place` anchors it; `auto-place seed=N` seats pending parts.\n- Set `fab-rules` before routing.\n- Import real parts via `part Cxxxx`, `part kicad:Lib:Name`, `lib-gen`, `lib-import kicad`.\n- Re-routing order: `clear-pour` -> `route` -> `auto-pour` -> `stitch`.\n- Save early with `save /abs/path.fragua`.\n")
+
+; Ensures directory `dir` and all of its parent directories exist.
+(fn init_mkdir_p (params (read dir (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 (dbuf_len dir) 0) (then (return true)))
+    (if (eq32 (os_stat_kind dir) 2) (then (return true)))
+    (let (1 cur) (dbuf_new U8 128))
+    (defer (dbuf_free cur))
+    (var ok Bool true)
+    (for (i 0.. (dbuf_len dir))
+      (let (w c) (dbuf_get dir i))
+      (if (andb (eq8 c '/') (gt32 (dbuf_len cur) 0))
+        (then
+          (let (w st) (os_stat_kind cur))
+          (if (eq32 st 0)
+            (then (if (notb (os_mkdir cur)) (then (assign ok false) (break)))))
+          (if (eq32 st 1) (then (assign ok false) (break)))))
+      (dbuf_push cur c))
+    (if (andb ok (gt32 (dbuf_len cur) 0))
+      (then
+        (let (w st) (os_stat_kind cur))
+        (if (eq32 st 0)
+          (then (if (notb (os_mkdir cur)) (then (assign ok false)))))
+        (if (eq32 st 1) (then (assign ok false)))))
+    (return ok)))
+
+(fn init_join (params (read dir (DynBuf U8)) (w rel Str) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 rb) (buf_from_str rel))
+    (fs_path_join (read dir) (read rb) (inout out))
+    (dbuf_free rb)))
+
+(fn init_trim_trailing_nl (params (read b (DynBuf U8)) (w start U32) (w end U32)) (ret U32)
+  (body
+    (var e U32 end)
+    (while (gt32 e start)
+      (if (ne8 (dbuf_get b (sub32 e 1)) '\n') (then (break)))
+      (assign e (sub32 e 1)))
+    (return e)))
+
+; Checks whether line [ls..le) starts (after spaces/tabs) with `prefix`.
+(fn init_line_trimmed_starts (params (read b (DynBuf U8)) (w ls U32) (w le U32) (w prefix Str)) (ret Bool)
+  (body
+    (var i U32 ls)
+    (while (lt32 i le)
+      (let (w c) (dbuf_get b i))
+      (if (andb (ne8 c ' ') (ne8 c '\t')) (then (break)))
+      (assign i (add32 i 1)))
+    (let (w n) (str_len prefix))
+    (if (lt32 (sub32 le i) n) (then (return false)))
+    (for (k 0..n)
+      (if (ne8 (dbuf_get b (add32 i k)) (str_get prefix k)) (then (return false))))
+    (return true)))
+
+(fn init_line_trimmed_eq (params (read b (DynBuf U8)) (w ls U32) (w le U32) (w want Str)) (ret Bool)
+  (body
+    (var i U32 ls)
+    (while (lt32 i le)
+      (let (w c) (dbuf_get b i))
+      (if (andb (ne8 c ' ') (ne8 c '\t')) (then (break)))
+      (assign i (add32 i 1)))
+    (var e U32 le)
+    (while (gt32 e i)
+      (let (w c) (dbuf_get b (sub32 e 1)))
+      (if (andb (ne8 c ' ') (andb (ne8 c '\t') (ne8 c '\r'))) (then (break)))
+      (assign e (sub32 e 1)))
+    (let (w n) (str_len want))
+    (if (ne32 (sub32 e i) n) (then (return false)))
+    (for (k 0..n)
+      (if (ne8 (dbuf_get b (add32 i k)) (str_get want k)) (then (return false))))
+    (return true)))
+
+(struct SecBounds
+  (found Bool)
+  (start U32)
+  (end U32))
+
+; Finds `## Fragua` section bounds outside fenced ``` code blocks.
+(fn init_find_agents_section (params (read body (DynBuf U8))) (ret SecBounds)
+  (body
+    (let (w n) (dbuf_len body))
+    (var off U32 0)
+    (var in_fence Bool false)
+    (var found Bool false)
+    (var start U32 0)
+    (var end U32 n)
+    (while (lt32 off n)
+      (var le U32 off)
+      (while (lt32 le n)
+        (if (eq8 (dbuf_get body le) '\n') (then (break)))
+        (assign le (add32 le 1)))
+      (let (w fence) (init_line_trimmed_starts (read body) off le "```"))
+      (let (w skip) (orb in_fence fence))
+      (if (notb skip)
+        (then
+          (if (notb found)
+            (then
+              (if (init_line_trimmed_eq (read body) off le "## Fragua")
+                (then
+                  (assign found true)
+                  (assign start off))))
+            (else
+              (if (orb (init_line_trimmed_starts (read body) off le "## ") (init_line_trimmed_starts (read body) off le "# "))
+                (then
+                  (assign end off)
+                  (break)))))))
+      (if fence (then (assign in_fence (notb in_fence))))
+      (if (lt32 le n) (then (assign off (add32 le 1))) (else (assign off n))))
+    (return (SecBounds found start end))))
+
+(fn init_slice_eq_str (params (read b (DynBuf U8)) (w s U32) (w e U32) (w want Str)) (ret Bool)
+  (body
+    (let (w se) (init_trim_trailing_nl (read b) s e))
+    (var we U32 (str_len want))
+    (while (gt32 we 0)
+      (if (ne8 (str_get want (sub32 we 1)) '\n') (then (break)))
+      (assign we (sub32 we 1)))
+    (if (ne32 (sub32 se s) we) (then (return false)))
+    (for (k 0..we)
+      (if (ne8 (dbuf_get b (add32 s k)) (str_get want k)) (then (return false))))
+    (return true)))
+
+(fn init_write_str_to_path (params (read path (DynBuf U8)) (w content Str)) (ret Bool)
+  (body
+    (let (1 b) (buf_from_str content))
+    (let (w ok) (res_unit_is_ok (fs_write_file_all_buf (read path) (read b))))
+    (dbuf_free b)
+    (return ok)))
+
+(fn init_write_file (params (read dir (DynBuf U8)) (w rel Str) (w content Str) (w force Bool) (inout notes (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 path) (dbuf_new U8 128))
+    (let (1 parent) (dbuf_new U8 128))
+    (let (1 old) (dbuf_new U8 512))
+    (defer (dbuf_free old) (dbuf_free parent) (dbuf_free path))
+    (init_join (read dir) rel (inout path))
+    (var ok Bool true)
+    (if (eq32 (os_stat_kind path) 1)
+      (then
+        (if (fs_read_file_into (read path) (inout old))
+          (then
+            (if (buf_eq_str (read old) content)
+              (then
+                (buf_push_str (inout notes) "  unchanged  ")
+                (buf_push_str (inout notes) rel)
+                (dbuf_push notes '\n')
+                (return true)))
+            (if (notb force)
+              (then
+                (buf_push_str (inout notes) "  kept       ")
+                (buf_push_str (inout notes) rel)
+                (buf_push_str (inout notes) " (modified locally; --force to overwrite)\n")
+                (return true)))
+            (buf_push_str (inout notes) "  overwrote  ")
+            (buf_push_str (inout notes) rel)
+            (dbuf_push notes '\n'))
+          (else (assign ok false))))
+      (else
+        (buf_push_str (inout notes) "  wrote      ")
+        (buf_push_str (inout notes) rel)
+        (dbuf_push notes '\n')))
+    (if ok
+      (then
+        (fs_path_dirname (read path) (inout parent))
+        (if (notb (init_mkdir_p (read parent))) (then (assign ok false)))))
+    (if ok
+      (then (assign ok (init_write_str_to_path (read path) content))))
+    (return ok)))
+
+(fn init_write_agents_md (params (read dir (DynBuf U8)) (w force Bool) (inout notes (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 path) (dbuf_new U8 128))
+    (let (1 old) (dbuf_new U8 1024))
+    (let (1 out) (dbuf_new U8 4096))
+    (defer (dbuf_free out) (dbuf_free old) (dbuf_free path))
+    (init_join (read dir) "AGENTS.md" (inout path))
+    (if (ne32 (os_stat_kind path) 1)
+      (then
+        (buf_push_str (inout out) "# Agent guide\n\n")
+        (buf_push_str (inout out) INIT_AGENTS_SECTION)
+        (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read out)))) (then (return false)))
+        (buf_push_str (inout notes) "  wrote      AGENTS.md\n")
+        (return true)))
+    (if (notb (fs_read_file_into (read path) (inout old))) (then (return false)))
+    (let (w sec) (init_find_agents_section (read old)))
+    (if (notb (get sec found))
+      (then
+        (buf_push_buf (inout out) (read old))
+        (if (andb (gt32 (dbuf_len old) 0) (ne8 (dbuf_get old (sub32 (dbuf_len old) 1)) '\n'))
+          (then (dbuf_push out '\n')))
+        (dbuf_push out '\n')
+        (buf_push_str (inout out) INIT_AGENTS_SECTION)
+        (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read out)))) (then (return false)))
+        (buf_push_str (inout notes) "  appended   AGENTS.md (## Fragua section)\n")
+        (return true)))
+    (if (init_slice_eq_str (read old) (get sec start) (get sec end) INIT_AGENTS_SECTION)
+      (then
+        (buf_push_str (inout notes) "  unchanged  AGENTS.md\n")
+        (return true)))
+    (if (notb force)
+      (then
+        (buf_push_str (inout notes) "  kept       AGENTS.md (## Fragua section edited locally; --force to refresh)\n")
+        (return true)))
+    (for (i 0.. (get sec start)) (dbuf_push out (dbuf_get old i)))
+    (buf_push_str (inout out) INIT_AGENTS_SECTION)
+    (if (lt32 (get sec end) (dbuf_len old))
+      (then
+        (dbuf_push out '\n')
+        (for (i (get sec end) .. (dbuf_len old)) (dbuf_push out (dbuf_get old i)))))
+    (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read out)))) (then (return false)))
+    (buf_push_str (inout notes) "  refreshed  AGENTS.md (## Fragua section)\n")
+    (return true)))
+
+(fn init_mcp_entry_matches (params (read doc JsonDoc) (w entry U32)) (ret Bool)
+  (body
+    (if (notb (json_is_obj (read doc) entry)) (then (return false)))
+    (if (ne32 (json_obj_len (read doc) entry) 2) (then (return false)))
+    (var ok Bool false)
+    (match (json_obj_get_str (read doc) entry "command")
+      (None)
+      ((Some cn)
+        (let (1 cb) (dbuf_new U8 32))
+        (if (json_str_push (read doc) cn (inout cb))
+          (then (assign ok (buf_eq_str (read cb) "fragua"))))
+        (dbuf_free cb)))
+    (if (notb ok) (then (return false)))
+    (assign ok false)
+    (match (json_obj_get_str (read doc) entry "args")
+      (None)
+      ((Some an)
+        (if (eq32 (json_arr_len (read doc) an) 1)
+          (then
+            (match (json_arr_get (read doc) an 0)
+              (None)
+              ((Some a0)
+                (let (1 ab) (dbuf_new U8 32))
+                (if (json_str_push (read doc) a0 (inout ab))
+                  (then (assign ok (buf_eq_str (read ab) "mcp"))))
+                (dbuf_free ab)))))))
+    (return ok)))
+
+(fn init_make_fragua_entry (params (inout doc JsonDoc)) (ret U32)
+  (body
+    (let (w ent) (json_new_obj (inout doc)))
+    (let (w cmd) (json_new_str (inout doc) "fragua"))
+    (let (w arr) (json_new_arr (inout doc)))
+    (let (w a0) (json_new_str (inout doc) "mcp"))
+    (let (w _1) (json_arr_push (inout doc) arr a0))
+    (let (w _2) (json_obj_set_str (inout doc) ent "command" cmd))
+    (let (w _3) (json_obj_set_str (inout doc) ent "args" arr))
+    (return ent)))
+
+(fn init_write_mcp_json (params (read dir (DynBuf U8)) (w force Bool) (inout notes (DynBuf U8)) (inout err (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 path) (dbuf_new U8 128))
+    (let (1 old) (dbuf_new U8 512))
+    (let (1 out) (dbuf_new U8 512))
+    (defer (dbuf_free out) (dbuf_free old) (dbuf_free path))
+    (init_join (read dir) ".mcp.json" (inout path))
+    (let (w existed) (eq32 (os_stat_kind path) 1))
+    (if (notb existed)
+      (then
+        (let (1 doc) (json_doc_new))
+        (let (w root) (json_new_obj (inout doc)))
+        (let (w srvs) (json_new_obj (inout doc)))
+        (let (w ent) (init_make_fragua_entry (inout doc)))
+        (let (w _1) (json_obj_set_str (inout doc) srvs "fragua" ent))
+        (let (w _2) (json_obj_set_str (inout doc) root "mcpServers" srvs))
+        (json_doc_set_root (inout doc) root)
+        (json_write_pretty (read doc) root 0 (inout out))
+        (json_doc_free doc)
+        (dbuf_push out '\n')
+        (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read out))))
+          (then
+            (buf_push_str (inout err) "cannot write .mcp.json")
+            (return false)))
+        (buf_push_str (inout notes) "  wrote      .mcp.json\n")
+        (return true)))
+    (if (notb (fs_read_file_into (read path) (inout old)))
+      (then
+        (buf_push_str (inout err) "cannot read .mcp.json")
+        (return false)))
+    (match (json_parse_buf (read old))
+      ((ErrJson _ _)
+        (buf_push_str (inout err) "parse .mcp.json: invalid JSON")
+        (return false))
+      ((OkJson doc)
+        (let (w root) (json_doc_root (read doc)))
+        (if (notb (json_is_obj (read doc) root))
+          (then
+            (json_doc_free doc)
+            (buf_push_str (inout err) "parse .mcp.json: root must be a JSON object")
+            (return false)))
+        (var srvs U32 (json_none_id))
+        (match (json_obj_get_str (read doc) root "mcpServers")
+          (None)
+          ((Some s)
+            (if (json_is_obj (read doc) s) (then (assign srvs s)))))
+        (if (eq32 srvs (json_none_id))
+          (then
+            (assign srvs (json_new_obj (inout doc)))
+            (let (w _r) (json_obj_set_str (inout doc) root "mcpServers" srvs))))
+        (var keep Bool false)
+        (var same Bool false)
+        (match (json_obj_get_str (read doc) srvs "fragua")
+          (None)
+          ((Some cur)
+            (if (notb force)
+              (then
+                (if (init_mcp_entry_matches (read doc) cur)
+                  (then (assign same true))
+                  (else (assign keep true)))))))
+        (if same
+          (then
+            (json_doc_free doc)
+            (buf_push_str (inout notes) "  unchanged  .mcp.json\n")
+            (return true)))
+        (if keep
+          (then
+            (json_doc_free doc)
+            (buf_push_str (inout notes) "  kept       .mcp.json (fragua entry edited locally; --force to refresh)\n")
+            (return true)))
+        (let (w ent) (init_make_fragua_entry (inout doc)))
+        (let (w _s) (json_obj_set_str (inout doc) srvs "fragua" ent))
+        (json_write_pretty (read doc) root 0 (inout out))
+        (json_doc_free doc)
+        (dbuf_push out '\n')
+        (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read out))))
+          (then
+            (buf_push_str (inout err) "cannot write .mcp.json")
+            (return false)))
+        (buf_push_str (inout notes) "  merged     .mcp.json (fragua server)\n")
+        (return true)))))
+
+(fn init_run (params (read dir (DynBuf U8)) (w force Bool) (inout out (DynBuf U8)) (inout err (DynBuf U8))) (ret Bool)
+  (body
+    (if (notb (init_mkdir_p (read dir)))
+      (then
+        (buf_push_str (inout err) "cannot create directory ")
+        (buf_push_buf (inout err) (read dir))
+        (return false)))
+    (if (notb (init_write_agents_md (read dir) force (inout out)))
+      (then
+        (buf_push_str (inout err) "cannot write AGENTS.md")
+        (return false)))
+    (if (notb (init_write_file (read dir) "CLAUDE.md" INIT_CLAUDE_MD force (inout out)))
+      (then
+        (buf_push_str (inout err) "cannot write CLAUDE.md")
+        (return false)))
+    (if (notb (init_write_file (read dir) ".claude/skills/fragua/SKILL.md" INIT_SKILL_MD force (inout out)))
+      (then
+        (buf_push_str (inout err) "cannot write .claude/skills/fragua/SKILL.md")
+        (return false)))
+    (if (notb (init_write_file (read dir) ".cursor/rules/fragua.mdc" INIT_CURSOR_MDC force (inout out)))
+      (then
+        (buf_push_str (inout err) "cannot write .cursor/rules/fragua.mdc")
+        (return false)))
+    (if (notb (init_write_mcp_json (read dir) force (inout out) (inout err))) (then (return false)))
+    (buf_push_str (inout out) "\nFragua onboarding written to ")
+    (buf_push_buf (inout out) (read dir))
+    (buf_push_str (inout out) "\nClaude Code: run `claude` here — the skill and the MCP server are picked up automatically.\n")
+    (buf_push_str (inout out) "Cursor: the rule in .cursor/rules/fragua.mdc applies to .fragua files.\n")
+    (return true)))
+
+(fn cli_init (params (w argc U32)) (ret U32)
+  (body
+    (let (1 dir) (dbuf_new U8 128))
+    (let (1 tok) (dbuf_new U8 64))
+    (let (1 out) (dbuf_new U8 1024))
+    (let (1 err) (dbuf_new U8 256))
+    (defer (dbuf_free err) (dbuf_free out) (dbuf_free tok) (dbuf_free dir))
+    (var force Bool false)
+    (var bad Bool false)
+    (for (k 2..argc)
+      (dbuf_clear tok)
+      (let (w _a) (cli_arg_push k (inout tok)))
+      (if (orb (buf_eq_str (read tok) "--force") (buf_eq_str (read tok) "-f"))
+        (then (assign force true))
+        (else
+          (if (buf_starts_with_str (read tok) "-")
+            (then
+              (stderr_write_str "error: unknown flag ")
+              (stderr_write_buf (read tok))
+              (stderr_writeln_str " — usage: fragua init [dir] [--force]")
+              (assign bad true)
+              (break))
+            (else
+              (if (eq32 (dbuf_len dir) 0)
+                (then (buf_push_buf (inout dir) (read tok)))
+                (else
+                  (stderr_write_str "error: unexpected argument ")
+                  (stderr_write_buf (read tok))
+                  (stderr_writeln_str " — usage: fragua init [dir] [--force]")
+                  (assign bad true)
+                  (break))))))))
+    (if bad (then (return 1)))
+    (if (eq32 (dbuf_len dir) 0) (then (buf_push_str (inout dir) ".")))
+    (if (init_run (read dir) force (inout out) (inout err))
+      (then
+        (stdout_write_buf (read out))
+        (return 0)))
+    (stderr_write_str "fragua: ")
+    (stderr_writeln_buf (read err))
+    (return 1)))

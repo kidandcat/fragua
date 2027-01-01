@@ -2,7 +2,7 @@
 
 **Fragua** is an AI-native PCB design engine, CLI, and MCP server written in [Kernite](https://github.com/kidandcat/kernite). It compiles to strict ISO C99 with zero garbage collection, zero reference counting, and zero third-party runtime dependencies.
 
-An AI coding agent drives schematic capture, multilayer stackup configuration, placement, 45° autorouting, copper pours, stitching vias, DRC/ERC verification, impedance checks, and manufacturing export through a deterministic DSL or MCP JSON-RPC 2.0 tools. There is no graphical interface: you look at the board through PNG and SVG renders drawn from the same copper that goes into the Gerbers.
+An AI coding agent drives schematic capture, real part import (LCSC/EasyEDA and KiCad), multilayer stackup configuration, auto-placement, 45° and fine-pitch autorouting, copper pours, stitching vias, DRC/ERC verification, impedance checks, and manufacturing export (Gerber, Excellon, DXF, IPC-D-356A, KiCad 9) through a deterministic DSL, CLI, or MCP JSON-RPC 2.0 stdio server. There is no graphical interface: you inspect the board through 2D PNG/SVG, schematic, and 3D renders drawn from the same geometry that goes into the Gerbers.
 
 ![Top side of the 4-layer esp32-lora-4l carrier board: parts, reference names, pads, tracks, vias and mounting holes](docs/img/esp32-lora-4l.png)
 
@@ -39,7 +39,15 @@ DRC errors and warnings are circled and numbered on the board, with their text b
 | --- | --- |
 | ![Copper of the 4-layer demo board, one colour per layer](docs/img/esp32-lora-4l-copper.png) | ![2-layer fecha-door-nfc-rev2 board, top side](docs/img/fecha-door-nfc.png) |
 
-The same drawings are available from the DSL (`render board.png view=copper`) and over MCP (`fragua_render` returns the image to the agent, `fragua_screenshot` returns SVG). There is no 3D view: the board model has no component heights.
+Schematic and 3D views are built in too:
+
+```sh
+fragua render board.fragua sch.svg view=schematic             # schematic SVG (or .png)
+fragua render board.fragua shot.png view=3d width=2000        # 3D PNG (KiCad .wrl / EasyEDA .obj + bodies)
+fragua render3d board.fragua -o shot.png --models kicad,easyeda --offline
+```
+
+Component heights can be stated explicitly (`height J1 8.5` or `height=` on `part`/`lib`) or estimated from the package name. `height list` and every 3D render report distinguish real (`given`) heights from estimated ones, and leave bare solder/test pads flat. The same drawings are available from the DSL (`render ...`) and over MCP (`fragua_render` returns the image, `fragua_screenshot` returns SVG).
 
 ---
 
@@ -59,7 +67,12 @@ The same drawings are available from the DSL (`render board.png view=copper`) an
 - **Fine-Pitch Negotiated Router**: `route grid=<mm> [passes=N]` routes on a 0.02-0.1 mm grid with rip-up and learned congestion, keeps hand-drawn copper, and respects per-net widths and per-layer keepouts. Made for boards only a few mm wide.
 - **Custom Parts & Rules from the DSL**: `part <REF> custom` + `pad …` define any land pattern; `rules clearance=… via=…` override single design rules; `keepout … layers=In1.Cu,B.Cu` limits a zone to some layers.
 - **Agent DSL & MCP JSON-RPC 2.0 Stdio Server**: 12 structured MCP tools (`fragua_script`, `fragua_help`, `fragua_status`, `fragua_state`, `fragua_drc`, `fragua_route`, `fragua_stitch`, `fragua_si`, `fragua_render`, `fragua_screenshot`, `fragua_pack`, `fragua_save`) plus full CLI script execution.
-- **Board Renders (`fragua render`)**: PNG and SVG of each side and of every copper layer, at any size, with DRC errors numbered in place and unjoined nets as dashed lines. Written in Kernite, no graphics library.
+- **Board, Schematic & 3D Renders (`fragua render` / `render3d`)**: PNG and SVG of each side, every copper layer, and the schematic, plus software 3D PNG renders using cached KiCad `.wrl` and EasyEDA `.obj` models (or plain bodies tracking real vs estimated heights). Written in Kernite, no graphics library.
+- **Shaped Boards & Cutouts**: Arbitrary polygon outlines (`outline-poly`) and interior milled openings (`cutout`, `clear-cutouts`) honoured by DRC, copper planes, stitching, both routers, Gerber `Edge_Cuts`, DXF, KiCad export, and 2D/3D renders.
+- **Real Part Import & Land Generator**: Import footprints, symbols, and metadata from LCSC/EasyEDA (`part C2040`), local KiCad libraries (`part kicad:Lib:Name sym=Lib:Sym`, `lib-import kicad`), and IPC-7351 land generators (`lib-gen`). Offline mode via `FRAGUA_OFFLINE=1`.
+- **Full Auto-Placement & Compaction**: `auto-place` (ePlace + annealing + decoupling, deterministic per `seed`), pending `sym`/`palette` seating, `edge-place`, overlap-aware `edge-plan`, `place-legal`, and rectangular board `compact`.
+- **KiCad 9 Export**: `pack board.kicad_pcb` (and included inside fab ZIPs) writes `.kicad_pcb`, `.kicad_dru`, and `.kicad_pro` with pre-filled zones and rule areas, cross-verified against `kicad-cli`.
+- **Onboarding & Benchmarking**: `fragua init [dir] [--force]` writes `AGENTS.md`, Claude Code skill, Cursor rule, and merges `.mcp.json`. `fragua bench [dir] [--seed] [--budget] [--json] [--md] [--strict]` runs place -> route -> DRC suites.
 
 ---
 
@@ -78,7 +91,14 @@ The same drawings are available from the DSL (`render board.png view=copper`) an
 | `src/script.kn` | Agent DSL parser and command dispatcher |
 | `src/mcp.kn` | MCP JSON-RPC 2.0 stdio server exposing 12 tools |
 | `src/render.kn` | PNG and SVG board renders: sides, copper layers, error marks, unjoined nets |
-| `src/main.kn` | Unified CLI (`help`, `demo`, `script`, `drc`, `si`, `route`, `pack`, `render`, `mcp`) |
+| `src/main.kn` | Unified CLI (`help [verb]`, `demo`, `script`, `drc`, `si`, `route`, `pack`, `render`, `render3d`, `init`, `bench`, `mcp`) |
+| `src/init.kn` | Agent onboarding writer (`fragua init`) |
+| `src/bench.kn` | Place -> route -> DRC benchmark runner (`fragua bench`) |
+| `src/render3d.kn` / `src/heights.kn` / `src/model3d.kn` | 3D PNG renderer, real vs estimated part heights, KiCad `.wrl` & EasyEDA `.obj` loader |
+| `src/easyeda.kn` / `src/kicad_in.kn` / `src/libgen.kn` | LCSC/EasyEDA import, KiCad footprint/symbol import, IPC land generator |
+| `src/kicad_out.kn` | KiCad 9 `.kicad_pcb` / `.kicad_dru` / `.kicad_pro` exporter |
+| `src/placer.kn` / `src/eplace.kn` | Full auto-placer, edge placement, legalizer, compaction |
+| `src/schematic.kn` | Schematic SVG/PNG renderer |
 
 ---
 
@@ -115,8 +135,17 @@ make cli
 # Export manufacturing ZIP (Gerbers, Excellon, DXF, IPC-356, BOM, CPL)
 ./build/fragua pack board-routed.fragua board-fab.zip
 
-# Draw every view of the board, with its errors marked
+# Draw every view of the board, the schematic, and a 3D product shot
 ./build/fragua render board-routed.fragua board.png view=all
+./build/fragua render board-routed.fragua sch.svg view=schematic
+./build/fragua render board-routed.fragua board-3d.png view=3d
+
+# Export KiCad 9 board file (cross-verified with kicad-cli)
+./build/fragua pack board-routed.fragua board.kicad_pcb
+
+# Write agent onboarding files or run the benchmark suite
+./build/fragua init .
+./build/fragua bench bench/boards --seed 42 --budget 60
 ```
 
 ### Agent DSL Example
@@ -171,7 +200,7 @@ Example MCP client configuration:
 
 ## Older Versions
 
-Fragua 1.x was written in Go and had a browser interface and an HTTP API. Its last code is in the [`legacy/1.x`](https://github.com/kidandcat/fragua/tree/legacy/1.x) branch. Fragua 2.0 shipped a macOS desktop application (`fragua-ui`); 3.0 removed it in favour of `fragua render`.
+Fragua 1.x was written in Go and had a browser interface and an HTTP API. Its last code is in the [`legacy/1.x`](https://github.com/kidandcat/fragua/tree/legacy/1.x) branch. Fragua 2.0 shipped a macOS desktop application (`fragua-ui`); 3.0 removed it in favour of `fragua render`. Fragua 3.1 completes parity with all non-UI 1.x features — see [`docs/parity-1x.md`](docs/parity-1x.md).
 
 ---
 

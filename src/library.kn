@@ -75,12 +75,20 @@
 
     (if (str_eq key "custom") (then (return fp_idx)))
 
-    (if (orb (str_eq key "r_0603") (orb (str_eq key "c_0603") (str_eq key "led_0603")))
+    (if (orb (str_eq key "r_0603") (str_eq key "c_0603"))
       (then
         (lib_add_pad (inout p) fp_idx "1" "1" -800000 0 900000 1000000 LAYER_FCU 0)
         (lib_add_pad (inout p) fp_idx "2" "2" 800000 0 900000 1000000 LAYER_FCU 0)
         (lib_add_sch_pin (inout p) sym_idx "1" "1" PIN_LEFT ROLE_PASSIVE)
         (lib_add_sch_pin (inout p) sym_idx "2" "2" PIN_RIGHT ROLE_PASSIVE)
+        (return fp_idx)))
+
+    (if (str_eq key "led_0603")
+      (then
+        (lib_add_pad (inout p) fp_idx "1" "A" -800000 0 900000 1000000 LAYER_FCU 0)
+        (lib_add_pad (inout p) fp_idx "2" "K" 800000 0 900000 1000000 LAYER_FCU 0)
+        (lib_add_sch_pin (inout p) sym_idx "1" "A" PIN_LEFT ROLE_PASSIVE)
+        (lib_add_sch_pin (inout p) sym_idx "2" "K" PIN_RIGHT ROLE_PASSIVE)
         (return fp_idx)))
 
     (if (orb (str_eq key "r_0805") (str_eq key "c_0805"))

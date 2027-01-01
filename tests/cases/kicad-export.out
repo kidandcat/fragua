@@ -18,7 +18,7 @@ ok pack: k.kicad_pcb (KiCad 9, 3 parts, 1 tracks, 0 vias, 2 zones)
 ok pack: k.kicad_pcb (KiCad 9, 3 parts, 1 tracks, 0 vias, 2 zones)
 ok pack: out/k.kicad_pcb (KiCad 9, 3 parts, 1 tracks, 0 vias, 2 zones)
 ok pack: out/board.dxf
-ok pack: k.zip (13148 bytes, 20 files, 0 ERC and 1 DRC errors with the limits of pcbway)
+ok pack: k.zip (13146 bytes, 20 files, 0 ERC and 1 DRC errors with the limits of pcbway)
 4
 2
 0

@@ -226,7 +226,7 @@
     ; 1. initialize
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "3.0.0" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "3.1.0" 0))) (then (return false)))
 
     ; 2. tools/list
     (dbuf_clear req)
@@ -244,7 +244,7 @@
     (dbuf_clear req)
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_route\",\"arguments\":{}}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "routed 2/2 nets" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "nets=2/2" 0))) (then (return false)))
 
     (dbuf_clear req)
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_si\",\"arguments\":{}}}")
@@ -266,6 +266,44 @@
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_render\",\"arguments\":{\"view\":\"nope\"}}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
     (if (opt_u32_is_some (buf_find_str (read resp) "iVBORw0KGgo" 0)) (then (return false)))
+
+    ; 5. resources/list & resources/read, fragua_help(verb), fragua_state(section), view=3d, view=schematic
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"resources/list\"}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua://help" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "fragua://state" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/read\",\"params\":{\"uri\":\"fragua://help\"}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "outline-poly" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/read\",\"params\":{\"uri\":\"fragua://state\"}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "mcp-board" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_help\",\"arguments\":{\"verb\":\"auto-place\"}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "seed=42" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_state\",\"arguments\":{\"section\":\"board\"}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "outline" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_screenshot\",\"arguments\":{\"view\":\"schematic\"}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "<svg" 0))) (then (return false)))
+
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_render\",\"arguments\":{\"view\":\"3d\",\"models\":\"none\",\"samples\":1,\"width\":240}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "\"mimeType\":\"image/png\"" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "plain with estimated height" 0))) (then (return false)))
     (return (eq32 (get p drc_errors) 0))))
 
 ; 7. Renders: every view of the demo board as PNG with the requested size, SVG, and bad options refused.
