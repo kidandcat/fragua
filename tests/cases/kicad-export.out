@@ -1,0 +1,41 @@
+ok outline: 30.00 x 20.00 mm
+ok fab-rules: jlcpcb-2l track=0.15 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.4 module_gap=1 mm
+ok class: power width=0.4 clearance=0.25
+ok rule-area: FINE
+ok part: R1 r_0603
+ok part: U1 soic8
+ok part: J1 custom
+ok pad
+ok pad
+ok net: GND (3 pins)
+ok net: VCC (3 pins)
+ok hole: H d=2.2
+ok trace: T0 on F.Cu (VCC)
+ok pour: GND on F.Cu
+ok pour: GND on B.Cu
+ok save: k.fragua
+ok pack: k.kicad_pcb (KiCad 9, 3 parts, 1 tracks, 0 vias, 2 zones)
+ok pack: k.kicad_pcb (KiCad 9, 3 parts, 1 tracks, 0 vias, 2 zones)
+ok pack: out/k.kicad_pcb (KiCad 9, 3 parts, 1 tracks, 0 vias, 2 zones)
+ok pack: out/board.dxf
+ok pack: k.zip (13148 bytes, 20 files, 0 ERC and 1 DRC errors with the limits of pcbway)
+4
+2
+0
+1
+(version 20241229)
+(rule "fragua_1_FINE clearance"
+  (condition "A.Type != 'Zone' && A.intersectsArea('fragua_1_FINE')")
+  (constraint clearance (min 0.15mm)))
+ 1 "filename": "k.kicad_pro"
+ 1 "netclass": "power"
+same file twice
+k.kicad_pcb
+k.kicad_pro
+k.kicad_dru
+Checked against the limits of: pcbway
+erc_errors=0 drc_errors=1
+  kept the .kicad_pro that was already there: delete it to get these rules
+mine
+error: the file name does not go with that fab=: k.zip
+error: bad pack option: fab=nofab

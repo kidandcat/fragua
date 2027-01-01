@@ -49,6 +49,7 @@
   (net_cls (DynBuf U32))
   (layer_plane (DynBuf U32)) ; 0 = routable, net+1 = plane of that net, BLOCKED = plane without net
   (stat (DynBuf U32)) ; [class][layer][cell] 0 free, net+1 only that net, BLOCKED nobody
+  (statm (DynBuf U32)) ; the same at the middle of the square above-right of each cell
   (statv (DynBuf U32))
   (occ (DynBuf U32)) ; [class][layer][cell] nets whose clearance halo covers the cell
   (occv (DynBuf U32))
@@ -72,11 +73,12 @@
 
 (fn fr_free (params (1 f FineGrid)) (ret Unit)
   (body
-    (unpack f (:classes c :net_cls nc :layer_plane lp :stat st :statv sv :occ oc :occv ov :hist hi :histv hv :mark mk :markv mv :seen se :done dn :gcost gc :parent pa :tree tr :segs sg :open op))
+    (unpack f (:classes c :net_cls nc :layer_plane lp :stat st :statm sm :statv sv :occ oc :occv ov :hist hi :histv hv :mark mk :markv mv :seen se :done dn :gcost gc :parent pa :tree tr :segs sg :open op))
     (dbuf_free c)
     (dbuf_free nc)
     (dbuf_free lp)
     (dbuf_free st)
+    (dbuf_free sm)
     (dbuf_free sv)
     (dbuf_free oc)
     (dbuf_free ov)
@@ -98,21 +100,22 @@
     (if (eq32 cur own) (then (return own)))
     (return FR_BLOCKED)))
 
-; Marks every cell closer than `rad_nm` to a rectangle (true rounded corners).
-(fn fr_mark_rect (params (inout m (DynBuf U32)) (w base U32) (w step I64) (w gw U32) (w gh U32) (w r RectNm) (w rad_nm I64) (w own U32)) (ret Unit)
+; Marks every cell closer than `rad_nm` to a rectangle (true rounded corners). With `half`
+; the points tested are the middles between cells, where the two diagonals cross.
+(fn fr_mark_rect (params (inout m (DynBuf U32)) (w base U32) (w half I64) (w step I64) (w gw U32) (w gh U32) (w r RectNm) (w rad_nm I64) (w own U32)) (ret Unit)
   (body
-    (var gx0 I64 (i64_max 0 (divi64 (subi64 (get r min_x) rad_nm) step)))
-    (var gy0 I64 (i64_max 0 (divi64 (subi64 (get r min_y) rad_nm) step)))
+    (var gx0 I64 (i64_max 0 (divi64 (subi64 (subi64 (get r min_x) rad_nm) half) step)))
+    (var gy0 I64 (i64_max 0 (divi64 (subi64 (subi64 (get r min_y) rad_nm) half) step)))
     (let (w gx1) (i64_min (subi64 (cast I64 gw) 1) (addi64 (divi64 (addi64 (get r max_x) rad_nm) step) 1)))
     (let (w gy1) (i64_min (subi64 (cast I64 gh) 1) (addi64 (divi64 (addi64 (get r max_y) rad_nm) step) 1)))
     (let (w r2) (muli64 rad_nm rad_nm))
     (var gy I64 gy0)
     (while (lei64 gy gy1)
-      (let (w y) (muli64 gy step))
+      (let (w y) (addi64 (muli64 gy step) half))
       (let (w dy) (i64_max 0 (i64_max (subi64 (get r min_y) y) (subi64 y (get r max_y)))))
       (var gx I64 gx0)
       (while (lei64 gx gx1)
-        (let (w x) (muli64 gx step))
+        (let (w x) (addi64 (muli64 gx step) half))
         (let (w dx) (i64_max 0 (i64_max (subi64 (get r min_x) x) (subi64 x (get r max_x)))))
         (if (lti64 (addi64 (muli64 dx dx) (muli64 dy dy)) r2)
           (then
@@ -122,10 +125,10 @@
       (assign gy (addi64 gy 1)))))
 
 ; Marks every cell closer than `rad_nm` to a segment.
-(fn fr_mark_seg (params (inout m (DynBuf U32)) (w base U32) (w step I64) (w gw U32) (w gh U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w rad_nm I64) (w own U32)) (ret Unit)
+(fn fr_mark_seg (params (inout m (DynBuf U32)) (w base U32) (w half I64) (w step I64) (w gw U32) (w gh U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w rad_nm I64) (w own U32)) (ret Unit)
   (body
-    (let (w gx0) (i64_max 0 (divi64 (subi64 (i64_min x1 x2) rad_nm) step)))
-    (let (w gy0) (i64_max 0 (divi64 (subi64 (i64_min y1 y2) rad_nm) step)))
+    (let (w gx0) (i64_max 0 (divi64 (subi64 (subi64 (i64_min x1 x2) rad_nm) half) step)))
+    (let (w gy0) (i64_max 0 (divi64 (subi64 (subi64 (i64_min y1 y2) rad_nm) half) step)))
     (let (w gx1) (i64_min (subi64 (cast I64 gw) 1) (addi64 (divi64 (addi64 (i64_max x1 x2) rad_nm) step) 1)))
     (let (w gy1) (i64_min (subi64 (cast I64 gh) 1) (addi64 (divi64 (addi64 (i64_max y1 y2) rad_nm) step) 1)))
     (let (w rmm) (nm_to_mm rad_nm))
@@ -133,13 +136,32 @@
     (while (lei64 gy gy1)
       (var gx I64 gx0)
       (while (lei64 gx gx1)
-        (let (w d) (dist_pt_seg_mm (nm_to_mm (muli64 gx step)) (nm_to_mm (muli64 gy step)) (nm_to_mm x1) (nm_to_mm y1) (nm_to_mm x2) (nm_to_mm y2)))
+        (let (w d) (dist_pt_seg_mm (nm_to_mm (addi64 (muli64 gx step) half)) (nm_to_mm (addi64 (muli64 gy step) half)) (nm_to_mm x1) (nm_to_mm y1) (nm_to_mm x2) (nm_to_mm y2)))
         (if (ltf64 d rmm)
           (then
             (let (w i) (add32 base (add32 (mul32 (cast U32 gy) gw) (cast U32 gx))))
             (dbuf_set m i (fr_merge (dbuf_get m i) own))))
         (assign gx (addi64 gx 1)))
       (assign gy (addi64 gy 1)))))
+
+; A static obstacle of class `k` on layer `l`, at the cells and at the middles of the diagonals.
+(fn fr_static_rect (params (inout f FineGrid) (w k U32) (w l U32) (w r RectNm) (w rad_nm I64) (w own U32)) (ret Unit)
+  (body
+    (let (w step) (get f step_nm))
+    (let (w base) (add32 (mul32 k (get f nodes)) (mul32 l (get f plane))))
+    (let (w gw) (get f gw))
+    (let (w gh) (get f gh))
+    (fr_mark_rect (inout (field f stat)) base 0 step gw gh r rad_nm own)
+    (fr_mark_rect (inout (field f statm)) base (divi64 step 2) step gw gh r rad_nm own)))
+
+(fn fr_static_seg (params (inout f FineGrid) (w k U32) (w l U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w rad_nm I64) (w own U32)) (ret Unit)
+  (body
+    (let (w step) (get f step_nm))
+    (let (w base) (add32 (mul32 k (get f nodes)) (mul32 l (get f plane))))
+    (let (w gw) (get f gw))
+    (let (w gh) (get f gh))
+    (fr_mark_seg (inout (field f stat)) base 0 step gw gh x1 y1 x2 y2 rad_nm own)
+    (fr_mark_seg (inout (field f statm)) base (divi64 step 2) step gw gh x1 y1 x2 y2 rad_nm own)))
 
 ; Distance (nm) from a point to the rounded board outline; negative = outside.
 (fn fr_edge_dist_nm (params (read p Project) (w x I64) (w y I64)) (ret I64)
@@ -219,6 +241,7 @@
         :net_cls net_cls
         :layer_plane lp
         :stat (fr_zeros big)
+        :statm (fr_zeros big)
         :statv (fr_zeros plane)
         :occ (fr_zeros big)
         :occv (fr_zeros plane)
@@ -288,7 +311,14 @@
           (if (lti64 d (addi64 edge (get fc hw_nm)))
             (then
               (for (l 0..nl)
-                (dbuf_set (field f stat) (add32 (mul32 k nodes) (add32 (mul32 l plane) cell)) FR_BLOCKED)))))))
+                (dbuf_set (field f stat) (add32 (mul32 k nodes) (add32 (mul32 l plane) cell)) FR_BLOCKED)))))
+        (let (w dm) (fr_edge_dist_nm (read p) (addi64 (muli64 (cast I64 gx) step) (divi64 step 2)) (addi64 (muli64 (cast I64 gy) step) (divi64 step 2))))
+        (for (k 0..ncls)
+          (let (w fc) (dbuf_get (field f classes) k))
+          (if (lti64 dm (addi64 edge (get fc hw_nm)))
+            (then
+              (for (l 0..nl)
+                (dbuf_set (field f statm) (add32 (mul32 k nodes) (add32 (mul32 l plane) cell)) FR_BLOCKED)))))))
 
     (let (w nko) (dbuf_len (field p keepouts)))
     (for (ki 0..nko)
@@ -296,22 +326,22 @@
       (if (get ko no_copper)
         (then
           (let (w r) (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))
-          (fr_mark_rect (inout (field f statv)) 0 step gw gh r (addi64 vr 1000) FR_BLOCKED)
+          (fr_mark_rect (inout (field f statv)) 0 0 step gw gh r (addi64 vr 1000) FR_BLOCKED)
           (for (k 0..ncls)
             (let (w fc) (dbuf_get (field f classes) k))
             (for (l 0..nl)
               (if (keepout_has_layer ko l)
-                (then (fr_mark_rect (inout (field f stat)) (add32 (mul32 k nodes) (mul32 l plane)) step gw gh r (addi64 (get fc hw_nm) 1000) FR_BLOCKED))))))))
+                (then (fr_static_rect (inout f) k l r (addi64 (get fc hw_nm) 1000) FR_BLOCKED))))))))
 
     (let (w nho) (dbuf_len (field p holes)))
     (for (hi 0..nho)
       (let (w h) (dbuf_get (field p holes) hi))
       (let (w hr) (addi64 (divi64 (get h diam_nm) 2) (get h keepout_nm)))
-      (fr_mark_seg (inout (field f statv)) 0 step gw gh (get h x_nm) (get h y_nm) (get h x_nm) (get h y_nm) (addi64 hr vr) FR_BLOCKED)
+      (fr_mark_seg (inout (field f statv)) 0 0 step gw gh (get h x_nm) (get h y_nm) (get h x_nm) (get h y_nm) (addi64 hr vr) FR_BLOCKED)
       (for (k 0..ncls)
         (let (w fc) (dbuf_get (field f classes) k))
         (for (l 0..nl)
-          (fr_mark_seg (inout (field f stat)) (add32 (mul32 k nodes) (mul32 l plane)) step gw gh (get h x_nm) (get h y_nm) (get h x_nm) (get h y_nm) (addi64 hr (get fc hw_nm)) FR_BLOCKED))))
+          (fr_static_seg (inout f) k l (get h x_nm) (get h y_nm) (get h x_nm) (get h y_nm) (addi64 hr (get fc hw_nm)) FR_BLOCKED))))
 
     (let (w npads) (dbuf_len (field p pads)))
     (for (i 0..npads)
@@ -328,18 +358,18 @@
           (if (pad_occupies_layer (read p) pd l)
             (then
               (let (w rad) (addi64 (fr_hw_near (read p) fc r l) (proj_rule_near (read p) (i64_max ocl (get fc cl_nm)) r l RULE_CLEARANCE)))
-              (fr_mark_rect (inout (field f stat)) (add32 (mul32 k nodes) (mul32 l plane)) step gw gh r rad own)))))
+              (fr_static_rect (inout f) k l r rad own)))))
       (let (w pvr) (divi64 (proj_rule_near (read p) (muli64 vr 2) r RULE_ANY_LAYER RULE_VIA_DIAM) 2))
-      (fr_mark_rect (inout (field f statv)) 0 step gw gh r (addi64 pvr (proj_rule_near (read p) ocl r RULE_ANY_LAYER RULE_CLEARANCE)) own)
+      (fr_mark_rect (inout (field f statv)) 0 0 step gw gh r (addi64 pvr (proj_rule_near (read p) ocl r RULE_ANY_LAYER RULE_CLEARANCE)) own)
       (if (gti64 (get pd drill_nm) 0)
         (then
           (let (w c) (pad_world_center fp pd))
           (let (w rad) (addi64 (divi64 (addi64 (get pd drill_nm) vdr) 2) hh))
-          (fr_mark_seg (inout (field f statv)) 0 step gw gh (get c x) (get c y) (get c x) (get c y) rad FR_BLOCKED))
+          (fr_mark_seg (inout (field f statv)) 0 0 step gw gh (get c x) (get c y) (get c x) (get c y) rad FR_BLOCKED))
         (else
           ; Small SMD pads: no via copper may touch the pad. Big ones (wire / thermal) accept vias.
           (if (lti64 (i64_min (get pd w_nm) (get pd h_nm)) 1200000)
-            (then (fr_mark_rect (inout (field f statv)) 0 step gw gh r pvr FR_BLOCKED))))))
+            (then (fr_mark_rect (inout (field f statv)) 0 0 step gw gh r pvr FR_BLOCKED))))))
 
     (let (w ntr) (dbuf_len (field p traces)))
     (for (i 0..ntr)
@@ -349,8 +379,8 @@
       (let (w box) (rect_of_seg (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm)))
       (for (k 0..ncls)
         (let (w fc) (dbuf_get (field f classes) k))
-        (fr_mark_seg (inout (field f stat)) (add32 (mul32 k nodes) (mul32 (get tr layer) plane)) step gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) (addi64 thw (addi64 (fr_hw_near (read p) fc box (get tr layer)) (proj_rule_near (read p) (proj_pair_clearance (read p) (get fc cl_nm) (get tr net) (StrSpan 0 0)) box (get tr layer) RULE_CLEARANCE))) own))
-      (fr_mark_seg (inout (field f statv)) 0 step gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) (addi64 thw (fr_via_air (read p) box (get tr net))) own))
+        (fr_static_seg (inout f) k (get tr layer) (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) (addi64 thw (addi64 (fr_hw_near (read p) fc box (get tr layer)) (proj_rule_near (read p) (proj_pair_clearance (read p) (get fc cl_nm) (get tr net) (StrSpan 0 0)) box (get tr layer) RULE_CLEARANCE))) own))
+      (fr_mark_seg (inout (field f statv)) 0 0 step gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) (addi64 thw (fr_via_air (read p) box (get tr net))) own))
 
     (let (w nvi) (dbuf_len (field p vias)))
     (for (i 0..nvi)
@@ -361,36 +391,44 @@
       (for (k 0..ncls)
         (let (w fc) (dbuf_get (field f classes) k))
         (for (l 0..nl)
-          (fr_mark_seg (inout (field f stat)) (add32 (mul32 k nodes) (mul32 l plane)) step gw gh (get v x_nm) (get v y_nm) (get v x_nm) (get v y_nm) (addi64 ovr (addi64 (fr_hw_near (read p) fc box l) (proj_rule_near (read p) (proj_pair_clearance (read p) (get fc cl_nm) (get v net) (StrSpan 0 0)) box l RULE_CLEARANCE))) own)))
-      (fr_mark_seg (inout (field f statv)) 0 step gw gh (get v x_nm) (get v y_nm) (get v x_nm) (get v y_nm) (addi64 ovr (fr_via_air (read p) box (get v net))) own)
-      (fr_mark_seg (inout (field f statv)) 0 step gw gh (get v x_nm) (get v y_nm) (get v x_nm) (get v y_nm) (addi64 (divi64 (addi64 (get v drill_nm) vdr) 2) hh) FR_BLOCKED))))
+          (fr_static_seg (inout f) k l (get v x_nm) (get v y_nm) (get v x_nm) (get v y_nm) (addi64 ovr (addi64 (fr_hw_near (read p) fc box l) (proj_rule_near (read p) (proj_pair_clearance (read p) (get fc cl_nm) (get v net) (StrSpan 0 0)) box l RULE_CLEARANCE))) own)))
+      (fr_mark_seg (inout (field f statv)) 0 0 step gw gh (get v x_nm) (get v y_nm) (get v x_nm) (get v y_nm) (addi64 ovr (fr_via_air (read p) box (get v net))) own)
+      (fr_mark_seg (inout (field f statv)) 0 0 step gw gh (get v x_nm) (get v y_nm) (get v x_nm) (get v y_nm) (addi64 (divi64 (addi64 (get v drill_nm) vdr) 2) hh) FR_BLOCKED))))
 
 ; Adds (add=true) or removes the clearance halo of a disc; every cell counts once per tick.
-(fn fr_stamp_disc (params (inout m (DynBuf U32)) (inout mark (DynBuf U32)) (w tick U32) (w base U32) (w step I64) (w gw U32) (w gh U32) (w cx U32) (w cy U32) (w rad_nm I64) (w add Bool)) (ret Unit)
+; The centre is in half steps: the nearest point of a diagonal step to a cell can be its middle.
+(fn fr_stamp_disc (params (inout m (DynBuf U32)) (inout mark (DynBuf U32)) (w tick U32) (w base U32) (w step I64) (w gw U32) (w gh U32) (w cx2 U32) (w cy2 U32) (w rad_nm I64) (w add Bool)) (ret Unit)
   (body
     (let (w rc) (addi64 (divi64 rad_nm step) 1))
-    (let (w r2) (muli64 (subi64 rad_nm 1500) (subi64 rad_nm 1500)))
-    (var dy I64 (subi64 0 rc))
-    (while (lei64 dy rc)
-      (let (w gy) (addi64 (cast I64 cy) dy))
-      (if (andb (gei64 gy 0) (lti64 gy (cast I64 gh)))
-        (then
-          (var dx I64 (subi64 0 rc))
-          (while (lei64 dx rc)
-            (let (w gx) (addi64 (cast I64 cx) dx))
-            (if (andb (gei64 gx 0) (lti64 gx (cast I64 gw)))
+    (let (w r2) (muli64 (subi64 rad_nm 400) (subi64 rad_nm 400)))
+    (let (w s2) (divi64 (muli64 step step) 4))
+    (let (w x0) (i64_max 0 (subi64 (divi64 (cast I64 cx2) 2) rc)))
+    (let (w x1) (i64_min (subi64 (cast I64 gw) 1) (addi64 (divi64 (addi64 (cast I64 cx2) 1) 2) rc)))
+    (let (w y1) (i64_min (subi64 (cast I64 gh) 1) (addi64 (divi64 (addi64 (cast I64 cy2) 1) 2) rc)))
+    (var gy I64 (i64_max 0 (subi64 (divi64 (cast I64 cy2) 2) rc)))
+    (while (lei64 gy y1)
+      (let (w dy) (subi64 (muli64 gy 2) (cast I64 cy2)))
+      (var gx I64 x0)
+      (while (lei64 gx x1)
+        (let (w dx) (subi64 (muli64 gx 2) (cast I64 cx2)))
+        (if (lti64 (muli64 s2 (addi64 (muli64 dx dx) (muli64 dy dy))) r2)
+          (then
+            (let (w i) (add32 base (add32 (mul32 (cast U32 gy) gw) (cast U32 gx))))
+            (if (ne32 (dbuf_get mark i) tick)
               (then
-                (if (lti64 (muli64 (muli64 step step) (addi64 (muli64 dx dx) (muli64 dy dy))) r2)
-                  (then
-                    (let (w i) (add32 base (add32 (mul32 (cast U32 gy) gw) (cast U32 gx))))
-                    (if (ne32 (dbuf_get mark i) tick)
-                      (then
-                        (dbuf_set mark i tick)
-                        (if add
-                          (then (dbuf_set m i (add32 (dbuf_get m i) 1)))
-                          (else (dbuf_set m i (sub32 (dbuf_get m i) 1))))))))))
-            (assign dx (addi64 dx 1)))))
-      (assign dy (addi64 dy 1)))))
+                (dbuf_set mark i tick)
+                (if add
+                  (then (dbuf_set m i (add32 (dbuf_get m i) 1)))
+                  (else (dbuf_set m i (sub32 (dbuf_get m i) 1))))))))
+        (assign gx (addi64 gx 1)))
+      (assign gy (addi64 gy 1)))))
+
+; Point `q` of a step in half steps: 0 the middle, 1 the start, 2 the end.
+(fn fr_part (params (w a U32) (w b U32) (w q U32)) (ret U32)
+  (body
+    (if (eq32 q 1) (then (return (mul32 a 2))))
+    (if (eq32 q 2) (then (return (mul32 b 2))))
+    (return (add32 a b))))
 
 (fn fr_stamp_net (params (read p Project) (inout f FineGrid) (w net U32) (w add Bool)) (ret Unit)
   (body
@@ -422,26 +460,26 @@
             (let (w fc) (dbuf_get (field f classes) k))
             (for (l 0..nl)
               (let (w rad) (addi64 svr (addi64 (fr_hw_near (read p) fc here l) (proj_rule_near (read p) (i64_max mcl (get fc cl_nm)) here l RULE_CLEARANCE))))
-              (fr_stamp_disc (inout (field f occ)) (inout (field f mark)) tick (add32 (mul32 k nodes) (mul32 l plane)) step gw gh cx cy rad add)))
+              (fr_stamp_disc (inout (field f occ)) (inout (field f mark)) tick (add32 (mul32 k nodes) (mul32 l plane)) step gw gh (mul32 cx 2) (mul32 cy 2) rad add)))
           (let (w ovr) (divi64 (proj_rule_near (read p) (muli64 vr 2) here RULE_ANY_LAYER RULE_VIA_DIAM) 2))
           (let (w rv) (i64_max (addi64 (addi64 svr ovr) (proj_rule_near (read p) mcl here RULE_ANY_LAYER RULE_CLEARANCE)) (addi64 (proj_via_drill_max (read p)) (get rules min_hole_to_hole_nm))))
-          (fr_stamp_disc (inout (field f occv)) (inout (field f markv)) tick 0 step gw gh cx cy rv add))
+          (fr_stamp_disc (inout (field f occv)) (inout (field f markv)) tick 0 step gw gh (mul32 cx 2) (mul32 cy 2) rv add))
         (else
           (let (w l) (div32 (get s b) plane))
           (let (w acell) (mod32 (get s a) plane))
           (let (w ax) (mod32 acell gw))
           (let (w ay) (div32 acell gw))
+          ; Both ends, and the middle when the step is diagonal
+          (let (w qa) (if_u32 (andb (ne32 ax cx) (ne32 ay cy)) 0 1))
           (let (w shw) (fr_hw_step (read p) (get me hw_nm) step gw acell cell l))
           (for (k 0..ncls)
             (let (w fc) (dbuf_get (field f classes) k))
             (let (w rad) (addi64 shw (addi64 (fr_hw_near (read p) fc here l) (proj_rule_near (read p) (i64_max mcl (get fc cl_nm)) here l RULE_CLEARANCE))))
             (let (w base) (add32 (mul32 k nodes) (mul32 l plane)))
-            (fr_stamp_disc (inout (field f occ)) (inout (field f mark)) tick base step gw gh ax ay rad add)
-            (fr_stamp_disc (inout (field f occ)) (inout (field f mark)) tick base step gw gh cx cy rad add))
+            (for (q qa..3) (fr_stamp_disc (inout (field f occ)) (inout (field f mark)) tick base step gw gh (fr_part ax cx q) (fr_part ay cy q) rad add)))
           (let (w ovr) (divi64 (proj_rule_near (read p) (muli64 vr 2) here RULE_ANY_LAYER RULE_VIA_DIAM) 2))
           (let (w rv) (addi64 shw (addi64 ovr (proj_rule_near (read p) mcl here RULE_ANY_LAYER RULE_CLEARANCE))))
-          (fr_stamp_disc (inout (field f occv)) (inout (field f markv)) tick 0 step gw gh ax ay rv add)
-          (fr_stamp_disc (inout (field f occv)) (inout (field f markv)) tick 0 step gw gh cx cy rv add))))))
+          (for (q qa..3) (fr_stamp_disc (inout (field f occv)) (inout (field f markv)) tick 0 step gw gh (fr_part ax cx q) (fr_part ay cy q) rv add)))))))
 
 (fn fr_drop_net_segs (params (inout f FineGrid) (w net U32)) (ret Unit)
   (body
@@ -625,7 +663,13 @@
         (let (w st) (dbuf_get (field f stat) (add32 kbase v)))
         (if (andb (ne32 st 0) (ne32 st me)) (then (continue)))
         (var base U32 100)
-        (if (andb (nei32 dx 0) (nei32 dy 0)) (then (assign base 141)))
+        (if (andb (nei32 dx 0) (nei32 dy 0))
+          (then
+            (assign base 141)
+            (let (w mx) (if_u32 (lti32 dx 0) (cast U32 nx) ux))
+            (let (w my) (if_u32 (lti32 dy 0) (cast U32 ny) uy))
+            (let (w sm) (dbuf_get (field f statm) (add32 kbase (add32 (mul32 ul plane) (add32 (mul32 my gw) mx)))))
+            (if (andb (ne32 sm 0) (ne32 sm me)) (then (continue)))))
         (var c U32 (fr_cong_cost base (dbuf_get (field f hist) v) (dbuf_get (field f occ) (add32 kbase v)) pf10))
         (let (w dot) (addi32 (muli32 pdx dx) (muli32 pdy dy)))
         (if (andb (orb (nei32 pdx 0) (nei32 pdy 0)) (orb (nei32 pdx dx) (nei32 pdy dy)))

@@ -317,3 +317,9 @@
       (if (andb same (eq32 (sub32 j i) (get k len))) (then (return (str_get keys (add32 j 1)))))
       (assign i (add32 j 3)))
     (return '!')))
+
+(fn opt_span_some (params (w o (Opt StrSpan))) (ret Bool)
+  (body
+    (match o
+      (None (return false))
+      ((Some _) (return true)))))

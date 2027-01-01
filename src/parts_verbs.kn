@@ -16,11 +16,12 @@
 
 (const DEG_BAD I32 100000)
 
-; Whole degrees of an angle token written as a number; DEG_BAD if it has decimals.
+; Degrees of an angle token; DEG_BAD unless it is a multiple of 90: pads are rectangles along
+; the axes, so a part cannot stand at any other angle.
 (fn deg_of (params (w nm I64)) (ret I32)
   (body
     (let (w d) (divi64 nm NM_PER_MM))
-    (if (nei64 (muli64 d NM_PER_MM) nm) (then (return DEG_BAD)))
+    (if (orb (nei64 (muli64 d NM_PER_MM) nm) (nei64 (modi64 d 90) 0)) (then (return DEG_BAD)))
     (return (norm_rot_deg (cast I32 d)))))
 
 (fn kv_deg (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w def_v I32)) (ret I32)
@@ -108,7 +109,7 @@
     (let (w kt) (pos_tok (read line) (read toks) 1))
     (if (orb (ne32 (tok_sym (read p) (read line) rt) FRAGUA_NONE) (ne32 (tok_fp (read p) (read line) rt) FRAGUA_NONE)) (then (return (err_tok (read line) (read toks) "reference already in use" rt (inout out)))))
     (let (w rot) (kv_deg (read line) (read toks) 0))
-    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is a multiple of 90 degrees" (inout out)))))
     (let (w face) (kv_face (read p) (read line) (read toks) LAYER_FCU))
     (if (eq32 face FRAGUA_NONE) (then (return (err_str (read line) (read toks) "side is top or bottom" (inout out)))))
     (let (w kv) (kv_get (read line) (read toks) "kind"))
@@ -341,7 +342,7 @@
   (body
     (if (notb (args_ok (read line) (read toks) "s" "value:s rot:n edge:s elevated:b module:b desc:s description:s lcsc:s mpn:s manufacturer:s mfr:s model:s kind:s height:n body:s" "lib KEY [value=] [rot=] [edge=left|right|top|bottom] [elevated=] [module=] [kind=] [height=] [body=WxH] [desc=]   then, indented: pad NUMBER X Y W H [name=] [drill=]" (inout out))) (then (return false)))
     (let (w rot) (kv_deg (read line) (read toks) 0))
-    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is a multiple of 90 degrees" (inout out)))))
     (var kind U32 SYM_IC)
     (let (w kv) (kv_get (read line) (read toks) "kind"))
     (if (ne32 (get kv off) FRAGUA_NONE)
@@ -491,7 +492,7 @@
         (if (gt32 (get value len) 0) (then (assign s2 (setf s2 value value))))
         (dbuf_set (field p symbols) si s2)))
     (let (w rot) (kv_deg (read line) (read toks) 0))
-    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is a multiple of 90 degrees" (inout out)))))
     (ok_begin (read line) (read toks) (inout out))
     (buf_push_span (inout out) (read line) rt)
     (buf_push_str (inout out) " from ")
@@ -518,7 +519,7 @@
     (let (w rt) (pos_tok (read line) (read toks) 0))
     (var rot I32 (kv_deg (read line) (read toks) -1))
     (if (gt32 (pos_count (read line) (read toks)) 3) (then (assign rot (deg_of (pos_mm (read line) (read toks) 3)))))
-    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is a multiple of 90 degrees" (inout out)))))
     (let (w face) (kv_face (read p) (read line) (read toks) 9999))
     (if (eq32 face FRAGUA_NONE) (then (return (err_str (read line) (read toks) "side is top or bottom" (inout out)))))
     (let (w fi) (fp_or_seat (inout p) (read line) rt))
@@ -554,7 +555,7 @@
     (if (eq32 fi FRAGUA_NONE) (then (return (err_tok (read line) (read toks) "not on the board:" (pos_tok (read line) (read toks) 0) (inout out)))))
     (var rot I32 (kv_deg (read line) (read toks) -1))
     (if (gt32 (pos_count (read line) (read toks)) 3) (then (assign rot (deg_of (pos_mm (read line) (read toks) 3)))))
-    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is a multiple of 90 degrees" (inout out)))))
     (var f Footprint (setf (setf (dbuf_get (field p footprints) fi) x_nm (pos_mm (read line) (read toks) 1)) y_nm (pos_mm (read line) (read toks) 2)))
     (if (gei32 rot 0) (then (assign f (setf f rot_deg rot))))
     (dbuf_set (field p footprints) fi f)
@@ -567,7 +568,7 @@
     (let (w fi) (tok_fp (read p) (read line) (pos_tok (read line) (read toks) 0)))
     (if (eq32 fi FRAGUA_NONE) (then (return (err_tok (read line) (read toks) "not on the board:" (pos_tok (read line) (read toks) 0) (inout out)))))
     (let (w rot) (deg_of (pos_mm (read line) (read toks) 1)))
-    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is a multiple of 90 degrees" (inout out)))))
     (dbuf_set (field p footprints) fi (setf (dbuf_get (field p footprints) fi) rot_deg rot))
     (fp_say_at (read p) fi (read line) (read toks) (inout out))
     (return true)

@@ -1069,8 +1069,8 @@
       (if (eq8 ch '.') (then (dbuf_push out '_')) (else (dbuf_push out ch))))
     (buf_push_str (inout out) ".gbr")))
 
-; Builds the complete multilayer fab-ready ZIP archive in memory.
-(fn fab_build_zip (params (read p Project)) (ret (DynBuf U8))
+; The archive with everything the fab makes the board from; `pack_build_zip` finishes it.
+(fn fab_zip_start (params (read p Project)) (ret ZipWriter)
   (body
     (let (1 zw) (zip_writer_new))
     (let (1 fname) (dbuf_new U8 64))
@@ -1132,7 +1132,7 @@
     (fab_write_excellon (read p) false (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
 
-    ; BOM, CPL, Netlist, IPC-D-356, Mechanical DXF, README
+    ; BOM, CPL, Netlist, IPC-D-356, Mechanical DXF
     (fab_zip_entry_name (read p) "-bom.csv" (inout fname))
     (dbuf_clear content)
     (fab_write_bom_csv (read p) (inout content))
@@ -1157,11 +1157,4 @@
     (dbuf_clear content)
     (fab_write_dxf (read p) (inout content))
     (zip_writer_add (inout zw) (read fname) (read content))
-
-    (dbuf_clear fname)
-    (buf_push_str (inout fname) "README.txt")
-    (dbuf_clear content)
-    (fab_write_readme (read p) (inout content))
-    (zip_writer_add (inout zw) (read fname) (read content))
-
-    (return (zip_writer_finish zw))))
+    (return zw)))

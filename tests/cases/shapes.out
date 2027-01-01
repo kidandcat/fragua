@@ -17,7 +17,7 @@ ok drc: drc: 4 errors, 0 warnings | erc: 0 errors, 2 warnings
   ERROR edge_clearance @30.80,19.90: Pad too close to board edge: R1.2
   ERROR edge_clearance net=GND @10.00,10.00: Trace violates edge clearance on GND
   ERROR unconnected_pad net=GND @29.20,10.00: Unrouted / split net GND at R2.1
-ok pack: b.zip (4581 bytes, 17 fab files)
+ok pack: b.zip (9434 bytes, 19 files, 0 ERC and 4 DRC errors)
 ok save: b.fragua
 error outline-poly: vertices cannot be negative: the board starts at 0,0
   at line 18: outline-poly -5 0 10 0 10 10

@@ -539,13 +539,16 @@
 ; Copper runs of pour `pour_idx`, ordered by row. Appends one union-find node per run to
 ; `uf` and joins runs of the same island. first[row]..first[row+1] are the runs of a row.
 (fn pour_build_runs (params (read p Project) (w pour_idx U32) (inout uf (DynBuf U32)) (inout runs (DynBuf PourSpan)) (inout first (DynBuf U32))) (ret Unit)
+  (body (pour_build_runs_w (read p) pour_idx (pour_erosion_mm (read p)) (inout uf) (inout runs) (inout first))))
+
+; The same with the copper shrunk by `hw` mm on every side; 0 = as it is made.
+(fn pour_build_runs_w (params (read p Project) (w pour_idx U32) (w hw F64) (inout uf (DynBuf U32)) (inout runs (DynBuf PourSpan)) (inout first (DynBuf U32))) (ret Unit)
   (body
     (let (w po) (dbuf_get (field p pours) pour_idx))
     (let (w layer) (get po layer))
     (let (w pnet) (get po net))
     (let (w rules) (get p rules))
     (let (w cl) (get rules min_clearance_nm))
-    (let (w hw) (pour_erosion_mm (read p)))
     (let (w gap) (i64_max (get po gap_nm) 200000))
     (let (w ow) (nm_to_mm (get p outline_w_nm)))
     (let (w oh) (nm_to_mm (get p outline_h_nm)))
@@ -991,6 +994,9 @@
       (if (andb (keepout_has_layer ko l) (pad_occupies_layer (read p) pd l)) (then (return true))))
     (return false)))
 
+; Rounding of coordinates, not slack: half a micron, as KiCad allows.
+(const DRC_TOL_MM F64 0.0005)
+
 ; ---- Full deterministic DRC + ERC run ---------------------------------------
 
 (fn drc_run_all (params (inout p Project)) (ret U32)
@@ -1025,9 +1031,15 @@
     (let (w nko) (dbuf_len (field p keepouts)))
     (let (w npo) (dbuf_len (field p pours)))
 
-    ; 1. Component body overlap (same side)
+    ; 1. Component body overlap (same side), and angles whose pads cannot be drawn
     (for (i 0..nfp)
       (let (w fa) (dbuf_get (field p footprints) i))
+      (if (nei32 (modi32 (get fa rot_deg) 90) 0)
+        (then
+          (dbuf_clear msg)
+          (proj_span_push (read p) (get fa ref) (inout msg))
+          (buf_push_str (inout msg) " is turned an angle that is not a multiple of 90 degrees: its pads are not where they are drawn")
+          (drc_add_item (inout p) DRC_ROTATION SEV_ERROR (StrSpan 0 0) (read msg) (get fa x_nm) (get fa y_nm))))
       (let (w ra) (fp_world_body_rect fa))
       (for (j (add32 i 1) nfp)
         (let (w fb) (dbuf_get (field p footprints) j))
@@ -1100,12 +1112,12 @@
                 (let (w fb) (dbuf_get (field p footprints) (get pb fp_idx)))
                 (let (w rb) (pad_world_rect fb pb))
                 (let (w d) (dist_pad_pad_mm fa pa fb pb))
-                (if (gef64 d (subf64 max_cl_mm 0.002)) (then (continue)))
+                (if (gef64 d (subf64 max_cl_mm DRC_TOL_MM)) (then (continue)))
                 (let (w site) (rect_gap_mid ra rb))
                 (var need I64 (proj_rule_at (read p) base_cl (get site x) (get site y) (pad_common_layer (read p) pa pb) RULE_CLEARANCE))
                 ; Pads of one part: an area may relax them, never ask for more than they have
                 (if (eq32 (get pa fp_idx) (get pb fp_idx)) (then (assign need (i64_min need base_cl))))
-                (if (ltf64 d (subf64 (nm_to_mm need) 0.002))
+                (if (ltf64 d (subf64 (nm_to_mm need) DRC_TOL_MM))
                   (then
                     (dbuf_clear msg)
                     (buf_push_str (inout msg) "Pad clearance violation: ")
@@ -1168,10 +1180,10 @@
           (then
             (let (w d) (dist_seg_seg_mm ax1 ay1 ax2 ay2 (nm_to_mm (get tb x1_nm)) (nm_to_mm (get tb y1_nm)) (nm_to_mm (get tb x2_nm)) (nm_to_mm (get tb y2_nm))))
             (let (w air) (subf64 d (divf64 (addf64 wa (nm_to_mm (get tb width_nm))) 2.0)))
-            (if (gef64 air (subf64 max_cl_mm 0.002)) (then (continue)))
+            (if (gef64 air (subf64 max_cl_mm DRC_TOL_MM)) (then (continue)))
             (let (w site) (seg_gap_mid ta tb))
             (let (w need) (nm_to_mm (proj_clearance_at (read p) (get site x) (get site y) (get ta layer) (get ta net) (get tb net))))
-            (if (ltf64 air (subf64 need 0.002))
+            (if (ltf64 air (subf64 need DRC_TOL_MM))
               (then
                 (dbuf_clear msg)
                 (if (lef64 air 0.0)
@@ -1193,10 +1205,10 @@
                 (let (w r) (pad_world_rect fp pd))
                 (let (w d) (dist_seg_pad_mm ax1 ay1 ax2 ay2 fp pd))
                 (let (w air) (subf64 d (divf64 wa 2.0)))
-                (if (gef64 air (subf64 max_cl_mm 0.002)) (then (continue)))
+                (if (gef64 air (subf64 max_cl_mm DRC_TOL_MM)) (then (continue)))
                 (let (w site) (seg_rect_mid ta r))
                 (let (w need) (nm_to_mm (proj_clearance_at (read p) (get site x) (get site y) (get ta layer) (get ta net) (get pd net))))
-                (if (ltf64 air (subf64 need 0.002))
+                (if (ltf64 air (subf64 need DRC_TOL_MM))
                   (then
                     (let (w pc) (pad_world_center fp pd))
                     (dbuf_clear msg)
@@ -1259,10 +1271,10 @@
             (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
             (let (w r) (pad_world_rect fp pd))
             (let (w air) (subf64 (dist_seg_pad_mm vx vy vx vy fp pd) vr))
-            (if (gef64 air (subf64 max_cl_mm 0.002)) (then (continue)))
+            (if (gef64 air (subf64 max_cl_mm DRC_TOL_MM)) (then (continue)))
             (let (w site) (rect_gap_mid r (rect_of_dot (get v x_nm) (get v y_nm))))
             (let (w need) (nm_to_mm (proj_clearance_at (read p) (get site x) (get site y) RULE_ANY_LAYER (get v net) (get pd net))))
-            (if (ltf64 air (subf64 need 0.002))
+            (if (ltf64 air (subf64 need DRC_TOL_MM))
               (then
                 (dbuf_clear msg)
                 (buf_push_str (inout msg) "Via-pad clearance on ")
@@ -1275,10 +1287,10 @@
           (then
             (let (w d) (dist_pt_seg_mm vx vy (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
             (let (w air) (subf64 d (addf64 vr (divf64 (nm_to_mm (get tr width_nm)) 2.0))))
-            (if (gef64 air (subf64 max_cl_mm 0.002)) (then (continue)))
+            (if (gef64 air (subf64 max_cl_mm DRC_TOL_MM)) (then (continue)))
             (let (w site) (seg_rect_mid tr (rect_of_dot (get v x_nm) (get v y_nm))))
             (let (w need) (nm_to_mm (proj_clearance_at (read p) (get site x) (get site y) (get tr layer) (get v net) (get tr net))))
-            (if (ltf64 air (subf64 need 0.002))
+            (if (ltf64 air (subf64 need DRC_TOL_MM))
               (then
                 (dbuf_clear msg)
                 (buf_push_str (inout msg) "Via-trace clearance: ")
@@ -1295,7 +1307,7 @@
           (then
             (let (w air) (subf64 d (addf64 vr (divf64 (nm_to_mm (get v2 diam_nm)) 2.0))))
             (let (w need) (nm_to_mm (proj_clearance_at (read p) (divi64 (addi64 (get v x_nm) (get v2 x_nm)) 2) (divi64 (addi64 (get v y_nm) (get v2 y_nm)) 2) RULE_ANY_LAYER (get v net) (get v2 net))))
-            (if (ltf64 air (subf64 need 0.002))
+            (if (ltf64 air (subf64 need DRC_TOL_MM))
               (then
                 (dbuf_clear msg)
                 (buf_push_str (inout msg) "Via-via clearance: ")
@@ -1304,7 +1316,7 @@
                 (proj_span_push (read p) (get v2 net) (inout msg))
                 (drc_add_item (inout p) DRC_VIA_TRACE SEV_ERROR (get v net) (read msg) (get v x_nm) (get v y_nm))))))
         (let (w wall) (subf64 d (addf64 vdr_r (divf64 (nm_to_mm (get v2 drill_nm)) 2.0))))
-        (if (ltf64 wall (subf64 min_hh_mm 0.002))
+        (if (ltf64 wall (subf64 min_hh_mm DRC_TOL_MM))
           (then
             (dbuf_clear msg)
             (buf_push_str (inout msg) "Via hole-to-hole spacing below min on ")
@@ -1320,7 +1332,7 @@
       (for (i 0..ntr)
         (let (w tr) (dbuf_get (field p traces) i))
         (let (w d) (dist_pt_seg_mm hx hy (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
-        (if (ltf64 (subf64 d (divf64 (nm_to_mm (get tr width_nm)) 2.0)) (subf64 hrad 0.002))
+        (if (ltf64 (subf64 d (divf64 (nm_to_mm (get tr width_nm)) 2.0)) (subf64 hrad DRC_TOL_MM))
           (then
             (dbuf_clear msg)
             (buf_push_str (inout msg) "Trace intrudes NPTH keepout ")
@@ -1329,7 +1341,7 @@
       (for (i 0..nvi)
         (let (w v) (dbuf_get (field p vias) i))
         (let (w d) (dist_pt_pt_mm hx hy (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm))))
-        (if (ltf64 (subf64 d (divf64 (nm_to_mm (get v diam_nm)) 2.0)) (subf64 hrad 0.002))
+        (if (ltf64 (subf64 d (divf64 (nm_to_mm (get v diam_nm)) 2.0)) (subf64 hrad DRC_TOL_MM))
           (then
             (dbuf_clear msg)
             (buf_push_str (inout msg) "Via intrudes NPTH keepout ")

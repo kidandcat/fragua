@@ -26,7 +26,7 @@ ok list-lib: 22 entries
   C1525  src=lcsc pads=2 pins=2 lcsc=C1525 mpn=CL05B104KO5NNNC jlc=Basic Part datasheet=https://item.szlcsc.com/15869.html  CL05B104KO5NNNC 100nF (104) ±10% 16V C0402
   C25804  src=lcsc pads=2 pins=2 lcsc=C25804 mpn=0603WAF1002T5E jlc=Basic Part datasheet=https://www.mouser.in/datasheet/2/447/PYu_RT_1_to_0_01_RoHS_L_11-1669912.pdf  0603WAF1002T5E 10KΩ (1002) ±1% R0603
   C165948  src=lcsc pads=18 pins=16 lcsc=C165948 mpn=TYPE-C-31-M-12 jlc=Extended Part datasheet=https://item.szlcsc.com/datasheet/TYPE-C-31-M-12/177331.html?spm=sc.gbn.xds.a___sc.gbn.hd.ss&lcsc_vid=RgMNUVYEQARbV1xTElVcVwIAFFBXVwBfEQdfX1UCRAcxVlNTQFBcUlFXT1hYVTsOAxUeFF5JWA0NAgAHWQIASA%3D%3D  TYPE-C-31-M-12 USB-C_SMD-TYPE-C-31-M-12_1
-ok pack: b.zip (9092 bytes, 17 fab files)
+ok pack: b.zip (21234 bytes, 19 files, 0 ERC and 0 DRC errors)
 ok save: b.fragua
 G90
 T1

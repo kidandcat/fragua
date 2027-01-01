@@ -10,6 +10,7 @@
 (import "../src/router.kn")
 (import "../src/si.kn")
 (import "../src/fab.kn")
+(import "../src/pack.kn")
 (import "../src/script.kn")
 (import "../src/mcp.kn")
 (import "../src/render.kn")
@@ -185,8 +186,8 @@
     (if (notb (opt_u32_is_some (buf_find_str (read bom) "C5365008" 0))) (then (return false)))
     (if (notb (buf_starts_with_str (read cpl) "Designator,Val,Package,Mid X,Mid Y,Rotation,Layer")) (then (return false)))
 
-    ; Build PKZIP archive and check local header + EOCD signatures (19 files on 4L)
-    (let (1 zbuf) (fab_build_zip (read p)))
+    ; Build PKZIP archive and check local header + EOCD signatures (21 files on 4L)
+    (let (1 zbuf) (pack_build_zip (read p) (pack_opts_default)))
     (defer (dbuf_free zbuf))
     (let (w zlen) (dbuf_len zbuf))
     (if (lt32 zlen 1000) (then (return false)))
@@ -197,7 +198,7 @@
     (if (notb (andb (andb (eq8 (dbuf_get zbuf eocd) 0x50) (eq8 (dbuf_get zbuf (add32 eocd 1)) 0x4B))
           (andb (eq8 (dbuf_get zbuf (add32 eocd 2)) 0x05) (eq8 (dbuf_get zbuf (add32 eocd 3)) 0x06))))
       (then (return false)))
-    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 19))))
+    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 21))))
 
 ; 5. Parity Agent Script DSL: 4L stackup, fab-rules, QFN16 EP, keepout, rule-area, class, pour, stitch, route, DRC & SI.
 (fn test_script_dsl_e2e (params) (ret Bool)
@@ -334,7 +335,7 @@
     (let (w hidden) (opt_u32_is_some (buf_find_str (read off) "split net SIG at" 0)))
     (return (andb shown (andb counted (notb hidden))))))
 
-; 8. Custom 6-layer stackup (F.Cu, In1, In2, In3, In4, B.Cu) routes & exports 21-file ZIP.
+; 8. Custom 6-layer stackup (F.Cu, In1, In2, In3, In4, B.Cu) routes & exports a 23-file ZIP.
 (fn test_multilayer_6l_custom_stackup (params) (ret Bool)
   (body
     (let (1 p) (project_new "board-6l"))
@@ -357,11 +358,11 @@
     (let (w errs) (drc_run_all (inout p)))
     (if (ne32 (get rs nets_routed) 2) (then (return false)))
     (if (ne32 errs 0) (then (return false)))
-    (let (1 zbuf) (fab_build_zip (read p)))
+    (let (1 zbuf) (pack_build_zip (read p) (pack_opts_default)))
     (defer (dbuf_free zbuf))
     (let (w eocd) (sub32 (dbuf_len zbuf) 22))
-    ; 15 fixed fab files + 6 copper layers = 21 ZIP entries
-    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 21))))
+    ; 15 fixed files + 6 copper layers + the KiCad board and project = 23
+    (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 23))))
 
 ; 9. Closed-form SI / Impedance Report impedance & SI calculations return physically valid Z0.
 (fn test_impedance_si_calculations (params) (ret Bool)
@@ -546,3 +547,31 @@
     ; Close pads of the same net joined by their spokes
     (let (w spokes) (drc_case_errors "outline 20 10\npart U1 custom kind=ic body=3x3\nplace U1 6 5\npad U1 1 0 0 1 1\npad U1 2 1.3 0 1 1\nnet GND U1.1 U1.2\npour GND layer=F.Cu relief=spokes4 stitch=false\n" DRC_UNCONNECTED))
     (return (andb (eq32 short 1) (andb (eq32 corner 1) (andb (eq32 touch 0) (eq32 spokes 0)))))))
+
+; 19. Parts turn in steps of 90 degrees: the script refuses others, DRC reports a loaded one.
+(fn test_rotation_multiple_of_90 (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "rot"))
+    (let (1 out) (dbuf_new U8 256))
+    (let (1 sc) (buf_from_str "outline 20 10\npart R1 r_0603 x=5 y=5\nrotate R1 45\n"))
+    (defer (dbuf_free sc) (dbuf_free out) (project_free p))
+    (let (w ran) (script_run (inout p) (read sc) (inout out)))
+    (let (w said) (opt_u32_is_some (buf_find_str (read out) "multiple of 90" 0)))
+    (let (w f) (dbuf_get (field p footprints) 0))
+    (dbuf_set (field p footprints) 0 (setf f rot_deg 45))
+    (let (w _e) (drc_run_all (inout p)))
+    (var c U32 0)
+    (for (i 0.. (dbuf_len (field p drc_items)))
+      (if (eq32 (get (dbuf_get (field p drc_items) i) kind) DRC_ROTATION) (then (assign c (add32 c 1)))))
+    (return (andb (notb ran) (andb said (eq32 c 1))))))
+
+; 20. The fine router keeps the whole clearance on diagonals between off-grid pads.
+(fn test_fine_route_exact_clearance (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "exact"))
+    (let (1 out) (dbuf_new U8 256))
+    (let (1 sc) (buf_from_str "outline 12 8\nrules clearance=0.1 edge=0.2 min-width=0.1 width=0.1\npart J1 custom kind=ic body=1x1 x=2 y=4\npad J1 1 0 -0.617 0.3 0.3\npad J1 2 0 0 0.3 0.3\npad J1 3 0 0.617 0.3 0.3\npart J2 custom kind=ic body=1x1 x=10 y=4\npad J2 1 0 0.633 0.3 0.3\npad J2 2 0 0 0.3 0.3\npad J2 3 0 -0.633 0.3 0.3\npart U1 custom kind=ic body=2x3 x=6 y=4\npad U1 1 -0.733 1.137 0.35 0.35\npad U1 2 0.021 0.383 0.35 0.35\npad U1 3 0.747 -0.371 0.35 0.35\npad U1 4 -0.711 -0.389 0.35 0.35\npad U1 5 0.013 -1.117 0.35 0.35\nnet A J1.1 J2.1\nnet B J1.2 J2.2\nnet C J1.3 J2.3\nroute grid=0.05 passes=40\n"))
+    (defer (dbuf_free sc) (dbuf_free out) (project_free p))
+    (let (w ran) (script_run (inout p) (read sc) (inout out)))
+    (let (w errs) (drc_run_all (inout p)))
+    (return (andb ran (eq32 errs 0)))))
