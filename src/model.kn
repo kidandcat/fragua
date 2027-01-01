@@ -1392,23 +1392,138 @@
         (then (return true))))
     (return false)))
 
-; Resolves effective clearance (nm) at point (x_nm, y_nm) honoring rule areas & net overrides.
-(fn proj_effective_clearance_nm (params (read p Project) (w x_nm I64) (w y_nm I64) (w net_sp StrSpan)) (ret I64)
+; ---- Design rules by place ---------------------------------------------------
+; A rule area replaces the value inside its rectangle: the highest priority wins and, on a
+; tie, the smallest area. Anywhere else two nets keep the larger of their own clearances.
+
+(const RULE_CLEARANCE U32 0)
+(const RULE_WIDTH U32 1)
+(const RULE_VIA_DIAM U32 2)
+(const RULE_VIA_DRILL U32 3)
+(const RULE_ANY_LAYER U32 0xFFFFFFFF)
+
+(fn rule_area_value (params (w a RuleArea) (w what U32) (w layer U32)) (ret I64)
+  (body
+    (if (andb (ne32 layer RULE_ANY_LAYER) (eq32 (and32 (shr32 (get a layers) (mod32 layer 32)) 1) 0)) (then (return 0)))
+    (if (eq32 what RULE_WIDTH) (then (return (get a trace_w_nm))))
+    (if (eq32 what RULE_VIA_DIAM) (then (return (get a via_diam_nm))))
+    (if (eq32 what RULE_VIA_DRILL) (then (return (get a via_drill_nm))))
+    (return (get a clearance_nm))))
+
+(fn rule_area_size (params (w a RuleArea)) (ret F64)
+  (body
+    (return (mulf64 (nm_to_mm (subi64 (get a max_x) (get a min_x))) (nm_to_mm (subi64 (get a max_y) (get a min_y)))))))
+
+; True if area `a` goes before `b`.
+(fn rule_area_before (params (w a RuleArea) (w b RuleArea)) (ret Bool)
+  (body
+    (if (nei64 (get a priority) (get b priority)) (then (return (gti64 (get a priority) (get b priority)))))
+    (return (ltf64 (rule_area_size a) (rule_area_size b)))))
+
+; Area that rules `what` at a point, or FRAGUA_NONE.
+(fn proj_rule_area_at (params (read p Project) (w x I64) (w y I64) (w layer U32) (w what U32)) (ret U32)
+  (body
+    (var best U32 FRAGUA_NONE)
+    (for (i 0.. (dbuf_len (field p rule_areas)))
+      (let (w a) (dbuf_get (field p rule_areas) i))
+      (if (lei64 (rule_area_value a what layer) 0) (then (continue)))
+      (if (orb (orb (lti64 x (get a min_x)) (gti64 x (get a max_x))) (orb (lti64 y (get a min_y)) (gti64 y (get a max_y)))) (then (continue)))
+      (if (eq32 best FRAGUA_NONE) (then (assign best i))
+        (else (if (rule_area_before a (dbuf_get (field p rule_areas) best)) (then (assign best i))))))
+    (return best)))
+
+; Value at a point: the area's, or `base`.
+(fn proj_rule_at (params (read p Project) (w base I64) (w x I64) (w y I64) (w layer U32) (w what U32)) (ret I64)
+  (body
+    (let (w i) (proj_rule_area_at (read p) x y layer what))
+    (if (eq32 i FRAGUA_NONE) (then (return base)))
+    (return (rule_area_value (dbuf_get (field p rule_areas) i) what layer))))
+
+; Value that is safe all around an obstacle: the area's when it covers the whole
+; neighbourhood, and the largest one that reaches it otherwise.
+(fn proj_rule_near (params (read p Project) (w base I64) (w r RectNm) (w layer U32) (w what U32)) (ret I64)
+  (body
+    (if (eq32 (dbuf_len (field p rule_areas)) 0) (then (return base)))
+    (var extra I64 0)
+    (if (ne32 what RULE_CLEARANCE) (then (assign extra 200000)))
+    (let (w cx) (divi64 (addi64 (get r min_x) (get r max_x)) 2))
+    (let (w cy) (divi64 (addi64 (get r min_y) (get r max_y)) 2))
+    (let (w win) (proj_rule_area_at (read p) cx cy layer what))
+    (var v I64 base)
+    (var inside Bool false)
+    (if (ne32 win FRAGUA_NONE)
+      (then
+        (let (w a) (dbuf_get (field p rule_areas) win))
+        (let (w av) (rule_area_value a what layer))
+        (let (w g) (addi64 (divi64 (i64_max base av) 2) extra))
+        (assign inside (andb (andb (gei64 (subi64 (get r min_x) g) (get a min_x)) (lei64 (addi64 (get r max_x) g) (get a max_x)))
+            (andb (gei64 (subi64 (get r min_y) g) (get a min_y)) (lei64 (addi64 (get r max_y) g) (get a max_y)))))
+        (if inside (then (assign v av)))))
+    (for (i 0.. (dbuf_len (field p rule_areas)))
+      (let (w a) (dbuf_get (field p rule_areas) i))
+      (let (w av) (rule_area_value a what layer))
+      (if (lei64 av v) (then (continue)))
+      (if inside (then (if (notb (rule_area_before a (dbuf_get (field p rule_areas) win))) (then (continue)))))
+      (let (w g) (addi64 av extra))
+      (if (andb (andb (gti64 (addi64 (get r max_x) g) (get a min_x)) (lti64 (subi64 (get r min_x) g) (get a max_x)))
+          (andb (gti64 (addi64 (get r max_y) g) (get a min_y)) (lti64 (subi64 (get r min_y) g) (get a max_y))))
+        (then (assign v av))))
+    (return v)))
+
+; Largest clearance two nets ask for, never under `base`.
+(fn proj_pair_clearance (params (read p Project) (w base I64) (w na StrSpan) (w nb StrSpan)) (ret I64)
+  (body
+    (var cl I64 base)
+    (for (k 0..2)
+      (var sp StrSpan na)
+      (if (eq32 k 1) (then (assign sp nb)))
+      (if (eq32 (get sp len) 0) (then (continue)))
+      (let (w ni) (proj_find_net_span (read p) sp))
+      (if (ne32 ni FRAGUA_NONE) (then (assign cl (i64_max cl (get (dbuf_get (field p nets) ni) clearance_nm))))))
+    (return cl)))
+
+; Clearance around an obstacle of net `nb` for copper of net `na`.
+(fn proj_clearance_near (params (read p Project) (w base I64) (w r RectNm) (w layer U32) (w na StrSpan) (w nb StrSpan)) (ret I64)
+  (body
+    (return (proj_rule_near (read p) (proj_pair_clearance (read p) base na nb) r layer RULE_CLEARANCE))))
+
+; Clearance two nets must keep at a point.
+(fn proj_clearance_at (params (read p Project) (w x I64) (w y I64) (w layer U32) (w na StrSpan) (w nb StrSpan)) (ret I64)
+  (body
+    (let (w base) (proj_pair_clearance (read p) (get (get p rules) min_clearance_nm) na nb))
+    (return (proj_rule_at (read p) base x y layer RULE_CLEARANCE))))
+
+; The largest clearance that may apply anywhere on the board.
+(fn proj_clearance_max (params (read p Project)) (ret I64)
   (body
     (var cl I64 (get (get p rules) min_clearance_nm))
-    (let (w ni) (proj_find_net_span (read p) net_sp))
-    (if (ne32 ni FRAGUA_NONE)
-      (then
-        (let (w ncl) (get (dbuf_get (field p nets) ni) clearance_nm))
-        (if (gti64 ncl cl) (then (assign cl ncl)))))
-    (let (w nra) (dbuf_len (field p rule_areas)))
-    (for (i 0..nra)
-      (let (w ra) (dbuf_get (field p rule_areas) i))
-      (if (andb (andb (gei64 x_nm (get ra min_x)) (lei64 x_nm (get ra max_x)))
-          (andb (gei64 y_nm (get ra min_y)) (lei64 y_nm (get ra max_y))))
-        (then
-          (if (gti64 (get ra clearance_nm) cl) (then (assign cl (get ra clearance_nm)))))))
+    (for (i 0.. (dbuf_len (field p nets))) (assign cl (i64_max cl (get (dbuf_get (field p nets) i) clearance_nm))))
+    (for (i 0.. (dbuf_len (field p rule_areas))) (assign cl (i64_max cl (get (dbuf_get (field p rule_areas) i) clearance_nm))))
     (return cl)))
+
+(fn rect_of_seg (params (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64)) (ret RectNm)
+  (body
+    (return (RectNm (i64_min x1 x2) (i64_min y1 y2) (i64_max x1 x2) (i64_max y1 y2)))))
+
+(fn rect_of_dot (params (w x I64) (w y I64)) (ret RectNm)
+  (body
+    (return (RectNm x y x y))))
+
+; Via size where it is dropped.
+(fn proj_via_diam_at (params (read p Project) (w x I64) (w y I64)) (ret I64)
+  (body
+    (return (proj_rule_at (read p) (get (get p rules) default_via_diam_nm) x y RULE_ANY_LAYER RULE_VIA_DIAM))))
+
+(fn proj_via_drill_at (params (read p Project) (w x I64) (w y I64)) (ret I64)
+  (body
+    (return (proj_rule_at (read p) (get (get p rules) default_via_drill_nm) x y RULE_ANY_LAYER RULE_VIA_DRILL))))
+
+; The largest drill a router may use: hole spacing is kept for it everywhere.
+(fn proj_via_drill_max (params (read p Project)) (ret I64)
+  (body
+    (var d I64 (get (get p rules) default_via_drill_nm))
+    (for (i 0.. (dbuf_len (field p rule_areas))) (assign d (i64_max d (get (dbuf_get (field p rule_areas) i) via_drill_nm))))
+    (return d)))
 
 ; ---- JSON persistence (.fragua format) --------------------------------------
 

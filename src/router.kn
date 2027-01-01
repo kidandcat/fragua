@@ -198,6 +198,12 @@
         (assign gx (addi64 gx 1)))
       (assign gy (addi64 gy 1)))))
 
+; Room a via axis of net `na` must leave around an obstacle of net `nb`.
+(fn router_via_air (params (read p Project) (w cl I64) (w r RectNm) (w na StrSpan) (w nb StrSpan)) (ret I64)
+  (body
+    (let (w d) (proj_rule_near (read p) (get (get p rules) default_via_diam_nm) r RULE_ANY_LAYER RULE_VIA_DIAM))
+    (return (addi64 (addi64 (proj_clearance_near (read p) cl r RULE_ANY_LAYER na nb) (divi64 d 2)) 40000))))
+
 ; Builds N-layer obstacle maps (`obs_all`: nlayers * gw * gh, `obs_v`: gw * gh).
 (fn router_build_obstacles (params (read p Project) (w net_sp StrSpan) (w tw_nm I64) (w nlayers U32) (w gw U32) (w gh U32) (inout obs_all (DynBuf U8)) (inout obs_v (DynBuf U8))) (ret Unit)
   (body
@@ -221,9 +227,8 @@
     (let (w edge_nm) (get rules edge_clearance_nm))
     (let (w hw_nm) (divi64 tw_nm 2))
     (let (w vr_nm) (divi64 (get rules default_via_diam_nm) 2))
-    (let (w hh_nm) (addi64 (get rules min_hole_to_hole_nm) (get rules default_via_drill_nm)))
-    (let (w safe_tr) (addi64 (addi64 cl_nm hw_nm) 40000))
-    (let (w safe_via) (addi64 (addi64 cl_nm vr_nm) 40000))
+    (let (w vdr) (proj_via_drill_max (read p)))
+    (let (w hh_nm) (addi64 (get rules min_hole_to_hole_nm) vdr))
 
     ; 1. Board edge clearance
     (let (w edge_tr) (addi64 edge_nm hw_nm))
@@ -268,14 +273,17 @@
       (if (gti64 (get pd drill_nm) 0)
         (then
           (let (w pc) (pad_world_center fp pd))
-          (let (w dr_rad) (addi64 (divi64 (get pd drill_nm) 2) (addi64 (divi64 (get rules default_via_drill_nm) 2) (get rules min_hole_to_hole_nm))))
+          (let (w dr_rad) (addi64 (divi64 (get pd drill_nm) 2) (addi64 (divi64 vdr 2) (get rules min_hole_to_hole_nm))))
           (mark_circle_blocked_off (inout obs_v) 0 gw gh (get pc x) (get pc y) dr_rad 1)))
       (if (notb same_n)
         (then
           (let (w r) (pad_world_rect fp pd))
+          (let (w safe_via) (router_via_air (read p) cl_nm r net_sp (get pd net)))
           (for (l 0..nlayers)
             (if (pad_occupies_layer (read p) pd l)
-              (then (mark_rect_blocked_off (inout obs_all) (mul32 l plane) gw gh (subi64 (get r min_x) safe_tr) (subi64 (get r min_y) safe_tr) (addi64 (get r max_x) safe_tr) (addi64 (get r max_y) safe_tr) 1))))
+              (then
+                (let (w safe_tr) (addi64 (addi64 (proj_clearance_near (read p) cl_nm r l net_sp (get pd net)) hw_nm) 40000))
+                (mark_rect_blocked_off (inout obs_all) (mul32 l plane) gw gh (subi64 (get r min_x) safe_tr) (subi64 (get r min_y) safe_tr) (addi64 (get r max_x) safe_tr) (addi64 (get r max_y) safe_tr) 1))))
           (mark_rect_blocked_off (inout obs_v) 0 gw gh (subi64 (get r min_x) safe_via) (subi64 (get r min_y) safe_via) (addi64 (get r max_x) safe_via) (addi64 (get r max_y) safe_via) 1))))
 
     ; 5. Other-net committed traces
@@ -285,8 +293,9 @@
       (if (notb (proj_span_eq (read p) (get tr net) net_sp))
         (then
           (let (w tr_hw) (divi64 (get tr width_nm) 2))
-          (let (w rad_t) (addi64 safe_tr tr_hw))
-          (let (w rad_v) (addi64 safe_via tr_hw))
+          (let (w box) (rect_of_seg (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm)))
+          (let (w rad_t) (addi64 (addi64 (addi64 (proj_clearance_near (read p) cl_nm box (get tr layer) net_sp (get tr net)) hw_nm) 40000) tr_hw))
+          (let (w rad_v) (addi64 (router_via_air (read p) cl_nm box net_sp (get tr net)) tr_hw))
           (if (lt32 (get tr layer) nlayers)
             (then (mark_seg_blocked_off (inout obs_all) (mul32 (get tr layer) plane) gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_t 1)))
           (mark_seg_blocked_off (inout obs_v) 0 gw gh (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm) rad_v 1))))
@@ -299,7 +308,10 @@
       (if (notb (proj_span_eq (read p) (get v net) net_sp))
         (then
           (let (w ovr) (divi64 (get v diam_nm) 2))
+          (let (w box) (rect_of_dot (get v x_nm) (get v y_nm)))
+          (let (w safe_via) (router_via_air (read p) cl_nm box net_sp (get v net)))
           (for (l 0..nlayers)
+            (let (w safe_tr) (addi64 (addi64 (proj_clearance_near (read p) cl_nm box l net_sp (get v net)) hw_nm) 40000))
             (mark_circle_blocked_off (inout obs_all) (mul32 l plane) gw gh (get v x_nm) (get v y_nm) (addi64 safe_tr ovr) 1))
           (mark_circle_blocked_off (inout obs_v) 0 gw gh (get v x_nm) (get v y_nm) (addi64 safe_via ovr) 1))))))
 
@@ -597,8 +609,8 @@
           (if (notb dup_v)
             (then
               (proj_add_via (inout p) vx_nm vy_nm
-                (get rules default_via_drill_nm) (get rules default_via_diam_nm) net_sp)
-              (let (w hh_upd) (addi64 (addi64 (get rules min_hole_to_hole_nm) (get rules default_via_drill_nm)) 40000))
+                (proj_via_drill_at (read p) vx_nm vy_nm) (proj_via_diam_at (read p) vx_nm vy_nm) net_sp)
+              (let (w hh_upd) (addi64 (addi64 (get rules min_hole_to_hole_nm) (proj_via_drill_max (read p))) 40000))
               (mark_circle_blocked_off (inout obs_v) 0 gw gh vx_nm vy_nm hh_upd 1)))
           (assign seg_start idx))
         (else
@@ -640,7 +652,8 @@
 (fn router_via_site_safe (params (read p Project) (w vx_nm I64) (w vy_nm I64) (w net_sp StrSpan) (w extra_air_mm F64)) (ret Bool)
   (body
     (let (w rules) (get p rules))
-    (let (w vr_nm) (divi64 (get rules default_via_diam_nm) 2))
+    (let (w vr_nm) (divi64 (proj_via_diam_at (read p) vx_nm vy_nm) 2))
+    (let (w cl) (get rules min_clearance_nm))
     (let (w edge) (addi64 (get rules edge_clearance_nm) (addi64 vr_nm 100000)))
     (if (notb (board_point_ok (read p) vx_nm vy_nm edge))
       (then (return false)))
@@ -648,8 +661,7 @@
     (let (w vx) (nm_to_mm vx_nm))
     (let (w vy) (nm_to_mm vy_nm))
     (let (w vr) (nm_to_mm vr_nm))
-    (let (w vdr_r) (divf64 (nm_to_mm (get rules default_via_drill_nm)) 2.0))
-    (let (w cl_mm) (addf64 (nm_to_mm (get rules min_clearance_nm)) extra_air_mm))
+    (let (w vdr_r) (divf64 (nm_to_mm (proj_via_drill_at (read p) vx_nm vy_nm)) 2.0))
     (let (w hh_mm) (addf64 (nm_to_mm (get rules min_hole_to_hole_nm)) 0.05))
 
     ; Keepouts
@@ -678,6 +690,7 @@
         (then (return false)))
       (if (notb (proj_span_eq (read p) (get v net) net_sp))
         (then
+          (let (w cl_mm) (addf64 (nm_to_mm (proj_clearance_near (read p) cl (rect_of_dot (get v x_nm) (get v y_nm)) RULE_ANY_LAYER net_sp (get v net))) extra_air_mm))
           (if (ltf64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get v diam_nm)) 2.0)) cl_mm))
             (then (return false))))))
 
@@ -696,6 +709,7 @@
       (if (notb same_n)
         (then
           (let (w r) (pad_world_rect fp pd))
+          (let (w cl_mm) (addf64 (nm_to_mm (proj_clearance_near (read p) cl r RULE_ANY_LAYER net_sp (get pd net))) extra_air_mm))
           (if (ltf64 (dist_pt_rect_mm vx vy r) (addf64 vr cl_mm)) (then (return false))))))
 
     ; Foreign traces
@@ -705,6 +719,7 @@
       (if (notb (proj_span_eq (read p) (get tr net) net_sp))
         (then
           (let (w d) (dist_pt_seg_mm vx vy (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
+          (let (w cl_mm) (addf64 (nm_to_mm (proj_clearance_near (read p) cl (rect_of_seg (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm)) (get tr layer) net_sp (get tr net))) extra_air_mm))
           (if (ltf64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get tr width_nm)) 2.0)) cl_mm))
             (then (return false))))))
 
@@ -718,7 +733,7 @@
     (let (w ax2) (nm_to_mm x2))
     (let (w ay2) (nm_to_mm y2))
     (let (w hw) (divf64 (nm_to_mm tw_nm) 2.0))
-    (let (w cl_mm) (addf64 (nm_to_mm (get (get p rules) min_clearance_nm)) 0.04))
+    (let (w cl) (get (get p rules) min_clearance_nm))
 
     (let (w npads) (dbuf_len (field p pads)))
     (for (i 0..npads)
@@ -730,6 +745,7 @@
             (then
               (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
               (let (w r) (pad_world_rect fp pd))
+              (let (w cl_mm) (addf64 (nm_to_mm (proj_clearance_near (read p) cl r layer net_sp (get pd net))) 0.04))
               (if (ltf64 (dist_seg_rect_mm ax1 ay1 ax2 ay2 r) (addf64 hw cl_mm)) (then (return false))))))))
 
     (let (w ntr) (dbuf_len (field p traces)))
@@ -738,6 +754,7 @@
       (if (andb (eq32 (get tr layer) layer) (notb (proj_span_eq (read p) (get tr net) net_sp)))
         (then
           (let (w d) (dist_seg_seg_mm ax1 ay1 ax2 ay2 (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
+          (let (w cl_mm) (addf64 (nm_to_mm (proj_clearance_near (read p) cl (rect_of_seg (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm)) layer net_sp (get tr net))) 0.04))
           (if (ltf64 d (addf64 (addf64 hw (divf64 (nm_to_mm (get tr width_nm)) 2.0)) cl_mm)) (then (return false))))))
 
     (let (w nvi) (dbuf_len (field p vias)))
@@ -746,6 +763,7 @@
       (if (notb (proj_span_eq (read p) (get v net) net_sp))
         (then
           (let (w d) (dist_pt_seg_mm (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm)) ax1 ay1 ax2 ay2))
+          (let (w cl_mm) (addf64 (nm_to_mm (proj_clearance_near (read p) cl (rect_of_dot (get v x_nm) (get v y_nm)) layer net_sp (get v net))) 0.04))
           (if (ltf64 d (addf64 (addf64 hw (divf64 (nm_to_mm (get v diam_nm)) 2.0)) cl_mm)) (then (return false))))))
     (return true)))
 
@@ -757,8 +775,6 @@
     (let (w npo) (dbuf_len (field p pours)))
     (if (eq32 npo 0) (then (return 0)))
     (let (w rules) (get p rules))
-    (let (w vdr) (get rules default_via_drill_nm))
-    (let (w vdi) (get rules default_via_diam_nm))
     (let (w tw) (get rules default_trace_w_nm))
     (var added U32 0)
 
@@ -795,13 +811,13 @@
                   (let (w vy) (addi64 (get pc y) (subi64 (muli64 (cast I64 yi) 2000000) 1000000)))
                   (if (router_via_site_safe (read p) vx vy net_sp 0.04)
                     (then
-                      (proj_add_stitch_via (inout p) vx vy vdr vdi net_sp)
+                      (proj_add_stitch_via (inout p) vx vy (proj_via_drill_at (read p) vx vy) (proj_via_diam_at (read p) vx vy) net_sp)
                       (assign added (add32 added 1)))))))
             (else
               ; Central thermal via inside medium EP pad
               (if (router_via_site_safe (read p) (get pc x) (get pc y) net_sp 0.04)
                 (then
-                  (proj_add_stitch_via (inout p) (get pc x) (get pc y) vdr vdi net_sp)
+                  (proj_add_stitch_via (inout p) (get pc x) (get pc y) (proj_via_drill_at (read p) (get pc x) (get pc y)) (proj_via_diam_at (read p) (get pc x) (get pc y)) net_sp)
                   (assign added (add32 added 1))))))
           (continue)))
 
@@ -853,7 +869,7 @@
               (router_stub_safe (read p) pad_l (get pc x) (get pc y) vx vy tw net_sp))
             (then
               (proj_add_trace (inout p) pad_l (get pc x) (get pc y) vx vy tw net_sp)
-              (proj_add_stitch_via (inout p) vx vy vdr vdi net_sp)
+              (proj_add_stitch_via (inout p) vx vy (proj_via_drill_at (read p) vx vy) (proj_via_diam_at (read p) vx vy) net_sp)
               (assign added (add32 added 1))
               (assign placed true)
               (break))))))
@@ -880,7 +896,7 @@
                   ; Require generous clearance (0.65 mm extra air) so lattice vias sit cleanly in open copper
                   (if (router_via_site_safe (read p) x y (get po net) 0.65)
                     (then
-                      (proj_add_stitch_via (inout p) x y vdr vdi (get po net))
+                      (proj_add_stitch_via (inout p) x y (proj_via_drill_at (read p) x y) (proj_via_diam_at (read p) x y) (get po net))
                       (assign added (add32 added 1))))
                   (assign x (addi64 x pitch)))
                 (assign y (addi64 y pitch))))))))

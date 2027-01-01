@@ -357,9 +357,10 @@
                       (gerber_push_xy (inout pour_buf) (get c x) (get c y) "D03"))))
                 (else
                   (var dc U32 10)
+                  (let (w pcl) (proj_clearance_near (read p) cl r layer pnet (get pd net)))
                   (if (gti64 (get pd drill_nm) 0)
-                    (then (assign dc (gerber_intern_ap (inout aps) false (addi64 pw (muli64 cl 2)) 0)))
-                    (else (assign dc (gerber_intern_ap (inout aps) true (addi64 pw (muli64 cl 2)) (addi64 ph (muli64 cl 2))))))
+                    (then (assign dc (gerber_intern_ap (inout aps) false (addi64 pw (muli64 pcl 2)) 0)))
+                    (else (assign dc (gerber_intern_ap (inout aps) true (addi64 pw (muli64 pcl 2)) (addi64 ph (muli64 pcl 2))))))
                   (gerber_push_dcode (inout pour_buf) dc)
                   (gerber_push_xy (inout pour_buf) (get c x) (get c y) "D03"))))))
 
@@ -368,7 +369,8 @@
           (let (w tr) (dbuf_get (field p traces) i))
           (if (andb (eq32 (get tr layer) layer) (notb (proj_span_eq (read p) (get tr net) pnet)))
             (then
-              (let (w dc) (gerber_intern_ap (inout aps) false (addi64 (get tr width_nm) (muli64 cl 2)) 0))
+              (let (w tcl) (proj_clearance_near (read p) cl (rect_of_seg (get tr x1_nm) (get tr y1_nm) (get tr x2_nm) (get tr y2_nm)) layer pnet (get tr net)))
+              (let (w dc) (gerber_intern_ap (inout aps) false (addi64 (get tr width_nm) (muli64 tcl 2)) 0))
               (gerber_push_dcode (inout pour_buf) dc)
               (gerber_push_xy (inout pour_buf) (get tr x1_nm) (get tr y1_nm) "D02")
               (gerber_push_xy (inout pour_buf) (get tr x2_nm) (get tr y2_nm) "D01"))))
@@ -378,7 +380,8 @@
           (let (w v) (dbuf_get (field p vias) i))
           (if (notb (proj_span_eq (read p) (get v net) pnet))
             (then
-              (let (w dc) (gerber_intern_ap (inout aps) false (addi64 (get v diam_nm) (muli64 cl 2)) 0))
+              (let (w vcl) (proj_clearance_near (read p) cl (rect_of_dot (get v x_nm) (get v y_nm)) layer pnet (get v net)))
+              (let (w dc) (gerber_intern_ap (inout aps) false (addi64 (get v diam_nm) (muli64 vcl 2)) 0))
               (gerber_push_dcode (inout pour_buf) dc)
               (gerber_push_xy (inout pour_buf) (get v x_nm) (get v y_nm) "D03"))))
 
