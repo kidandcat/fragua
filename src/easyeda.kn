@@ -611,8 +611,10 @@
     (arg_add (inout argv) "Mozilla/5.0 (compatible; fragua)")
     (arg_add (inout argv) "-H")
     (arg_add (inout argv) accept)
-    (arg_add (inout argv) "-e")
-    (arg_add (inout argv) "https://easyeda.com/")
+    (if (buf_has_str (read url) "easyeda.com/")
+      (then
+        (arg_add (inout argv) "-e")
+        (arg_add (inout argv) "https://easyeda.com/")))
     (arg_add (inout argv) "--")
     (buf_push_buf (inout argv) (read url))
     (dbuf_push argv 0)

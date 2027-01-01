@@ -642,17 +642,17 @@
     (buf_push_buf (inout out) (read data))
     (rd_png_be32 (inout out) (gzip_crc32_update 0 (read out) at (add32 4 (dbuf_len data))))))
 
-(fn rd_write_png (params (read sc RdScene) (inout out (DynBuf U8))) (ret Unit)
+; Draws the scene into `raw`: scanlines as PNG wants them, one filter byte and then RGB.
+(fn rd_raster (params (read sc RdScene) (inout raw (DynBuf U8))) (ret Unit)
   (body
     (let (w iw) (get sc img_w))
     (let (w ih) (get sc img_h))
     (let (w total) (mul32 iw ih))
-    ; Scanlines as PNG wants them: one filter byte, then RGB
     (let (w stride) (add32 (mul32 iw 3) 1))
-    (let (1 raw) (dbuf_new U8 (mul32 stride ih)))
+    (dbuf_clear raw)
     (let (1 cov) (dbuf_new U8 total))
     (let (1 lim) (dbuf_new U8 total))
-    (defer (dbuf_free lim) (dbuf_free cov) (dbuf_free raw))
+    (defer (dbuf_free lim) (dbuf_free cov))
     (let (w bg) (get sc bg))
     (for (_y 0..ih)
       (dbuf_push raw 0)
@@ -693,8 +693,17 @@
                   (dbuf_set raw o (cast U8 (rd_mix (u8_to_u32 (dbuf_get raw o)) cr a)))
                   (dbuf_set raw (add32 o 1) (cast U8 (rd_mix (u8_to_u32 (dbuf_get raw (add32 o 1))) cg a)))
                   (dbuf_set raw (add32 o 2) (cast U8 (rd_mix (u8_to_u32 (dbuf_get raw (add32 o 2))) cb a)))))))
-          (if clipped (then (dbuf_set lim i 0))))))
+          (if clipped (then (dbuf_set lim i 0))))))))
 
+(fn rd_write_png (params (read sc RdScene) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 raw) (dbuf_new U8 65536))
+    (defer (dbuf_free raw))
+    (rd_raster (read sc) (inout raw))
+    (rd_png_encode (read raw) (get sc img_w) (get sc img_h) (inout out))))
+
+(fn rd_png_encode (params (read raw (DynBuf U8)) (w iw U32) (w ih U32) (inout out (DynBuf U8))) (ret Unit)
+  (body
     (dbuf_push out 0x89)
     (buf_push_str (inout out) "PNG\r\n")
     (dbuf_push out 0x1A)
@@ -910,6 +919,26 @@
     (defer (dbuf_free g))
     (fab_write_pad_layer_gerber (read p) layer "Pads" "Pads" expand_nm false (inout g))
     (rd_gerber (inout sc) (read g))))
+
+; One finished face: solder mask, the copper below it, silk and bare pads.
+(fn rd_finished_face (params (read p Project) (inout sc RdScene) (w layer U32)) (ret Unit)
+  (body
+    (let (w _b) (rd_group (inout sc) 0x0A4A2C 1.0 FRAGUA_NONE false true))
+    (rd_board_shape (read p) (inout sc))
+    (let (w cu) (rd_group (inout sc) 0x1C7A48 1.0 FRAGUA_NONE false true))
+    (rd_copper (read p) (inout sc) layer)
+    (let (w _s) (rd_group (inout sc) 0xE8E8E2 0.9 FRAGUA_NONE false true))
+    (let (1 sg) (dbuf_new U8 4096))
+    (fab_write_silk_gerber (read p) layer (inout sg))
+    (rd_gerber (inout sc) (read sg))
+    (dbuf_free sg)
+    (let (w mk) (rd_group (inout sc) 0x8D7B4B 1.0 FRAGUA_NONE false true))
+    (rd_pads (read p) (inout sc) layer 100000)
+    (let (w au) (rd_group (inout sc) 0xE0B65C 1.0 mk false true))
+    ; Bare copper = copper layer seen through the mask openings
+    (let (w cg) (dbuf_get (field sc groups) cu))
+    (let (w ag) (dbuf_get (field sc groups) au))
+    (dbuf_set (field sc groups) au (RdGroup (get cg off) (get cg len) (get ag clip) (get ag color) (get ag alpha) false true))))
 
 ; Board shape as the fab cuts it: the region behind a full pour with no inset.
 (fn rd_board_shape (params (read p Project) (inout sc RdScene)) (ret Unit)
@@ -1417,22 +1446,7 @@
         (assign side view)
         (var layer U32 0)
         (if mirror (then (assign layer (sub32 (proj_copper_count (read p)) 1))))
-        (let (w _b) (rd_group (inout sc) 0x0A4A2C 1.0 none false true))
-        (rd_board_shape (read p) (inout sc))
-        (let (w cu) (rd_group (inout sc) 0x1C7A48 1.0 none false true))
-        (rd_copper (read p) (inout sc) layer)
-        (let (w _s) (rd_group (inout sc) 0xE8E8E2 0.9 none false true))
-        (let (1 sg) (dbuf_new U8 4096))
-        (fab_write_silk_gerber (read p) layer (inout sg))
-        (rd_gerber (inout sc) (read sg))
-        (dbuf_free sg)
-        (let (w mk) (rd_group (inout sc) 0x8D7B4B 1.0 none false true))
-        (rd_pads (read p) (inout sc) layer 100000)
-        (let (w au) (rd_group (inout sc) 0xE0B65C 1.0 mk false true))
-        ; Bare copper = copper layer seen through the mask openings
-        (let (w cg) (dbuf_get (field sc groups) cu))
-        (let (w ag) (dbuf_get (field sc groups) au))
-        (dbuf_set (field sc groups) au (RdGroup (get cg off) (get cg len) (get ag clip) (get ag color) (get ag alpha) false true)))
+        (rd_finished_face (read p) (inout sc) layer))
       (else
         (let (w _b) (rd_group (inout sc) 0x1B222C 1.0 none false true))
         (rd_board_shape (read p) (inout sc))

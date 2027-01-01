@@ -1,0 +1,759 @@
+; Fragua — 3D models of parts: reads the two formats the part catalogues hand out (KiCad's
+; VRML and EasyEDA's OBJ), finds the one that fits a footprint and keeps a copy on disk.
+;
+; Everything ends up in one `ModelSet`, in millimetres with Z up. A file that is missing,
+; damaged or uses something this reader does not know is refused with a reason, and the part
+; is drawn as a plain body instead.
+
+(import "github.com/kidandcat/kernite/std/env.kn")
+
+(import "github.com/kidandcat/kernite/std/float.kn")
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "github.com/kidandcat/kernite/std/math3d.kn")
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+
+(import "model.kn")
+
+(import "tok.kn")
+
+(import "partbuild.kn")
+
+(import "easyeda.kn")
+
+(import "heights.kn")
+
+(import "kicad_in.kn")
+
+(struct M3Tri
+  (a U32)
+  (b U32)
+  (c U32)
+  (mat U32))
+
+(struct M3Mat
+  (r F64) ; 0..1, as written in the file
+  (g F64)
+  (b F64)
+  (metal F64)
+  (clear Bool)) ; see-through: not drawn
+
+; One loaded file: its triangles, and why it could not be used when there are none.
+(struct M3File
+  (path StrSpan) ; in `names`
+  (first U32)
+  (count U32)
+  (why StrSpan))
+
+(struct ModelSet linear
+  (verts (DynBuf Vec3))
+  (tris (DynBuf M3Tri))
+  (mats (DynBuf M3Mat))
+  (files (DynBuf M3File))
+  (names (DynBuf U8)))
+
+(const M3_MAX_TRIS U32 400000)
+
+(fn models_new (params) (ret ModelSet)
+  (body
+    (return (ModelSet
+        :verts (dbuf_new Vec3 1024)
+        :tris (dbuf_new M3Tri 1024)
+        :mats (dbuf_new M3Mat 32)
+        :files (dbuf_new M3File 16)
+        :names (dbuf_new U8 256)))))
+
+(fn models_free (params (1 m ModelSet)) (ret Unit)
+  (body
+    (unpack m (:verts verts :tris tris :mats mats :files files :names names))
+    (dbuf_free verts)
+    (dbuf_free tris)
+    (dbuf_free mats)
+    (dbuf_free files)
+    (dbuf_free names)))
+
+; ---- Reading ----------------------------------------------------------------
+
+; Next token from `at`: braces and brackets stand alone, commas and `#` comments are blanks.
+; Length 0 at the end.
+(fn m3_tok (params (read s (DynBuf U8)) (w at U32)) (ret StrSpan)
+  (body
+    (let (w n) (dbuf_len s))
+    (var i U32 at)
+    (while (lt32 i n)
+      (let (w c) (dbuf_get s i))
+      (if (eq8 c '#')
+        (then
+          (while (lt32 i n)
+            (if (eq8 (dbuf_get s i) '\n') (then (break)))
+            (assign i (add32 i 1)))
+          (continue)))
+      (if (notb (orb (le8 c ' ') (eq8 c ','))) (then (break)))
+      (assign i (add32 i 1)))
+    (if (ge32 i n) (then (return (StrSpan n 0))))
+    (if (m3_single (dbuf_get s i)) (then (return (StrSpan i 1))))
+    (var e U32 i)
+    (while (lt32 e n)
+      (let (w c) (dbuf_get s e))
+      (if (orb (le8 c ' ') (orb (eq8 c ',') (m3_single c))) (then (break)))
+      (assign e (add32 e 1)))
+    (return (StrSpan i (sub32 e i)))))
+
+(fn m3_single (params (w c U8)) (ret Bool)
+  (body (return (orb (orb (eq8 c '{') (eq8 c '}')) (orb (eq8 c '[') (eq8 c ']'))))))
+
+(fn m3_end (params (w t StrSpan)) (ret U32)
+  (body (return (add32 (get t off) (get t len)))))
+
+(fn m3_num (params (read s (DynBuf U8)) (w t StrSpan)) (ret F64)
+  (body
+    (match (span_parse_f64 (read s) t)
+      ((Ok v) (return v))
+      ((Err _) (return 0.0)))))
+
+(struct WrlName
+  (name StrSpan)
+  (mat U32))
+
+; VRML, as KiCad's library writes it: a flat list of shapes with one face set each.
+(fn m3_read_wrl (params (inout m ModelSet) (read s (DynBuf U8)) (inout why (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 pts) (dbuf_new Vec3 256))
+    (let (1 idx) (dbuf_new I64 256))
+    (let (1 defs) (dbuf_new WrlName 8))
+    (defer (dbuf_free pts) (dbuf_free idx) (dbuf_free defs))
+    (dbuf_push (field m mats) (M3Mat 0.6 0.6 0.6 0.0 false))
+    (var mat U32 (sub32 (dbuf_len (field m mats)) 1))
+    (let (w plain) mat)
+    (var last_def StrSpan (StrSpan 0 0))
+    (var ok Bool true)
+    (var at U32 0)
+    (while true
+      (let (w t) (m3_tok (read s) at))
+      (if (eq32 (get t len) 0) (then (break)))
+      (assign at (m3_end t))
+      (if (orb (span_eq_str (read s) t "Transform") (orb (span_eq_str (read s) t "Inline") (span_eq_str (read s) t "PROTO")))
+        (then
+          (buf_push_str (inout why) "the VRML file has ")
+          (buf_push_span (inout why) (read s) t)
+          (buf_push_str (inout why) " nodes, which are not supported")
+          (assign ok false)
+          (break)))
+      (if (span_eq_str (read s) t "Shape")
+        (then
+          (m3_faces (inout m) (read pts) (read idx) mat)
+          (dbuf_clear pts)
+          (dbuf_clear idx)
+          (assign mat plain)))
+      (if (span_eq_str (read s) t "DEF")
+        (then
+          (assign last_def (m3_tok (read s) at))
+          (assign at (m3_end last_def))))
+      (if (span_eq_str (read s) t "USE")
+        (then
+          (let (w nm) (m3_tok (read s) at))
+          (assign at (m3_end nm))
+          (for (i 0.. (dbuf_len defs))
+            (if (m3_same (read s) (get (dbuf_get defs i) name) nm) (then (assign mat (get (dbuf_get defs i) mat)))))))
+      (if (span_eq_str (read s) t "Material")
+        (then
+          (assign at (m3_wrl_material (inout m) (read s) at))
+          (assign mat (sub32 (dbuf_len (field m mats)) 1))
+          (dbuf_push defs (WrlName last_def mat))))
+      (if (orb (span_eq_str (read s) t "point") (span_eq_str (read s) t "coordIndex"))
+        (then
+          (let (w points) (span_eq_str (read s) t "point"))
+          (var c F64 0.0)
+          (var b F64 0.0)
+          (var k U32 0)
+          (var q StrSpan (m3_tok (read s) at))
+          (while (gt32 (get q len) 0)
+            (assign at (m3_end q))
+            (if (eq8 (dbuf_get s (get q off)) ']') (then (break)))
+            (if (ne8 (dbuf_get s (get q off)) '[')
+              (then
+                (let (w v) (m3_num (read s) q))
+                (if points
+                  (then
+                    (if (eq32 k 2)
+                      (then (dbuf_push pts (Vec3 (mulf64 b 2.54) (mulf64 c 2.54) (mulf64 v 2.54))) (assign k 0))
+                      (else (assign b c) (assign c v) (assign k (add32 k 1)))))
+                  (else (dbuf_push idx (cast I64 v))))))
+            (assign q (m3_tok (read s) at))))))
+    (if ok (then (m3_faces (inout m) (read pts) (read idx) mat)))
+    (return ok)))
+
+(fn m3_same (params (read s (DynBuf U8)) (w a StrSpan) (w b StrSpan)) (ret Bool)
+  (body
+    (if (ne32 (get a len) (get b len)) (then (return false)))
+    (for (i 0.. (get a len))
+      (if (ne8 (dbuf_get s (add32 (get a off) i)) (dbuf_get s (add32 (get b off) i))) (then (return false))))
+    (return true)))
+
+(fn m3_wrl_material (params (inout m ModelSet) (read s (DynBuf U8)) (w from U32)) (ret U32)
+  (body
+    (var at U32 from)
+    (var q M3Mat (M3Mat 0.6 0.6 0.6 0.0 false))
+    (while true
+      (let (w t) (m3_tok (read s) at))
+      (if (eq32 (get t len) 0) (then (break)))
+      (assign at (m3_end t))
+      (if (eq8 (dbuf_get s (get t off)) '}') (then (break)))
+      (let (w is_d) (span_eq_str (read s) t "diffuseColor"))
+      (if (orb is_d (span_eq_str (read s) t "specularColor"))
+        (then
+          (let (w t1) (m3_tok (read s) at))
+          (let (w t2) (m3_tok (read s) (m3_end t1)))
+          (let (w t3) (m3_tok (read s) (m3_end t2)))
+          (assign at (m3_end t3))
+          (let (w r) (m3_num (read s) t1))
+          (let (w g) (m3_num (read s) t2))
+          (let (w b) (m3_num (read s) t3))
+          (if is_d
+            (then (set! q r r) (set! q g g) (set! q b b))
+            (else (set! q metal (f64_clamp (divf64 (addf64 r (addf64 g b)) 3.0) 0.0 1.0))))))
+      (if (span_eq_str (read s) t "transparency")
+        (then
+          (let (w t1) (m3_tok (read s) at))
+          (assign at (m3_end t1))
+          (if (gtf64 (m3_num (read s) t1) 0.9) (then (set! q clear true))))))
+    (dbuf_push (field m mats) q)
+    (return at)))
+
+; Cuts every face into triangles; an index outside the list drops its face.
+(fn m3_faces (params (inout m ModelSet) (read pts (DynBuf Vec3)) (read idx (DynBuf I64)) (w mat U32)) (ret Unit)
+  (body
+    (let (w base) (dbuf_len (field m verts)))
+    (let (w np) (dbuf_len pts))
+    (for (i 0..np) (dbuf_push (field m verts) (dbuf_get pts i)))
+    (var a U32 0)
+    (var b U32 0)
+    (var k U32 0)
+    (for (i 0.. (dbuf_len idx))
+      (let (w v) (dbuf_get idx i))
+      (if (lti64 v 0) (then (assign k 0) (continue)))
+      (if (gei64 v (cast I64 np)) (then (assign k 0) (continue)))
+      (let (w u) (add32 base (cast U32 v)))
+      (if (ge32 k 2) (then (dbuf_push (field m tris) (M3Tri a b u mat))))
+      (if (eq32 k 0) (then (assign a u)) (else (assign b u)))
+      (assign k (add32 k 1)))))
+
+(struct ObjName
+  (name StrSpan)
+  (mat U32)
+  (seen Bool)
+  (d F64))
+
+; Wavefront OBJ with its materials inside the file, as EasyEDA serves it.
+(fn m3_read_obj (params (inout m ModelSet) (read s (DynBuf U8))) (ret Unit)
+  (body
+    (let (w base) (dbuf_len (field m verts)))
+    (let (w tri0) (dbuf_len (field m tris)))
+    (let (1 defs) (dbuf_new ObjName 8))
+    (defer (dbuf_free defs))
+    (dbuf_push (field m mats) (M3Mat 0.6 0.6 0.6 0.0 false))
+    (var mat U32 (sub32 (dbuf_len (field m mats)) 1))
+    (let (w n) (dbuf_len s))
+    (var at U32 0)
+    (while (lt32 at n)
+      (var e U32 at)
+      (while (lt32 e n)
+        (if (eq8 (dbuf_get s e) '\n') (then (break)))
+        (assign e (add32 e 1)))
+      (let (w head) (obj_word (read s) at e))
+      (let (w w1) (obj_word (read s) (m3_end head) e))
+      (let (w w2) (obj_word (read s) (m3_end w1) e))
+      (let (w w3) (obj_word (read s) (m3_end w2) e))
+      (let (w nd) (dbuf_len defs))
+      (if (span_eq_str (read s) head "v")
+        (then (dbuf_push (field m verts) (Vec3 (m3_num (read s) w1) (m3_num (read s) w2) (m3_num (read s) w3)))))
+      (if (span_eq_str (read s) head "newmtl")
+        (then
+          (dbuf_push (field m mats) (M3Mat 0.6 0.6 0.6 0.0 false))
+          (dbuf_push defs (ObjName w1 (sub32 (dbuf_len (field m mats)) 1) false 0.0))))
+      (if (gt32 nd 0)
+        (then
+          (var df ObjName (dbuf_get defs (sub32 nd 1)))
+          (let (w mi) (get df mat))
+          (if (orb (span_eq_str (read s) head "Kd") (span_eq_str (read s) head "Ks"))
+            (then
+              (let (w r) (m3_num (read s) w1))
+              (let (w g) (m3_num (read s) w2))
+              (let (w b) (m3_num (read s) w3))
+              (var q M3Mat (dbuf_get (field m mats) mi))
+              (if (span_eq_str (read s) head "Kd")
+                (then (set! q r r) (set! q g g) (set! q b b))
+                (else (set! q metal (f64_clamp (divf64 (addf64 r (addf64 g b)) 3.0) 0.0 1.0))))
+              (dbuf_set (field m mats) mi q)))
+          (if (span_eq_str (read s) head "d")
+            (then
+              (set! df seen true)
+              (set! df d (m3_num (read s) w1))
+              (dbuf_set defs (sub32 nd 1) df)))))
+      (if (span_eq_str (read s) head "usemtl")
+        (then
+          (for (i 0..nd)
+            (if (m3_same (read s) (get (dbuf_get defs i) name) w1) (then (assign mat (get (dbuf_get defs i) mat)))))))
+      (if (span_eq_str (read s) head "f")
+        (then
+          (let (w nv) (dbuf_len (field m verts)))
+          (var a U32 0)
+          (var b U32 0)
+          (var k U32 0)
+          (var q StrSpan w1)
+          (while (gt32 (get q len) 0)
+            (var dg U32 0)
+            (while (lt32 dg (get q len))
+              (if (notb (u8_is_digit (dbuf_get s (add32 (get q off) dg)))) (then (break)))
+              (assign dg (add32 dg 1)))
+            (let (w v) (m3_num (read s) (StrSpan (get q off) dg)))
+            (if (orb (ltf64 v 1.0) (gtf64 v (cast F64 (sub32 nv base)))) (then (break)))
+            (let (w u) (add32 base (sub32 (cast U32 v) 1)))
+            (if (ge32 k 2) (then (dbuf_push (field m tris) (M3Tri a b u mat))))
+            (if (eq32 k 0) (then (assign a u)) (else (assign b u)))
+            (assign k (add32 k 1))
+            (assign q (obj_word (read s) (m3_end q) e)))))
+      (assign at (add32 e 1)))
+    ; `d 0` means opaque in files where every material says so
+    (var all_zero Bool true)
+    (for (i 0.. (dbuf_len defs))
+      (let (w d) (dbuf_get defs i))
+      (if (andb (get d seen) (gtf64 (get d d) 0.0)) (then (assign all_zero false))))
+    (if (notb all_zero)
+      (then
+        (for (i 0.. (dbuf_len defs))
+          (let (w d) (dbuf_get defs i))
+          (if (andb (get d seen) (lef64 (get d d) 0.1))
+            (then
+              (var q M3Mat (dbuf_get (field m mats) (get d mat)))
+              (set! q clear true)
+              (dbuf_set (field m mats) (get d mat) q))))))))
+
+(fn obj_word (params (read s (DynBuf U8)) (w from U32) (w end U32)) (ret StrSpan)
+  (body
+    (var i U32 from)
+    (while (lt32 i end)
+      (if (gt8 (dbuf_get s i) ' ') (then (break)))
+      (assign i (add32 i 1)))
+    (var e U32 i)
+    (while (lt32 e end)
+      (if (le8 (dbuf_get s e) ' ') (then (break)))
+      (assign e (add32 e 1)))
+    (return (StrSpan i (sub32 e i)))))
+
+; ---- Finding and fetching ---------------------------------------------------
+
+(struct ModelOpts
+  (kicad Bool)
+  (easyeda Bool)
+  (offline Bool))
+
+; Loads `path` once; the entry has no triangles and a reason when it cannot be used.
+(fn models_load_file (params (inout m ModelSet) (read path (DynBuf U8)) (inout why (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 src) (dbuf_new U8 65536))
+    (defer (dbuf_free src))
+    (if (notb (fs_read_file_into (read path) (inout src)))
+      (then
+        (buf_push_str (inout why) "cannot read ")
+        (buf_push_buf (inout why) (read path))
+        (return false)))
+    (let (w t0) (dbuf_len (field m tris)))
+    (if (path_has_ext (read path) ".obj")
+      (then (m3_read_obj (inout m) (read src)))
+      (else
+        (if (notb (m3_read_wrl (inout m) (read src) (inout why)))
+          (then
+            (dbuf_trunc (field m tris) t0)
+            (return false)))))
+    (let (w got) (sub32 (dbuf_len (field m tris)) t0))
+    (if (orb (eq32 got 0) (gt32 got M3_MAX_TRIS))
+      (then
+        (dbuf_trunc (field m tris) t0)
+        (if (eq32 got 0)
+          (then (buf_push_str (inout why) "the model file has no surfaces"))
+          (else (buf_push_str (inout why) "the model is too detailed to draw")))
+        (return false)))
+    (return true)))
+
+; A relative name that stays inside its folder and is safe in an address.
+(fn model_rel_ok (params (read r (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (dbuf_len r))
+    (if (eq32 n 0) (then (return false)))
+    (if (eq8 (dbuf_get r 0) '/') (then (return false)))
+    (if (buf_has_str (read r) "..") (then (return false)))
+    (for (i 0..n)
+      (let (w c) (ascii_lower (dbuf_get r i)))
+      (let (w fine) (orb (u8_is_digit c) (orb (andb (ge8 c 'a') (le8 c 'z')) (orb (orb (eq8 c '.') (eq8 c '-')) (orb (eq8 c '_') (orb (eq8 c '/') (eq8 c '+')))))))
+      (if (notb fine) (then (return false))))
+    (return true)))
+
+; `${KICAD9_3DMODEL_DIR}/A.3dshapes/B.step` as `A.3dshapes/B.wrl`.
+(fn model_rel_clean (params (read raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w n) (dbuf_len raw))
+    (var from U32 0)
+    (if (gt32 n 2)
+      (then
+        (if (eq8 (dbuf_get raw 0) '$')
+          (then
+            (for (i 0..n)
+              (if (eq8 (dbuf_get raw i) '/')
+                (then
+                  (assign from (add32 i 1))
+                  (break))))))))
+    (buf_push_span (inout out) (read raw) (StrSpan from (sub32 n from)))
+    (let (w m) (dbuf_len out))
+    (if (path_has_ext (read out) ".step")
+      (then
+        (dbuf_trunc out (sub32 m 5))
+        (buf_push_str (inout out) ".wrl")))
+    (if (path_has_ext (read out) ".stp")
+      (then
+        (dbuf_trunc out (sub32 m 4))
+        (buf_push_str (inout out) ".wrl")))))
+
+; Makes every folder above `path`.
+(fn mkdirs_for (params (read path (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 d) (dbuf_new U8 128))
+    (defer (dbuf_free d))
+    (for (i 0.. (dbuf_len path))
+      (let (w c) (dbuf_get path i))
+      (if (andb (eq8 c '/') (gt32 i 0))
+        (then (if (eq32 (os_stat_kind d) 0) (then (let (w _m) (os_mkdir d))))))
+      (dbuf_push d c))))
+
+; Path of a model on disk, downloading it the first time.
+(fn model_fetch (params (read cache (DynBuf U8)) (w folder Str) (read rel (DynBuf U8)) (w url Str) (w ext Str) (w offline Bool) (inout path (DynBuf U8)) (inout why (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear path)
+    (buf_push_buf (inout path) (read cache))
+    (dbuf_push path '/')
+    (buf_push_str (inout path) folder)
+    (dbuf_push path '/')
+    (buf_push_buf (inout path) (read rel))
+    (buf_push_str (inout path) ext)
+    (if (eq32 (os_stat_kind path) 1) (then (return true)))
+    (if offline
+      (then
+        (buf_push_str (inout why) "not in the local copy, and working offline")
+        (return false)))
+    (let (1 u) (dbuf_new U8 256))
+    (let (1 body) (dbuf_new U8 65536))
+    (defer (dbuf_free u) (dbuf_free body))
+    (buf_push_str (inout u) url)
+    (buf_push_buf (inout u) (read rel))
+    (if (notb (web_get (read u) "Accept: */*" (inout body) (inout why))) (then (return false)))
+    (if (lt32 (dbuf_len body) 32)
+      (then
+        (buf_push_str (inout why) "the download came back empty")
+        (return false)))
+    (mkdirs_for (read path))
+    (let (1 part) (dbuf_new U8 256))
+    (defer (dbuf_free part))
+    (buf_push_buf (inout part) (read path))
+    (buf_push_str (inout part) ".part")
+    (if (notb (res_unit_is_ok (fs_write_file_all_buf (read part) (read body))))
+      (then
+        (buf_push_str (inout why) "cannot write ")
+        (buf_push_buf (inout why) (read part))
+        (return false)))
+    (return (fs_rename_buf (read part) (read path)))))
+
+(fn model_cache_dir (params (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 v) (env_get_or "FRAGUA_MODEL_CACHE" ""))
+    (let (1 x) (env_get_or "XDG_CACHE_HOME" ""))
+    (let (1 h) (env_get_or "HOME" "."))
+    (defer (dbuf_free v) (dbuf_free x) (dbuf_free h))
+    (if (gt32 (dbuf_len v) 0)
+      (then
+        (buf_push_buf (inout out) (read v))
+        (return)))
+    (if (gt32 (dbuf_len x) 0)
+      (then (buf_push_buf (inout out) (read x)))
+      (else
+        (buf_push_buf (inout out) (read h))
+        (buf_push_str (inout out) "/.cache")))
+    (buf_push_str (inout out) "/fragua/3d")))
+
+(const MSRC_BOX U32 0)
+(const MSRC_KICAD U32 1)
+(const MSRC_EASYEDA U32 2)
+(const MSRC_FILE U32 3)
+
+; What a part is drawn with. `turn` says how to seat it: the angle comes from the model
+; itself (explicit), or from where pads 1 and 2 are.
+(const SEAT_GIVEN U32 0)
+(const SEAT_CHIP U32 1)
+(const SEAT_ROW U32 2)
+
+(struct PartModel
+  (src U32)
+  (first U32)
+  (count U32)
+  (seat U32)
+  (rx F64)
+  (ry F64)
+  (rz F64)
+  (ox F64)
+  (oy F64)
+  (oz F64)
+  (kicad_rot Bool)) ; KiCad turns the other way round
+
+(fn part_model_box (params) (ret PartModel)
+  (body (return (PartModel MSRC_BOX 0 0 SEAT_GIVEN 0.0 0.0 0.0 0.0 0.0 0.0 false))))
+
+(fn imperial_metric (params (read k (DynBuf U8)) (w at U32) (w len U32)) (ret Str)
+  (body
+    (let (w sp) (StrSpan at len))
+    (if (span_eq_str (read k) sp "01005") (then (return "01005_0402")))
+    (if (span_eq_str (read k) sp "0201") (then (return "0201_0603")))
+    (if (span_eq_str (read k) sp "0402") (then (return "0402_1005")))
+    (if (span_eq_str (read k) sp "0603") (then (return "0603_1608")))
+    (if (span_eq_str (read k) sp "0805") (then (return "0805_2012")))
+    (if (span_eq_str (read k) sp "1206") (then (return "1206_3216")))
+    (if (span_eq_str (read k) sp "1210") (then (return "1210_3225")))
+    (if (span_eq_str (read k) sp "1806") (then (return "1806_4516")))
+    (if (span_eq_str (read k) sp "1812") (then (return "1812_4532")))
+    (if (span_eq_str (read k) sp "2010") (then (return "2010_5025")))
+    (if (span_eq_str (read k) sp "2512") (then (return "2512_6332")))
+    (return "")))
+
+; KiCad library file for a footprint known by name, and how it sits. False when none is known.
+(struct KicadGuess
+  (ok Bool)
+  (seat U32))
+
+(fn kicad_model_name (params (read p Project) (w fi U32) (inout rel (DynBuf U8))) (ret KicadGuess)
+  (body
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (let (1 k) (dbuf_new U8 64))
+    (defer (dbuf_free k))
+    (proj_span_push (read p) (get f key) (inout k))
+    (let (w n) (dbuf_len k))
+    ; Names already in KiCad's style
+    (let (w folder) (kicad_folder_for (read k)))
+    (if (gt32 (str_len folder) 0)
+      (then
+        (buf_push_str (inout rel) folder)
+        (buf_push_str (inout rel) ".3dshapes/")
+        (buf_push_buf (inout rel) (read k))
+        (buf_push_str (inout rel) ".wrl")
+        (if (orb (buf_starts_with_str (read k) "R_") (orb (buf_starts_with_str (read k) "C_") (orb (buf_starts_with_str (read k) "L_") (orb (buf_starts_with_str (read k) "LED_") (buf_starts_with_str (read k) "D_")))))
+          (then (return (KicadGuess true SEAT_CHIP))))
+        (return (KicadGuess true SEAT_ROW))))
+    (for (i 0..n)
+      (let (w c) (ascii_lower (dbuf_get k i)))
+      (dbuf_set k i c)
+      (if (eq8 c '-') (then (dbuf_set k i '_'))))
+    ; r0603, c_0402_x7r, led_0805, fb0603
+    (var a U32 0)
+    (while (lt32 a n)
+      (if (u8_is_digit (dbuf_get k a)) (then (break)))
+      (assign a (add32 a 1)))
+    (var e U32 a)
+    (while (lt32 e n)
+      (if (notb (u8_is_digit (dbuf_get k e))) (then (break)))
+      (assign e (add32 e 1)))
+    (var pre U32 a)
+    (if (gt32 pre 1) (then (if (eq8 (dbuf_get k (sub32 pre 1)) '_') (then (assign pre (sub32 pre 1))))))
+    (let (w size) (imperial_metric (read k) a (sub32 e a)))
+    (if (gt32 (str_len size) 0)
+      (then
+        (let (w sp) (StrSpan 0 pre))
+        (var dir Str "")
+        (var letter Str "")
+        (if (orb (span_eq_str (read k) sp "r") (span_eq_str (read k) sp "res")) (then (assign dir "Resistor_SMD") (assign letter "R_")))
+        (if (orb (span_eq_str (read k) sp "c") (span_eq_str (read k) sp "cap")) (then (assign dir "Capacitor_SMD") (assign letter "C_")))
+        (if (orb (span_eq_str (read k) sp "l") (span_eq_str (read k) sp "fb")) (then (assign dir "Inductor_SMD") (assign letter "L_")))
+        (if (span_eq_str (read k) sp "led") (then (assign dir "LED_SMD") (assign letter "LED_")))
+        (if (gt32 (str_len dir) 0)
+          (then
+            (buf_push_str (inout rel) dir)
+            (buf_push_str (inout rel) ".3dshapes/")
+            (buf_push_str (inout rel) letter)
+            (buf_push_str (inout rel) size)
+            (buf_push_str (inout rel) "Metric.wrl")
+            (return (KicadGuess true SEAT_CHIP))))))
+    ; header_1x04, header_2x10_2.54
+    (if (buf_starts_with_str (read k) "header_")
+      (then
+        (if (notb (buf_has_str (read k) "1.27"))
+          (then
+            (if (lt32 e n)
+              (then
+                (if (eq8 (dbuf_get k e) 'x')
+                  (then
+                    (var e2 U32 (add32 e 1))
+                    (while (lt32 e2 n)
+                      (if (notb (u8_is_digit (dbuf_get k e2))) (then (break)))
+                      (assign e2 (add32 e2 1)))
+                    (buf_push_str (inout rel) "Connector_PinHeader_2.54mm.3dshapes/PinHeader_")
+                    (buf_push_span (inout rel) (read k) (StrSpan a (sub32 (add32 e 1) a)))
+                    (if (eq32 (sub32 e2 e) 2) (then (dbuf_push rel '0')))
+                    (buf_push_span (inout rel) (read k) (StrSpan (add32 e 1) (sub32 e2 (add32 e 1))))
+                    (buf_push_str (inout rel) "_P2.54mm_Vertical.wrl")
+                    (return (KicadGuess true SEAT_ROW))))))))))
+    (let (w alias) (kicad_alias (read k)))
+    (buf_push_str (inout rel) alias)
+    (return (KicadGuess (gt32 (str_len alias) 0) SEAT_ROW))))
+
+(fn kicad_folder_for (params (read k (DynBuf U8))) (ret Str)
+  (body
+    (if (notb (orb (buf_has_str (read k) "Metric") (orb (buf_has_str (read k) "mm") (orb (buf_starts_with_str (read k) "SOT-") (orb (buf_starts_with_str (read k) "D_") (buf_starts_with_str (read k) "TO-")))))) (then (return "")))
+    (if (buf_starts_with_str (read k) "R_") (then (return "Resistor_SMD")))
+    (if (buf_starts_with_str (read k) "C_") (then (return "Capacitor_SMD")))
+    (if (buf_starts_with_str (read k) "L_") (then (return "Inductor_SMD")))
+    (if (buf_starts_with_str (read k) "LED_") (then (return "LED_SMD")))
+    (if (buf_starts_with_str (read k) "D_SO") (then (return "Diode_SMD")))
+    (if (buf_starts_with_str (read k) "D_SM") (then (return "Diode_SMD")))
+    (if (orb (buf_starts_with_str (read k) "SOT-") (buf_starts_with_str (read k) "TO-252")) (then (return "Package_TO_SOT_SMD")))
+    (if (orb (buf_starts_with_str (read k) "SOIC-") (orb (buf_starts_with_str (read k) "TSSOP-") (orb (buf_starts_with_str (read k) "SSOP-") (buf_starts_with_str (read k) "MSOP-")))) (then (return "Package_SO")))
+    (if (orb (buf_starts_with_str (read k) "QFN-") (buf_starts_with_str (read k) "DFN-")) (then (return "Package_DFN_QFN")))
+    (if (orb (buf_starts_with_str (read k) "LQFP-") (buf_starts_with_str (read k) "TQFP-")) (then (return "Package_QFP")))
+    (if (buf_starts_with_str (read k) "PinHeader_") (then (if (buf_has_str (read k) "P2.54mm") (then (return "Connector_PinHeader_2.54mm")))))
+    (return "")))
+
+(fn kicad_alias (params (read k (DynBuf U8))) (ret Str)
+  (body
+    (if (orb (buf_has_str (read k) "w25q16_soic8") (orb (buf_eq_str (read k) "soic8") (orb (buf_eq_str (read k) "soic_8") (buf_eq_str (read k) "sop8"))))
+      (then (return "Package_SO.3dshapes/SOIC-8_3.9x4.9mm_P1.27mm.wrl")))
+    (if (orb (buf_eq_str (read k) "soic16") (buf_eq_str (read k) "soic_16")) (then (return "Package_SO.3dshapes/SOIC-16_3.9x9.9mm_P1.27mm.wrl")))
+    (if (orb (buf_eq_str (read k) "tssop8") (buf_eq_str (read k) "tssop_8")) (then (return "Package_SO.3dshapes/TSSOP-8_3x3mm_P0.65mm.wrl")))
+    (if (buf_has_str (read k) "qfn56") (then (return "Package_DFN_QFN.3dshapes/QFN-56-1EP_7x7mm_P0.4mm_EP5.6x5.6mm.wrl")))
+    (if (buf_has_str (read k) "qfn48") (then (return "Package_DFN_QFN.3dshapes/QFN-48-1EP_6x6mm_P0.4mm_EP4.3x4.3mm.wrl")))
+    (if (buf_has_str (read k) "qfn32") (then (return "Package_DFN_QFN.3dshapes/QFN-32-1EP_5x5mm_P0.5mm_EP3.1x3.1mm.wrl")))
+    (if (buf_has_str (read k) "qfn24") (then (return "Package_DFN_QFN.3dshapes/QFN-24-1EP_4x4mm_P0.5mm_EP2.6x2.6mm.wrl")))
+    (if (buf_has_str (read k) "qfn20") (then (return "Package_DFN_QFN.3dshapes/QFN-20-1EP_4x4mm_P0.5mm_EP2.5x2.5mm.wrl")))
+    (if (buf_has_str (read k) "qfn16") (then (return "Package_DFN_QFN.3dshapes/QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm.wrl")))
+    (if (orb (buf_has_str (read k) "sot23_5") (buf_has_str (read k) "sot_23_5")) (then (return "Package_TO_SOT_SMD.3dshapes/SOT-23-5.wrl")))
+    (if (orb (buf_has_str (read k) "sot23_6") (buf_has_str (read k) "sot_23_6")) (then (return "Package_TO_SOT_SMD.3dshapes/SOT-23-6.wrl")))
+    (if (orb (buf_has_str (read k) "sot23") (buf_has_str (read k) "sot_23")) (then (return "Package_TO_SOT_SMD.3dshapes/SOT-23.wrl")))
+    (if (orb (buf_has_str (read k) "xtal_3225") (buf_has_str (read k) "crystal_3225")) (then (return "Crystal.3dshapes/Crystal_SMD_3225-4Pin_3.2x2.5mm.wrl")))
+    (if (buf_has_str (read k) "sw_smd_4x4") (then (return "Button_Switch_SMD.3dshapes/SW_SPST_B3U-1000P.wrl")))
+    (return "")))
+
+; Model for part `fi`; a box, with the reason in `why`, when none can be had.
+(fn models_for (params (inout m ModelSet) (read p Project) (w fi U32) (w o ModelOpts) (read cache (DynBuf U8)) (inout why (DynBuf U8))) (ret PartModel)
+  (body
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (let (1 mk) (dbuf_new U8 128))
+    (let (1 rel) (dbuf_new U8 128))
+    (let (1 path) (dbuf_new U8 256))
+    (defer (dbuf_free mk) (dbuf_free rel) (dbuf_free path))
+    (proj_span_push (read p) (get f model) (inout mk))
+    (var q PartModel (part_model_box))
+    (if (buf_starts_with_str (read mk) "easyeda:")
+      (then
+        (if (notb (get o easyeda)) (then (buf_push_str (inout why) "EasyEDA models are switched off") (return q)))
+        ; easyeda:UUID:rx,ry,rz:x,y,z
+        (var at U32 8)
+        (while (lt32 at (dbuf_len mk))
+          (if (eq8 (dbuf_get mk at) ':') (then (break)))
+          (dbuf_push rel (dbuf_get mk at))
+          (assign at (add32 at 1)))
+        (if (notb (all_alnum (read rel))) (then (buf_push_str (inout why) "bad model name") (return q)))
+        (assign q (model_six (read mk) at q))
+        (set! q src MSRC_EASYEDA)
+        (if (notb (model_fetch (read cache) "easyeda" (read rel) "https://modules.easyeda.com/3dmodel/" ".obj" (get o offline) (inout path) (inout why))) (then (return (part_model_box))))
+        (return (models_use (inout m) (read path) q (inout why)))))
+    (if (gt32 (dbuf_len mk) 0)
+      (then
+        (let (w cut) (buf_find_byte_or_end (read mk) '@'))
+        (let (1 raw) (dbuf_new U8 128))
+        (buf_push_span (inout raw) (read mk) (StrSpan 0 cut))
+        (model_rel_clean (read raw) (inout rel))
+        (dbuf_free raw)
+        (assign q (model_six (read mk) cut q))
+        (set! q kicad_rot true)
+        ; A file of one's own, by its full path
+        (if (andb (eq32 (os_stat_kind rel) 1) (orb (path_has_ext (read rel) ".wrl") (path_has_ext (read rel) ".obj")))
+          (then
+            (set! q src MSRC_FILE)
+            (return (models_use (inout m) (read rel) q (inout why)))))
+        (set! q src MSRC_KICAD))
+      (else
+        (let (w g) (kicad_model_name (read p) fi (inout rel)))
+        (if (notb (get g ok)) (then (buf_push_str (inout why) "no model known for this footprint") (return q)))
+        (set! q seat (get g seat))
+        (set! q src MSRC_KICAD)))
+    (if (notb (get o kicad)) (then (buf_push_str (inout why) "KiCad models are switched off") (return (part_model_box))))
+    (if (notb (model_rel_ok (read rel))) (then (buf_push_str (inout why) "the model is a file this computer does not have") (return (part_model_box))))
+    (if (notb (model_fetch (read cache) "kicad-packages3d" (read rel) "https://raw.githubusercontent.com/KiCad/kicad-packages3D/master/" "" (get o offline) (inout path) (inout why))) (then (return (part_model_box))))
+    (return (models_use (inout m) (read path) q (inout why)))))
+
+(fn buf_find_byte_or_end (params (read b (DynBuf U8)) (w c U8)) (ret U32)
+  (body
+    (for (i 0.. (dbuf_len b)) (if (eq8 (dbuf_get b i) c) (then (return i))))
+    (return (dbuf_len b))))
+
+; Turn and shift written after the name as up to six numbers.
+(fn model_six (params (read b (DynBuf U8)) (w from U32) (w q0 PartModel)) (ret PartModel)
+  (body
+    (let (1 v) (dbuf_new F64 8))
+    (defer (dbuf_free v))
+    (let (w n) (dbuf_len b))
+    (var at U32 from)
+    (while (lt32 at n)
+      (let (w c) (dbuf_get b at))
+      (if (orb (eq8 c ':') (orb (eq8 c '@') (eq8 c ','))) (then (assign at (add32 at 1)) (continue)))
+      (var e U32 at)
+      (while (lt32 e n)
+        (let (w d) (dbuf_get b e))
+        (if (orb (eq8 d ':') (orb (eq8 d '@') (eq8 d ','))) (then (break)))
+        (assign e (add32 e 1)))
+      (dbuf_push v (m3_num (read b) (StrSpan at (sub32 e at))))
+      (assign at e))
+    (while (lt32 (dbuf_len v) 6) (dbuf_push v 0.0))
+    (var q PartModel q0)
+    (set! q rx (dbuf_get v 0))
+    (set! q ry (dbuf_get v 1))
+    (set! q rz (dbuf_get v 2))
+    (set! q ox (dbuf_get v 3))
+    (set! q oy (dbuf_get v 4))
+    (set! q oz (dbuf_get v 5))
+    (return q)))
+
+; `q` with the triangles of `path`, read only the first time.
+(fn models_use (params (inout m ModelSet) (read path (DynBuf U8)) (w q0 PartModel) (inout why (DynBuf U8))) (ret PartModel)
+  (body
+    (var q PartModel q0)
+    (for (i 0.. (dbuf_len (field m files)))
+      (let (w f) (dbuf_get (field m files) i))
+      (if (span_eq_buf2 (read (field m names)) (get f path) (read path))
+        (then
+          (if (eq32 (get f count) 0)
+            (then
+              (buf_push_span (inout why) (read (field m names)) (get f why))
+              (return (part_model_box))))
+          (set! q first (get f first))
+          (set! q count (get f count))
+          (return q))))
+    (let (w first) (dbuf_len (field m tris)))
+    (let (w off) (dbuf_len (field m names)))
+    (buf_push_buf (inout (field m names)) (read path))
+    (let (w w0) (dbuf_len why))
+    (let (w ok) (models_load_file (inout m) (read path) (inout why)))
+    (var count U32 (sub32 (dbuf_len (field m tris)) first))
+    (let (w off2) (dbuf_len (field m names)))
+    (if (notb ok)
+      (then
+        (assign count 0)
+        (buf_push_span (inout (field m names)) (read why) (StrSpan w0 (sub32 (dbuf_len why) w0)))))
+    (dbuf_push (field m files) (M3File (StrSpan off (sub32 off2 off)) first count (StrSpan off2 (sub32 (dbuf_len (field m names)) off2))))
+    (if (notb ok) (then (return (part_model_box))))
+    (set! q first first)
+    (set! q count count)
+    (return q)))
+
+(fn span_eq_buf2 (params (read a (DynBuf U8)) (w sp StrSpan) (read b (DynBuf U8))) (ret Bool)
+  (body
+    (if (ne32 (get sp len) (dbuf_len b)) (then (return false)))
+    (for (i 0.. (get sp len))
+      (if (ne8 (dbuf_get a (add32 (get sp off) i)) (dbuf_get b i)) (then (return false))))
+    (return true)))

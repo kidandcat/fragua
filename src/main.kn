@@ -12,6 +12,7 @@
 (import "script.kn")
 (import "mcp.kn")
 (import "render.kn")
+(import "render3d.kn")
 
 (fn print_cli_help (params) (ret Unit)
   (body
@@ -116,7 +117,7 @@
       (then
         (if (lt32 argc 4)
           (then
-            (stderr_writeln_str "usage: fragua render <board.fragua|demo> <out.png|out.svg> [view=top|bottom|copper|<LAYER>|all] [width=] [scale=] [crop=x0,y0,x1,y1] [net=] [marks=on|off] [refs=on|off]")
+            (stderr_writeln_str "usage: fragua render <board.fragua|demo> <out.png|out.svg> [view=top|bottom|copper|<LAYER>|all|3d] [width=] [scale=] [crop=x0,y0,x1,y1] [net=] [marks=on|off] [refs=on|off]")
             (return 1)))
         (let (1 src_path) (dbuf_new U8 128))
         (let (1 out_path) (dbuf_new U8 128))
@@ -130,12 +131,20 @@
             (return 1))
           ((Ok p)
             (var o RenderOpts (render_opts_default))
+            (var o3 Render3dOpts (render3d_opts_default))
+            (var is3 Bool false)
+            (for (k 4..argc) (if (orb (cli_arg_eq k "view=3d") (cli_arg_eq k "--3d")) (then (assign is3 true))))
             (var bad U32 0)
             (let (1 tok) (dbuf_new U8 64))
             (for (k 4..argc)
+              (if (cli_arg_eq k "--3d") (then (continue)))
               (dbuf_clear tok)
               (let (w _t) (cli_arg_push k (inout tok)))
-              (if (notb (render_parse_opt (read p) (read tok) (StrSpan 0 (dbuf_len tok)) (inout o)))
+              (var fine Bool false)
+              (if is3
+                (then (assign fine (render3d_parse_opt (read tok) (StrSpan 0 (dbuf_len tok)) (inout o3))))
+                (else (assign fine (render_parse_opt (read p) (read tok) (StrSpan 0 (dbuf_len tok)) (inout o)))))
+              (if (notb fine)
                 (then
                   (stderr_write_str "error: bad render option: ")
                   (stderr_writeln_buf (read tok))
@@ -144,7 +153,11 @@
             (dbuf_free tok)
             (if (eq32 bad 0)
               (then
-                (if (render_to_file (inout p) o (read out_path) (inout rep))
+                (var done Bool false)
+                (if is3
+                  (then (assign done (render_3d_to_file (read p) o3 (read out_path) (inout rep))))
+                  (else (assign done (render_to_file (inout p) o (read out_path) (inout rep)))))
+                (if done
                   (then (stdout_write_str "wrote ") (stdout_write_buf (read rep)))
                   (else (stderr_write_str "error: ") (stderr_write_buf (read rep)) (assign bad 1)))))
             (project_free p)

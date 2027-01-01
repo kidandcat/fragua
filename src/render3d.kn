@@ -1,0 +1,1011 @@
+; Fragua — 3D picture of the finished board, as a PNG.
+;
+; The board face is the same picture `render view=top` draws (so it comes from the Gerber
+; files), laid on a slab with the real outline, holes and thickness. Parts use the
+; manufacturer's or KiCad's 3D model when there is one; the rest are drawn as simple bodies
+; with their real height if it was given, or an estimated one. The report says which is which.
+
+(import "github.com/kidandcat/kernite/std/math3d.kn")
+
+(import "github.com/kidandcat/kernite/std/str.kn")
+
+(import "model.kn")
+
+(import "render.kn")
+
+(import "heights.kn")
+
+(import "model3d.kn")
+
+(import "partbuild.kn")
+
+(struct Render3dOpts
+  (width U32)
+  (height U32) ; 0 = from the shape of the board
+  (samples U32)
+  (bottom Bool)
+  (kicad Bool)
+  (easyeda Bool)
+  (offline Bool)
+  (azimuth F64) ; degrees from the front; FRAGUA default when above 360
+  (elevation F64))
+
+(fn render3d_opts_default (params) (ret Render3dOpts)
+  (body (return (Render3dOpts 1600 0 2 false true true false 999.0 40.0))))
+
+(const R3_USAGE Str "view=3d [side=top|bottom] [width=PX] [height=PX] [samples=1..3] [models=kicad,easyeda|none] [offline=on|off] [azimuth=DEG] [elevation=DEG]")
+
+; True when one of the words asks for the 3D picture.
+(fn render3d_wants (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w from U32)) (ret Bool)
+  (body
+    (for (k from (dbuf_len toks))
+      (if (tok_is (read line) (dbuf_get toks k) "view=3d") (then (return true))))
+    (return false)))
+
+(fn render3d_parse_opt (params (read line (DynBuf U8)) (w sp StrSpan) (inout o Render3dOpts)) (ret Bool)
+  (body
+    (if (tok_is (read line) sp "view=3d") (then (return true)))
+    (match (rd_opt_val (read line) sp "side=")
+      (None)
+      ((Some v)
+        (if (span_eq_str (read line) v "top") (then (set! o bottom false) (return true)))
+        (if (span_eq_str (read line) v "bottom") (then (set! o bottom true) (return true)))
+        (return false)))
+    (match (rd_opt_val (read line) sp "offline=")
+      (None)
+      ((Some v)
+        (match (rd_opt_bool (read line) v)
+          (None (return false))
+          ((Some b) (set! o offline b) (return true)))))
+    (match (rd_opt_val (read line) sp "models=")
+      (None)
+      ((Some v)
+        (set! o kicad false)
+        (set! o easyeda false)
+        (if (span_eq_str (read line) v "none") (then (return true)))
+        (if (span_eq_str (read line) v "kicad") (then (set! o kicad true) (return true)))
+        (if (orb (span_eq_str (read line) v "easyeda") (span_eq_str (read line) v "lcsc")) (then (set! o easyeda true) (return true)))
+        (if (orb (span_eq_str (read line) v "kicad,easyeda") (orb (span_eq_str (read line) v "easyeda,kicad") (span_eq_str (read line) v "all")))
+          (then
+            (set! o kicad true)
+            (set! o easyeda true)
+            (return true)))
+        (return false)))
+    (for (k 0..5)
+      (var key Str "width=")
+      (var lo F64 64.0)
+      (var hi F64 8192.0)
+      (if (eq32 k 1) (then (assign key "height=")))
+      (if (eq32 k 2) (then (assign key "samples=") (assign lo 1.0) (assign hi 3.0)))
+      (if (eq32 k 3) (then (assign key "azimuth=") (assign lo (negf64 360.0)) (assign hi 360.0)))
+      (if (eq32 k 4) (then (assign key "elevation=") (assign lo 5.0) (assign hi 90.0)))
+      (match (rd_opt_val (read line) sp key)
+        (None)
+        ((Some v)
+          (match (rd_opt_mm (read line) v)
+            (None (return false))
+            ((Some x)
+              (if (orb (ltf64 x lo) (gtf64 x hi)) (then (return false)))
+              (if (eq32 k 0) (then (set! o width (cast U32 x))))
+              (if (eq32 k 1) (then (set! o height (cast U32 x))))
+              (if (eq32 k 2) (then (set! o samples (cast U32 x))))
+              (if (eq32 k 3) (then (set! o azimuth x)))
+              (if (eq32 k 4) (then (set! o elevation (minf64 x 89.5))))
+              (return true))))))
+    (return false)))
+
+; ---- Scene ------------------------------------------------------------------
+
+(struct R3Col
+  (r F64)
+  (g F64)
+  (b F64)
+  (metal F64))
+
+(struct R3Tri
+  (a Vec3)
+  (b Vec3)
+  (c Vec3)
+  (col R3Col)
+  (tex Bool)) ; coloured by the picture of the board face
+
+(struct R3Frame ; where a part sits
+  (x F64)
+  (y F64)
+  (c F64)
+  (s F64)
+  (top Bool)
+  (thick F64))
+
+(fn r3_hex (params (w h U32) (w metal F64)) (ret R3Col)
+  (body
+    (return (R3Col
+        (divf64 (cast F64 (and32 (shr32 h 16) 0xFF)) 255.0)
+        (divf64 (cast F64 (and32 (shr32 h 8) 0xFF)) 255.0)
+        (divf64 (cast F64 (and32 h 0xFF)) 255.0)
+        metal))))
+
+(fn r3_at (params (w f R3Frame) (w x F64) (w y F64) (w z F64)) (ret Vec3)
+  (body
+    (var wz F64 z)
+    (if (notb (get f top)) (then (assign wz (subf64 (negf64 (get f thick)) z))))
+    (return (Vec3
+        (addf64 (get f x) (subf64 (mulf64 (get f c) x) (mulf64 (get f s) y)))
+        (addf64 (get f y) (addf64 (mulf64 (get f s) x) (mulf64 (get f c) y)))
+        wz))))
+
+(fn r3_quad (params (inout t (DynBuf R3Tri)) (w a Vec3) (w b Vec3) (w c Vec3) (w d Vec3) (w col R3Col)) (ret Unit)
+  (body
+    (dbuf_push t (R3Tri a b c col false))
+    (dbuf_push t (R3Tri a c d col false))))
+
+; Box between heights z0 and z1, centre cx,cy; `in` shrinks the top on every side.
+(fn r3_box (params (inout t (DynBuf R3Tri)) (w f R3Frame) (w cx F64) (w cy F64) (w hx F64) (w hy F64) (w in F64) (w z0 F64) (w z1 F64) (w col R3Col)) (ret Unit)
+  (body
+    (let (w ux) (subf64 hx in))
+    (let (w uy) (subf64 hy in))
+    (let (w a0) (r3_at f (subf64 cx hx) (subf64 cy hy) z0))
+    (let (w b0) (r3_at f (addf64 cx hx) (subf64 cy hy) z0))
+    (let (w c0) (r3_at f (addf64 cx hx) (addf64 cy hy) z0))
+    (let (w d0) (r3_at f (subf64 cx hx) (addf64 cy hy) z0))
+    (let (w a1) (r3_at f (subf64 cx ux) (subf64 cy uy) z1))
+    (let (w b1) (r3_at f (addf64 cx ux) (subf64 cy uy) z1))
+    (let (w c1) (r3_at f (addf64 cx ux) (addf64 cy uy) z1))
+    (let (w d1) (r3_at f (subf64 cx ux) (addf64 cy uy) z1))
+    (r3_quad (inout t) a1 b1 c1 d1 col)
+    (r3_quad (inout t) a0 b0 b1 a1 col)
+    (r3_quad (inout t) b0 c0 c1 b1 col)
+    (r3_quad (inout t) c0 d0 d1 c1 col)
+    (r3_quad (inout t) d0 a0 a1 d1 col)
+    (r3_quad (inout t) a0 b0 c0 d0 col)))
+
+(fn r3_cyl (params (inout t (DynBuf R3Tri)) (w f R3Frame) (w cx F64) (w cy F64) (w r F64) (w z0 F64) (w z1 F64) (w n U32) (w cap Bool) (w col R3Col)) (ret Unit)
+  (body
+    (var px F64 (addf64 cx r))
+    (var py F64 cy)
+    (let (w step) (divf64 MATH_TAU (cast F64 n)))
+    (for (k 1.. (add32 n 1))
+      (let (w a) (mulf64 (cast F64 k) step))
+      (let (w nx) (addf64 cx (mulf64 r (cosf64 a))))
+      (let (w ny) (addf64 cy (mulf64 r (sinf64 a))))
+      (let (w p1) (r3_at f px py z1))
+      (let (w q1) (r3_at f nx ny z1))
+      (let (w p0) (r3_at f px py z0))
+      (let (w q0) (r3_at f nx ny z0))
+      (r3_quad (inout t) p0 q0 q1 p1 col)
+      (if cap (then (dbuf_push t (R3Tri (r3_at f cx cy z1) p1 q1 col false))))
+      (assign px nx)
+      (assign py ny))))
+
+; ---- Board ------------------------------------------------------------------
+
+(fn r3_thickness (params (read p Project)) (ret F64)
+  (body
+    (var t F64 0.0)
+    (for (i 0.. (dbuf_len (field p stackup)))
+      (let (w l) (dbuf_get (field p stackup) i))
+      (assign t (addf64 t (divf64 (cast F64 (get l diel_um)) 1000.0)))
+      (assign t (addf64 t (mulf64 (divf64 (cast F64 (get l copper_oz_x10)) 10.0) 0.035))))
+    (if (orb (ltf64 t 0.4) (gtf64 t 6.0)) (then (return 1.6)))
+    (return t)))
+
+(fn r3_walls (params (inout t (DynBuf R3Tri)) (read ring (DynBuf PointNm)) (w thick F64)) (ret Unit)
+  (body
+    (let (w col) (r3_hex 0xB9A568 0.0))
+    (let (w n) (dbuf_len ring))
+    (for (i 0..n)
+      (let (w a) (dbuf_get ring i))
+      (let (w b) (dbuf_get ring (mod32 (add32 i 1) n)))
+      (let (w ax) (nm_to_mm (get a x)))
+      (let (w ay) (nm_to_mm (get a y)))
+      (let (w bx) (nm_to_mm (get b x)))
+      (let (w by) (nm_to_mm (get b y)))
+      (r3_quad (inout t) (Vec3 ax ay (negf64 thick)) (Vec3 bx by (negf64 thick)) (Vec3 bx by 0.0) (Vec3 ax ay 0.0) col))))
+
+(fn r3_hole (params (inout t (DynBuf R3Tri)) (w x I64) (w y I64) (w d I64) (w thick F64) (w plated Bool)) (ret Unit)
+  (body
+    (let (w f) (R3Frame (nm_to_mm x) (nm_to_mm y) 1.0 0.0 true thick))
+    (var col R3Col (r3_hex 0xB9A568 0.0))
+    (if plated (then (assign col (r3_hex 0xC79A4A 0.3))))
+    (var n U32 12)
+    (if (gti64 d 900000) (then (assign n 24)))
+    (if (gti64 d 3000000) (then (assign n 48)))
+    (r3_cyl (inout t) f 0.0 0.0 (divf64 (nm_to_mm d) 2.0) (negf64 thick) 0.0 n false col)))
+
+(fn r3_board (params (read p Project) (inout t (DynBuf R3Tri)) (w thick F64) (w bottom Bool)) (ret Unit)
+  (body
+    (let (w ow) (nm_to_mm (get p outline_w_nm)))
+    (let (w oh) (nm_to_mm (get p outline_h_nm)))
+    (var z F64 0.0)
+    (if bottom (then (assign z (negf64 thick))))
+    (let (w g) (r3_hex 0x0A4A2C 0.0))
+    (dbuf_push t (R3Tri (Vec3 0.0 0.0 z) (Vec3 ow 0.0 z) (Vec3 ow oh z) g true))
+    (dbuf_push t (R3Tri (Vec3 0.0 0.0 z) (Vec3 ow oh z) (Vec3 0.0 oh z) g true))
+    (let (1 ring) (dbuf_new PointNm 64))
+    (proj_outline_ring (read p) (inout ring))
+    (r3_walls (inout t) (read ring) thick)
+    (for (i 0.. (dbuf_len (field p cutouts)))
+      (dbuf_clear ring)
+      (proj_cutout_ring (read p) i (inout ring))
+      (r3_walls (inout t) (read ring) thick))
+    (dbuf_free ring)
+    (for (i 0.. (dbuf_len (field p vias)))
+      (let (w v) (dbuf_get (field p vias) i))
+      (r3_hole (inout t) (get v x_nm) (get v y_nm) (get v drill_nm) thick true))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (gti64 (get pd drill_nm) 0)
+        (then
+          (let (w c) (pad_world_center (dbuf_get (field p footprints) (get pd fp_idx)) pd))
+          (r3_hole (inout t) (get c x) (get c y) (get pd drill_nm) thick (notb (pad_is_npth pd))))))
+    (for (i 0.. (dbuf_len (field p holes)))
+      (let (w h) (dbuf_get (field p holes) i))
+      (r3_hole (inout t) (get h x_nm) (get h y_nm) (get h diam_nm) thick false))))
+
+; ---- Parts ------------------------------------------------------------------
+
+(struct R3Pads ; pads of a part, in its own frame, mm
+  (n U32)
+  (drilled U32)
+  (x0 F64) ; outer box
+  (y0 F64)
+  (x1 F64)
+  (y1 F64)
+  (ix F64) ; half width of the gap between the left and right rows, from the centre
+  (iy F64)
+  (p1x F64)
+  (p1y F64)
+  (p2x F64)
+  (p2y F64))
+
+(fn r3_pads (params (read p Project) (w fi U32)) (ret R3Pads)
+  (body
+    (var q R3Pads (R3Pads 0 0 1.0e9 1.0e9 (negf64 1.0e9) (negf64 1.0e9) 1.0e9 1.0e9 0.0 0.0 0.0 0.0))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (ne32 (get pd fp_idx) fi) (then (continue)))
+      (if (pad_is_npth pd) (then (continue)))
+      (let (w x) (nm_to_mm (get pd ox_nm)))
+      (let (w y) (nm_to_mm (get pd oy_nm)))
+      (let (w hw) (divf64 (nm_to_mm (get pd w_nm)) 2.0))
+      (let (w hh) (divf64 (nm_to_mm (get pd h_nm)) 2.0))
+      (if (eq32 (get q n) 0) (then (set! q p1x x) (set! q p1y y)))
+      (if (eq32 (get q n) 1) (then (set! q p2x x) (set! q p2y y)))
+      (if (proj_span_eq_str (read p) (get pd num) "1") (then (set! q p1x x) (set! q p1y y)))
+      (if (proj_span_eq_str (read p) (get pd num) "2") (then (set! q p2x x) (set! q p2y y)))
+      (set! q n (add32 (get q n) 1))
+      (if (gti64 (get pd drill_nm) 0) (then (set! q drilled (add32 (get q drilled) 1))))
+      (set! q x0 (minf64 (get q x0) (subf64 x hw)))
+      (set! q y0 (minf64 (get q y0) (subf64 y hh)))
+      (set! q x1 (maxf64 (get q x1) (addf64 x hw)))
+      (set! q y1 (maxf64 (get q y1) (addf64 y hh))))
+    ; Gaps, measured from the middle of the pad box
+    (let (w cx) (divf64 (addf64 (get q x0) (get q x1)) 2.0))
+    (let (w cy) (divf64 (addf64 (get q y0) (get q y1)) 2.0))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (ne32 (get pd fp_idx) fi) (then (continue)))
+      (let (w gx) (subf64 (absf64 (subf64 (nm_to_mm (get pd ox_nm)) cx)) (divf64 (nm_to_mm (get pd w_nm)) 2.0)))
+      (let (w gy) (subf64 (absf64 (subf64 (nm_to_mm (get pd oy_nm)) cy)) (divf64 (nm_to_mm (get pd h_nm)) 2.0)))
+      (if (gtf64 gx 0.1) (then (set! q ix (minf64 (get q ix) gx))))
+      (if (gtf64 gy 0.1) (then (set! q iy (minf64 (get q iy) gy)))))
+    (return q)))
+
+(fn r3_model (params (read m ModelSet) (w q PartModel) (read p Project) (w fi U32) (w fr R3Frame) (inout t (DynBuf R3Tri))) (ret Unit)
+  (body
+    (let (w pd) (r3_pads (read p) fi))
+    (let (w dx) (subf64 (get pd p2x) (get pd p1x)))
+    (let (w dy) (subf64 (get pd p2y) (get pd p1y)))
+    (var sx F64 1.0)
+    (if (notb (get fr top)) (then (assign sx (negf64 1.0))))
+    ; Seat: turn so that pads 1 and 2 match the model's own
+    (var seat F64 0.0)
+    (var cx F64 0.0)
+    (var cy F64 0.0)
+    (if (eq32 (get q seat) SEAT_CHIP)
+      (then
+        (assign seat (atan2f64 (mulf64 dy sx) (mulf64 dx sx)))
+        (assign cx (divf64 (addf64 (get pd x0) (get pd x1)) 2.0))
+        (assign cy (divf64 (addf64 (get pd y0) (get pd y1)) 2.0))))
+    (if (eq32 (get q seat) SEAT_ROW)
+      (then
+        (assign seat (atan2f64 dx (negf64 dy)))
+        (if (gt32 (get pd drilled) 0)
+          (then (assign cx (get pd p1x)) (assign cy (get pd p1y)))
+          (else
+            (assign cx (divf64 (addf64 (get pd x0) (get pd x1)) 2.0))
+            (assign cy (divf64 (addf64 (get pd y0) (get pd y1)) 2.0))))
+        ; rows are square to the part
+        (assign seat (mulf64 MATH_HALF_PI (floorf64 (addf64 (divf64 seat MATH_HALF_PI) 0.5))))))
+    (var k F64 MATH_DEG2RAD)
+    (if (get q kicad_rot) (then (assign k (negf64 MATH_DEG2RAD))))
+    (let (w ax) (mulf64 (get q rx) k))
+    (let (w ay) (mulf64 (get q ry) k))
+    (let (w az) (mulf64 (get q rz) k))
+    (let (w ss) (sinf64 seat))
+    (let (w sc) (cosf64 seat))
+    (for (i 0.. (get q count))
+      (let (w tr) (dbuf_get (field m tris) (add32 (get q first) i)))
+      (let (w mt) (dbuf_get (field m mats) (get tr mat)))
+      (if (get mt clear) (then (continue)))
+      (var v0 Vec3 (vec3_zero))
+      (var v1 Vec3 (vec3_zero))
+      (var v2 Vec3 (vec3_zero))
+      (for (e 0..3)
+        (var vi U32 (get tr a))
+        (if (eq32 e 1) (then (assign vi (get tr b))))
+        (if (eq32 e 2) (then (assign vi (get tr c))))
+        (let (w v) (r3_turn (dbuf_get (field m verts) vi) ax ay az))
+        (let (w mx) (mulf64 sx (addf64 (get v x) (get q ox))))
+        (let (w my) (addf64 (get v y) (get q oy)))
+        (let (w lx) (addf64 cx (subf64 (mulf64 sc mx) (mulf64 ss my))))
+        (let (w ly) (addf64 cy (addf64 (mulf64 ss mx) (mulf64 sc my))))
+        (let (w o) (r3_at fr lx ly (addf64 (get v z) (get q oz))))
+        (if (eq32 e 0) (then (assign v0 o)))
+        (if (eq32 e 1) (then (assign v1 o)))
+        (if (eq32 e 2) (then (assign v2 o))))
+      (dbuf_push t (R3Tri v0 v1 v2 (R3Col (get mt r) (get mt g) (get mt b) (get mt metal)) false)))))
+
+; X, then Y, then Z.
+(fn r3_turn (params (w v Vec3) (w ax F64) (w ay F64) (w az F64)) (ret Vec3)
+  (body
+    (let (w y1) (subf64 (mulf64 (get v y) (cosf64 ax)) (mulf64 (get v z) (sinf64 ax))))
+    (let (w z1) (addf64 (mulf64 (get v y) (sinf64 ax)) (mulf64 (get v z) (cosf64 ax))))
+    (let (w x2) (addf64 (mulf64 (get v x) (cosf64 ay)) (mulf64 z1 (sinf64 ay))))
+    (let (w z2) (subf64 (mulf64 z1 (cosf64 ay)) (mulf64 (get v x) (sinf64 ay))))
+    (return (Vec3
+        (subf64 (mulf64 x2 (cosf64 az)) (mulf64 y1 (sinf64 az)))
+        (addf64 (mulf64 x2 (sinf64 az)) (mulf64 y1 (cosf64 az)))
+        z2))))
+
+(fn r3_has (params (read p Project) (w sp StrSpan) (w a Str)) (ret Bool)
+  (body
+    (let (1 t) (dbuf_new U8 32))
+    (proj_span_push (read p) sp (inout t))
+    (for (i 0.. (dbuf_len t))
+      (let (w c) (ascii_lower (dbuf_get t i)))
+      (dbuf_set t i c))
+    (let (w r) (buf_has_str (read t) a))
+    (dbuf_free t)
+    (return r)))
+
+(fn r3_led_color (params (read p Project) (w v StrSpan)) (ret U32)
+  (body
+    (if (r3_has (read p) v "red") (then (return 0xE0453A)))
+    (if (r3_has (read p) v "green") (then (return 0x5CC46A)))
+    (if (r3_has (read p) v "blue") (then (return 0x4C7FE0)))
+    (if (orb (r3_has (read p) v "yellow") (r3_has (read p) v "amber")) (then (return 0xE8B93A)))
+    (return 0xE9E4C4)))
+
+; A plain body for part `fi`, `h` mm tall.
+(fn r3_body (params (read p Project) (w fi U32) (w fr R3Frame) (w h F64) (inout t (DynBuf R3Tri))) (ret Unit)
+  (body
+    (let (w f) (dbuf_get (field p footprints) fi))
+    (let (w g) (pack_guess (read p) fi))
+    (let (w q) (r3_pads (read p) fi))
+    (let (w sh) (get g shape))
+    (var cx F64 (nm_to_mm (get f body_ox_nm)))
+    (var cy F64 (nm_to_mm (get f body_oy_nm)))
+    (var hx F64 (divf64 (nm_to_mm (get f body_w_nm)) 2.0))
+    (var hy F64 (divf64 (nm_to_mm (get f body_h_nm)) 2.0))
+    (let (w tin) (r3_hex 0xC4C9CF 0.7))
+    (let (w black) (r3_hex 0x2B2C31 0.05))
+    (let (w any) (gt32 (get q n) 0))
+    (if any
+      (then
+        (let (w pcx) (divf64 (addf64 (get q x0) (get q x1)) 2.0))
+        (let (w pcy) (divf64 (addf64 (get q y0) (get q y1)) 2.0))
+        (let (w phx) (divf64 (subf64 (get q x1) (get q x0)) 2.0))
+        (let (w phy) (divf64 (subf64 (get q y1) (get q y0)) 2.0))
+        (if (orb (lef64 hx 0.0) (lef64 hy 0.0)) (then (assign cx pcx) (assign cy pcy) (assign hx phx) (assign hy phy)))
+        (if (orb (eq32 sh PK_CHIP) (orb (eq32 sh PK_DUAL) (orb (eq32 sh PK_QUAD) (eq32 sh PK_FLAT))))
+          (then
+            ; The stored body may be a courtyard that covers the pads: what is between or
+            ; under the pads is closer to the part itself.
+            (let (w covers) (andb (gef64 (addf64 hx 0.02) phx) (gef64 (addf64 hy 0.02) phy)))
+            (if covers
+              (then
+                (assign cx pcx)
+                (assign cy pcy)
+                (if (eq32 sh PK_DUAL)
+                  (then
+                    (let (w flat) (gtf64 (absf64 (subf64 (get q p2y) (get q p1y))) (absf64 (subf64 (get q p2x) (get q p1x)))))
+                    (if (andb flat (ltf64 (get q ix) 1.0e8)) (then (assign hx (get q ix)) (assign hy phy)))
+                    (if (andb (notb flat) (ltf64 (get q iy) 1.0e8)) (then (assign hy (get q iy)) (assign hx phx)))))
+                (if (eq32 sh PK_QUAD)
+                  (then
+                    (if (ltf64 (get q ix) 1.0e8) (then (assign hx (get q ix))))
+                    (if (ltf64 (get q iy) 1.0e8) (then (assign hy (get q iy))))))
+                (if (eq32 sh PK_FLAT) (then (assign hx (subf64 phx 0.08)) (assign hy (subf64 phy 0.08))))
+                (if (eq32 sh PK_CHIP) (then (assign hx (mulf64 phx 0.92)) (assign hy (mulf64 phy 0.92))))))))))
+    (if (orb (ltf64 hx 0.05) (ltf64 hy 0.05)) (then (return)))
+
+    (if (eq32 sh PK_CHIP)
+      (then
+        ; Along X when the pads are side by side
+        (let (w alongx) (gef64 (absf64 (subf64 (get q p2x) (get q p1x))) (absf64 (subf64 (get q p2y) (get q p1y)))))
+        (var l F64 hx)
+        (var wd F64 hy)
+        (if (notb alongx) (then (assign l hy) (assign wd hx)))
+        (if (gtf64 (get g len) 0.0) (then (assign l (divf64 (get g len) 2.0)) (assign wd (divf64 (get g wid) 2.0))))
+        (var body R3Col (r3_hex 0x1D1D20 0.05))
+        (let (w led) (buf_lit_eq (get g label) "chip LED"))
+        (if (buf_lit_eq (get g label) "ceramic chip capacitor") (then (assign body (r3_hex 0xB08D63 0.0))))
+        (if (buf_lit_eq (get g label) "capacitor") (then (assign body (r3_hex 0xB08D63 0.0))))
+        (if (orb (buf_lit_eq (get g label) "chip inductor") (buf_lit_eq (get g label) "inductor")) (then (assign body (r3_hex 0x55565C 0.1))))
+        (if led (then (assign body (r3_hex 0xF0EEE4 0.0))))
+        (let (w cap) (minf64 (mulf64 l 0.3) 0.5))
+        (let (w mid) (subf64 l cap))
+        (var z0 F64 0.02)
+        (if alongx
+          (then
+            (r3_box (inout t) fr cx cy mid (mulf64 wd 0.97) 0.0 z0 (mulf64 h 0.97) body)
+            (r3_box (inout t) fr (subf64 (subf64 cx l) (negf64 (divf64 cap 2.0))) cy (divf64 cap 2.0) wd 0.01 0.0 h tin)
+            (r3_box (inout t) fr (subf64 (addf64 cx l) (divf64 cap 2.0)) cy (divf64 cap 2.0) wd 0.01 0.0 h tin))
+          (else
+            (r3_box (inout t) fr cx cy (mulf64 wd 0.97) mid 0.0 z0 (mulf64 h 0.97) body)
+            (r3_box (inout t) fr cx (addf64 (subf64 cy l) (divf64 cap 2.0)) wd (divf64 cap 2.0) 0.01 0.0 h tin)
+            (r3_box (inout t) fr cx (subf64 (addf64 cy l) (divf64 cap 2.0)) wd (divf64 cap 2.0) 0.01 0.0 h tin)))
+        (if led
+          (then
+            (let (w lens) (r3_hex (r3_led_color (read p) (get f value)) 0.0))
+            (r3_box (inout t) fr cx cy (mulf64 (minf64 mid wd) 0.85) (mulf64 (minf64 mid wd) 0.85) 0.03 (mulf64 h 0.9) (mulf64 h 1.1) lens)))
+        (return)))
+
+    (if (eq32 sh PK_HEADER)
+      (then
+        (let (w pins) (buf_lit_eq (get g label) "pin header"))
+        (let (w pitch) (sqrtf64 (addf64 (mulf64 (subf64 (get q p2x) (get q p1x)) (subf64 (get q p2x) (get q p1x))) (mulf64 (subf64 (get q p2y) (get q p1y)) (subf64 (get q p2y) (get q p1y))))))
+        (let (w full) (orb (notb pins) (orb (ltf64 pitch 0.9) (gtf64 pitch 3.0))))
+        (if full
+          (then (r3_box (inout t) fr cx cy hx hy 0.05 0.0 h (r3_hex 0xDAD7CC 0.0))))
+        (for (i 0.. (dbuf_len (field p pads)))
+          (let (w pd) (dbuf_get (field p pads) i))
+          (if (orb (ne32 (get pd fp_idx) fi) (lei64 (get pd drill_nm) 0)) (then (continue)))
+          (let (w x) (nm_to_mm (get pd ox_nm)))
+          (let (w y) (nm_to_mm (get pd oy_nm)))
+          (let (w d) (minf64 0.32 (mulf64 (nm_to_mm (get pd drill_nm)) 0.34)))
+          (if full
+            (then (r3_box (inout t) fr x y d d 0.02 (subf64 (negf64 (get fr thick)) 1.2) 0.1 tin))
+            (else
+              (let (w half) (mulf64 pitch 0.49))
+              (r3_box (inout t) fr x y half half (mulf64 half 0.08) 0.0 (minf64 pitch (mulf64 h 0.4)) (r3_hex 0x232327 0.05))
+              (r3_box (inout t) fr x y d d 0.02 (subf64 (negf64 (get fr thick)) 1.4) h (r3_hex 0xD9B154 0.7)))))
+        (return)))
+
+    (if (eq32 sh PK_USB)
+      (then
+        (r3_box (inout t) fr cx cy hx hy 0.25 0.1 h tin)
+        (return)))
+    (if (eq32 sh PK_CAN)
+      (then
+        (r3_box (inout t) fr cx cy hx hy 0.0 0.0 (mulf64 h 0.45) (r3_hex 0x8A8478 0.0))
+        (r3_box (inout t) fr cx cy (mulf64 hx 0.94) (mulf64 hy 0.94) 0.06 (mulf64 h 0.45) h tin)
+        (return)))
+    (if (eq32 sh PK_SWITCH)
+      (then
+        (let (w r) (mulf64 (minf64 hx hy) 0.45))
+        (r3_box (inout t) fr cx cy hx hy 0.05 0.0 (mulf64 h 0.7) tin)
+        (r3_cyl (inout t) fr cx cy r (mulf64 h 0.7) h 28 true black)
+        (return)))
+    (if (eq32 sh PK_MODULE)
+      (then
+        (var z F64 0.0)
+        (if (get f elevated) (then (assign z 8.5)))
+        (r3_box (inout t) fr cx cy hx hy 0.0 z (addf64 z 0.8) (r3_hex 0x17202B 0.05))
+        (let (w ins) (minf64 1.2 (mulf64 (minf64 hx hy) 0.15)))
+        (if (gtf64 h 1.0) (then (r3_box (inout t) fr cx cy (subf64 hx ins) (subf64 hy ins) 0.15 (addf64 z 0.8) (addf64 z h) tin)))
+        (return)))
+
+    ; Integrated circuits and the rest
+    (let (w lift) (selectf (orb (eq32 sh PK_DUAL) (eq32 sh PK_QUAD)) (mulf64 h 0.08) 0.02))
+    (var base F64 lift)
+    (if (get f elevated) (then (assign base 8.5)))
+    (let (w top) (addf64 h (selectf (get f elevated) 8.5 0.0)))
+    (r3_box (inout t) fr cx cy hx hy (minf64 0.1 (mulf64 (minf64 hx hy) 0.1)) base top black)
+    (if (orb (eq32 sh PK_DUAL) (eq32 sh PK_QUAD))
+      (then
+        (for (i 0.. (dbuf_len (field p pads)))
+          (let (w pd) (dbuf_get (field p pads) i))
+          (if (orb (ne32 (get pd fp_idx) fi) (gti64 (get pd drill_nm) 0)) (then (continue)))
+          (r3_lead (inout t) fr pd cx cy hx hy h tin))))
+    ; Mark next to pin 1
+    (if (andb (gt32 (get q n) 2) (notb (eq32 sh PK_OTHER)))
+      (then
+        (let (w r) (maxf64 0.06 (minf64 0.35 (mulf64 (minf64 hx hy) 0.1))))
+        (let (w mx) (subf64 hx (mulf64 r 2.6)))
+        (let (w my) (subf64 hy (mulf64 r 2.6)))
+        (let (w dx) (f64_clamp (subf64 (get q p1x) cx) (negf64 mx) mx))
+        (let (w dy) (f64_clamp (subf64 (get q p1y) cy) (negf64 my) my))
+        (r3_cyl (inout t) fr (addf64 cx dx) (addf64 cy dy) r top (addf64 top 0.012) 20 true (r3_hex 0xA9ABB0 0.0))))))
+
+(fn selectf (params (w c Bool) (w a F64) (w b F64)) (ret F64)
+  (body
+    (if c (then (return a)))
+    (return b)))
+
+(fn buf_lit_eq (params (w a Str) (w b Str)) (ret Bool)
+  (body
+    (if (ne32 (str_len a) (str_len b)) (then (return false)))
+    (for (i 0.. (str_len a)) (if (ne8 (str_get a i) (str_get b i)) (then (return false))))
+    (return true)))
+
+; A bent lead from the side of the body down to its pad.
+(fn r3_lead (params (inout t (DynBuf R3Tri)) (w fr R3Frame) (w pd Pad) (w cx F64) (w cy F64) (w hx F64) (w hy F64) (w h F64) (w col R3Col)) (ret Unit)
+  (body
+    (let (w x) (subf64 (nm_to_mm (get pd ox_nm)) cx))
+    (let (w y) (subf64 (nm_to_mm (get pd oy_nm)) cy))
+    (let (w pw) (divf64 (nm_to_mm (get pd w_nm)) 2.0))
+    (let (w ph) (divf64 (nm_to_mm (get pd h_nm)) 2.0))
+    (let (w ex) (subf64 (addf64 (absf64 x) pw) hx))
+    (let (w ey) (subf64 (addf64 (absf64 y) ph) hy))
+    (if (andb (lef64 ex 0.1) (lef64 ey 0.1)) (then (return)))
+    (let (w side) (gtf64 ex ey))
+    (let (w reach) (mulf64 0.85 (selectf side ex ey)))
+    (let (w half) (minf64 0.6 (mulf64 0.35 (mulf64 2.0 (selectf side ph pw)))))
+    (let (w edge) (selectf side hx hy))
+    (let (w sg) (selectf (ltf64 (selectf side x y) 0.0) (negf64 1.0) 1.0))
+    (let (w th) (minf64 0.15 (mulf64 h 0.15)))
+    (let (w z) (mulf64 h 0.45))
+    (let (w bend) (mulf64 reach 0.35))
+    (for (k 0..3)
+      ; shoulder, drop, foot
+      (var a F64 (subf64 edge 0.05))
+      (var b F64 (addf64 edge (addf64 bend th)))
+      (var z0 F64 z)
+      (var z1 F64 (addf64 z th))
+      (if (eq32 k 1) (then (assign a (addf64 edge bend)) (assign z0 0.02) (assign z1 z)))
+      (if (eq32 k 2) (then (assign a (addf64 edge bend)) (assign b (addf64 edge reach)) (assign z0 0.01) (assign z1 (addf64 th 0.01))))
+      (let (w m) (mulf64 sg (divf64 (addf64 a b) 2.0)))
+      (let (w l) (divf64 (subf64 b a) 2.0))
+      (if side
+        (then (r3_box (inout t) fr (addf64 cx m) (addf64 cy y) l half 0.0 z0 z1 col))
+        (else (r3_box (inout t) fr (addf64 cx x) (addf64 cy m) half l 0.0 z0 z1 col))))))
+
+; ---- Picture of the board face ----------------------------------------------
+
+(fn r3_scene_flat (params (w iw U32) (w ih U32) (w s F64) (w bg U32)) (ret RdScene)
+  (body
+    (return (RdScene
+        :ops (dbuf_new RdOp 1024)
+        :pts (dbuf_new RdPt 256)
+        :txt (dbuf_new U8 16)
+        :groups (dbuf_new RdGroup 16)
+        :img_w iw
+        :img_h ih
+        :bg bg
+        :s s
+        :ox 0.0
+        :oy (cast F64 ih)
+        :mirror false
+        :wx0 0.0
+        :wy0 0.0
+        :wx1 (cast F64 iw)
+        :wy1 (cast F64 ih)
+        :u 1.0))))
+
+; Darkens the face around the foot of each part, as real parts do.
+(fn r3_contact (params (read p Project) (inout raw (DynBuf U8)) (w iw U32) (w ih U32) (w s F64) (w bottom Bool)) (ret Unit)
+  (body
+    (let (w stride) (add32 (mul32 iw 3) 1))
+    (for (fi 0.. (dbuf_len (field p footprints)))
+      (let (w f) (dbuf_get (field p footprints) fi))
+      (let (w ph) (part_height (read p) fi))
+      (if (orb (eq32 (get ph src) HEIGHT_NONE) (get f elevated)) (then (continue)))
+      (if (notb (rd_fp_in_side (read p) f (selectu bottom 1 0))) (then (continue)))
+      (let (w r) (fp_world_body_rect f))
+      (let (w x0) (mulf64 (nm_to_mm (get r min_x)) s))
+      (let (w x1) (mulf64 (nm_to_mm (get r max_x)) s))
+      (let (w y0) (subf64 (cast F64 ih) (mulf64 (nm_to_mm (get r max_y)) s)))
+      (let (w y1) (subf64 (cast F64 ih) (mulf64 (nm_to_mm (get r min_y)) s)))
+      (let (w reach) (mulf64 s (minf64 1.2 (maxf64 0.25 (mulf64 0.5 (nm_to_mm (get ph h_nm)))))))
+      (let (w ya) (rd_clamp (subf64 y0 reach) 0 ih))
+      (let (w yb) (rd_clamp (addf64 y1 reach) 0 ih))
+      (let (w xa) (rd_clamp (subf64 x0 reach) 0 iw))
+      (let (w xb) (rd_clamp (addf64 x1 reach) 0 iw))
+      (for (y ya..yb)
+        (let (w py) (addf64 (cast F64 y) 0.5))
+        (let (w dy) (maxf64 0.0 (maxf64 (subf64 y0 py) (subf64 py y1))))
+        (for (x xa..xb)
+          (let (w px) (addf64 (cast F64 x) 0.5))
+          (let (w dx) (maxf64 0.0 (maxf64 (subf64 x0 px) (subf64 px x1))))
+          (let (w d) (divf64 (sqrtf64 (addf64 (mulf64 dx dx) (mulf64 dy dy))) reach))
+          (if (gef64 d 1.0) (then (continue)))
+          (let (w k) (cast U32 (mulf64 256.0 (subf64 1.0 (mulf64 0.38 (mulf64 (subf64 1.0 d) (subf64 1.0 d)))))))
+          (let (w o) (add32 (add32 (mul32 y stride) 1) (mul32 x 3)))
+          (for (c 0..3)
+            (let (w v) (u8_to_u32 (dbuf_get raw (add32 o c))))
+            (dbuf_set raw (add32 o c) (cast U8 (shr32 (mul32 v k) 8)))))))))
+
+(fn selectu (params (w c Bool) (w a U32) (w b U32)) (ret U32)
+  (body
+    (if c (then (return a)))
+    (return b)))
+
+; ---- Drawing ----------------------------------------------------------------
+
+(struct R3Cam
+  (eye Vec3)
+  (fwd Vec3)
+  (right Vec3)
+  (up Vec3)
+  (fl F64) ; -1 when the board is turned over
+  (k F64) ; picture = offset + k * (x/depth)
+  (px F64)
+  (py F64))
+
+(fn r3_view (params (w c R3Cam) (w v Vec3)) (ret Vec3)
+  (body
+    (let (w q) (vec3_sub (Vec3 (mulf64 (get v x) (get c fl)) (get v y) (mulf64 (get v z) (get c fl))) (get c eye)))
+    (return (Vec3 (vec3_dot q (get c right)) (vec3_dot q (get c up)) (vec3_dot q (get c fwd))))))
+
+; Light reaching a face with this normal: two lamps and the room.
+(fn r3_light (params (w n Vec3)) (ret F64)
+  (body
+    (let (w key) (maxf64 0.0 (vec3_dot n (Vec3 0.3184 -0.4777 0.8160))))
+    (let (w fill) (maxf64 0.0 (vec3_dot n (Vec3 -0.7573 0.2065 0.6196))))
+    (return (addf64 0.40 (addf64 (mulf64 0.62 key) (mulf64 0.16 fill))))))
+
+(fn r3_enc (params (w v F64)) (ret U8)
+  (body
+    (let (w c) (f64_clamp v 0.0 1.0))
+    (return (cast U8 (cast U32 (addf64 (mulf64 255.0 (powf64 c 0.45454545)) 0.5))))))
+
+(struct R3Pic linear
+  (z (DynBuf F64)) ; 1/depth, 0 = nothing
+  (rgb (DynBuf U8))
+  (w_px U32)
+  (h_px U32))
+
+(fn r3_draw (params (inout pic R3Pic) (w c R3Cam) (w tr R3Tri) (read face (DynBuf U8)) (read mask (DynBuf U8)) (w tw U32) (w th U32) (w ts F64)) (ret Unit)
+  (body
+    (let (w a) (r3_view c (get tr a)))
+    (let (w b) (r3_view c (get tr b)))
+    (let (w d) (r3_view c (get tr c)))
+    (if (orb (ltf64 (get a z) 0.01) (orb (ltf64 (get b z) 0.01) (ltf64 (get d z) 0.01))) (then (return)))
+    (let (w ax) (addf64 (get c px) (divf64 (mulf64 (get c k) (get a x)) (get a z))))
+    (let (w ay) (subf64 (get c py) (divf64 (mulf64 (get c k) (get a y)) (get a z))))
+    (let (w bx) (addf64 (get c px) (divf64 (mulf64 (get c k) (get b x)) (get b z))))
+    (let (w by) (subf64 (get c py) (divf64 (mulf64 (get c k) (get b y)) (get b z))))
+    (let (w dx) (addf64 (get c px) (divf64 (mulf64 (get c k) (get d x)) (get d z))))
+    (let (w dy) (subf64 (get c py) (divf64 (mulf64 (get c k) (get d y)) (get d z))))
+    (let (w area) (subf64 (mulf64 (subf64 bx ax) (subf64 dy ay)) (mulf64 (subf64 dx ax) (subf64 by ay))))
+    (if (ltf64 (absf64 area) 1.0e-9) (then (return)))
+    (let (w iw) (get pic w_px))
+    (let (w ih) (get pic h_px))
+    (let (w x0) (rd_clamp (minf64 ax (minf64 bx dx)) 0 iw))
+    (let (w x1) (rd_clamp (addf64 (maxf64 ax (maxf64 bx dx)) 1.0) 0 iw))
+    (let (w y0) (rd_clamp (minf64 ay (minf64 by dy)) 0 ih))
+    (let (w y1) (rd_clamp (addf64 (maxf64 ay (maxf64 by dy)) 1.0) 0 ih))
+    (if (orb (ge32 x0 x1) (ge32 y0 y1)) (then (return)))
+    ; Normal towards the eye, in the turned frame
+    (let (w fl) (get c fl))
+    (let (w e1) (vec3_sub (get tr b) (get tr a)))
+    (let (w e2) (vec3_sub (get tr c) (get tr a)))
+    (let (w n0) (vec3_cross e1 e2))
+    (if (ltf64 (vec3_len_sq n0) 1.0e-18) (then (return)))
+    (var n Vec3 (vec3_norm (Vec3 (mulf64 fl (get n0 x)) (get n0 y) (mulf64 fl (get n0 z)))))
+    (let (w mid) (Vec3 (mulf64 fl (get (get tr a) x)) (get (get tr a) y) (mulf64 fl (get (get tr a) z))))
+    (let (w to) (vec3_norm (vec3_sub (get c eye) mid)))
+    (if (ltf64 (vec3_dot n to) 0.0) (then (assign n (vec3_neg n))))
+    (let (w li) (r3_light n))
+    (var spec F64 0.0)
+    (if (gtf64 (get (get tr col) metal) 0.0)
+      (then
+        (let (w hv) (vec3_norm (vec3_add to (Vec3 0.3184 -0.4777 0.8160))))
+        (assign spec (mulf64 (powf64 (f64_clamp (vec3_dot n hv) 0.0 1.0) 48.0) (get (get tr col) metal)))))
+    (let (w cr) (r3_enc (addf64 (mulf64 li (powf64 (get (get tr col) r) 2.2)) (mulf64 spec 0.9))))
+    (let (w cg) (r3_enc (addf64 (mulf64 li (powf64 (get (get tr col) g) 2.2)) (mulf64 spec 0.85))))
+    (let (w cb) (r3_enc (addf64 (mulf64 li (powf64 (get (get tr col) b) 2.2)) (mulf64 spec 0.75))))
+    (let (w lit) (powf64 li 0.45454545)) ; same light, applied after encoding
+    (let (w ia) (divf64 1.0 (get a z)))
+    (let (w ib) (divf64 1.0 (get b z)))
+    (let (w id) (divf64 1.0 (get d z)))
+    (let (w inv) (divf64 1.0 area))
+    ; Weights change by a fixed step along a row
+    (let (w sb) (mulf64 (subf64 dy ay) inv))
+    (let (w sd) (mulf64 (subf64 ay by) inv))
+    (for (y y0..y1)
+      (let (w py) (addf64 (cast F64 y) 0.5))
+      (let (w qx) (addf64 (cast F64 x0) 0.5))
+      (var wb F64 (mulf64 (subf64 (mulf64 (subf64 qx ax) (subf64 dy ay)) (mulf64 (subf64 dx ax) (subf64 py ay))) inv))
+      (var wd F64 (mulf64 (subf64 (mulf64 (subf64 bx ax) (subf64 py ay)) (mulf64 (subf64 qx ax) (subf64 by ay))) inv))
+      (let (w row) (mul32 y iw))
+      (for (x x0..x1)
+        (let (w ub) wb)
+        (let (w ud) wd)
+        (assign wb (addf64 wb sb))
+        (assign wd (addf64 wd sd))
+        (let (w ua) (subf64 1.0 (addf64 ub ud)))
+        (if (orb (ltf64 ua -1.0e-9) (orb (ltf64 ub -1.0e-9) (ltf64 ud -1.0e-9))) (then (continue)))
+        (let (w iz) (addf64 (mulf64 ua ia) (addf64 (mulf64 ub ib) (mulf64 ud id))))
+        (let (w i) (add32 row x))
+        (if (lef64 iz (dbuf_get (field pic z) i)) (then (continue)))
+        (let (w o) (mul32 i 3))
+        (if (get tr tex)
+          (then
+            (let (w wa) (divf64 (mulf64 ua ia) iz))
+            (let (w wbb) (divf64 (mulf64 ub ib) iz))
+            (let (w wdd) (divf64 (mulf64 ud id) iz))
+            (let (w wx) (addf64 (mulf64 wa (get (get tr a) x)) (addf64 (mulf64 wbb (get (get tr b) x)) (mulf64 wdd (get (get tr c) x)))))
+            (let (w wy) (addf64 (mulf64 wa (get (get tr a) y)) (addf64 (mulf64 wbb (get (get tr b) y)) (mulf64 wdd (get (get tr c) y)))))
+            (let (w tx) (f64_clamp (subf64 (mulf64 wx ts) 0.5) 0.0 (subf64 (cast F64 tw) 1.001)))
+            (let (w ty) (f64_clamp (subf64 (subf64 (cast F64 th) (mulf64 wy ts)) 0.5) 0.0 (subf64 (cast F64 th) 1.001)))
+            (if (ltf64 (r3_tex (read mask) tw tx ty 0) 128.0) (then (continue)))
+            (for (q 0..3)
+              (let (w v) (addf64 (mulf64 lit (r3_tex (read face) tw tx ty q)) 0.5))
+              (dbuf_set (field pic rgb) (add32 o q) (cast U8 (cast U32 (minf64 255.0 v))))))
+          (else
+            (dbuf_set (field pic rgb) o cr)
+            (dbuf_set (field pic rgb) (add32 o 1) cg)
+            (dbuf_set (field pic rgb) (add32 o 2) cb)))
+        (dbuf_set (field pic z) i iz)))))
+
+; Bilinear sample of channel `q` of a picture held as PNG scanlines.
+(fn r3_tex (params (read raw (DynBuf U8)) (w tw U32) (w tx F64) (w ty F64) (w q U32)) (ret F64)
+  (body
+    (let (w stride) (add32 (mul32 tw 3) 1))
+    (let (w ix) (cast U32 tx))
+    (let (w iy) (cast U32 ty))
+    (let (w fx) (subf64 tx (cast F64 ix)))
+    (let (w fy) (subf64 ty (cast F64 iy)))
+    (let (w o) (add32 (add32 (add32 (mul32 iy stride) 1) (mul32 ix 3)) q))
+    (let (w v00) (cast F64 (u8_to_u32 (dbuf_get raw o))))
+    (let (w v10) (cast F64 (u8_to_u32 (dbuf_get raw (add32 o 3)))))
+    (let (w v01) (cast F64 (u8_to_u32 (dbuf_get raw (add32 o stride)))))
+    (let (w v11) (cast F64 (u8_to_u32 (dbuf_get raw (add32 (add32 o stride) 3)))))
+    (return (f64_lerp (f64_lerp v00 v10 fx) (f64_lerp v01 v11 fx) fy))))
+
+; Everything not covered: a light table with the soft shadow of the board.
+(fn r3_backdrop (params (inout pic R3Pic) (w c R3Cam) (w ground F64) (w x0 F64) (w y0 F64) (w x1 F64) (w y1 F64) (w soft F64)) (ret Unit)
+  (body
+    (let (w iw) (get pic w_px))
+    (let (w ih) (get pic h_px))
+    (for (y 0..ih)
+      (let (w f) (divf64 (cast F64 y) (cast F64 ih)))
+      (let (w v) (divf64 (subf64 (get c py) (addf64 (cast F64 y) 0.5)) (get c k)))
+      (for (x 0..iw)
+        (let (w i) (add32 (mul32 y iw) x))
+        (if (gtf64 (dbuf_get (field pic z) i) 0.0) (then (continue)))
+        (let (w u) (divf64 (subf64 (addf64 (cast F64 x) 0.5) (get c px)) (get c k)))
+        (let (w dir) (vec3_add (get c fwd) (vec3_add (vec3_scale (get c right) u) (vec3_scale (get c up) v))))
+        (var dark F64 1.0)
+        (if (ltf64 (get dir z) -0.0001)
+          (then
+            (let (w tt) (divf64 (subf64 ground (get (get c eye) z)) (get dir z)))
+            ; The shadow falls away from the main lamp
+            (let (w gx) (addf64 (addf64 (get (get c eye) x) (mulf64 tt (get dir x))) (mulf64 soft 0.25)))
+            (let (w gy) (subf64 (addf64 (get (get c eye) y) (mulf64 tt (get dir y))) (mulf64 soft 0.35)))
+            (let (w ex) (maxf64 0.0 (maxf64 (subf64 x0 gx) (subf64 gx x1))))
+            (let (w ey) (maxf64 0.0 (maxf64 (subf64 y0 gy) (subf64 gy y1))))
+            (let (w q) (divf64 (addf64 (mulf64 ex ex) (mulf64 ey ey)) (mulf64 soft soft)))
+            (if (ltf64 q 12.0) (then (assign dark (subf64 1.0 (mulf64 0.42 (expf64 (negf64 q)))))))))
+        (let (w o) (mul32 i 3))
+        (dbuf_set (field pic rgb) o (cast U8 (cast U32 (mulf64 dark (subf64 245.0 (mulf64 24.0 f))))))
+        (dbuf_set (field pic rgb) (add32 o 1) (cast U8 (cast U32 (mulf64 dark (subf64 247.0 (mulf64 22.0 f))))))
+        (dbuf_set (field pic rgb) (add32 o 2) (cast U8 (cast U32 (mulf64 dark (subf64 250.0 (mulf64 20.0 f))))))))))
+
+; ---- Entry point ------------------------------------------------------------
+
+(struct R3Count
+  (kicad U32)
+  (easyeda U32)
+  (file U32)
+  (real U32)
+  (est U32))
+
+; PNG of the board in 3D in `out`, and what every part was drawn with in `report`.
+(fn render_board_3d (params (read p Project) (w o Render3dOpts) (inout out (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
+  (body
+    (let (w ow) (nm_to_mm (get p outline_w_nm)))
+    (let (w oh) (nm_to_mm (get p outline_h_nm)))
+    (if (orb (lef64 ow 0.0) (lef64 oh 0.0))
+      (then
+        (buf_push_str (inout report) "the board has no outline\n")
+        (return false)))
+    (let (w thick) (r3_thickness (read p)))
+    (let (1 tris) (dbuf_new R3Tri 4096))
+    (defer (dbuf_free tris))
+    (r3_board (read p) (inout tris) thick (get o bottom))
+    (r3_parts (read p) o thick (inout tris) (inout report))
+
+    ; Camera: from the front and above, a little to the right
+    (var az F64 (get o azimuth))
+    (if (gtf64 az 360.0)
+      (then
+        (assign az 34.0)
+        (let (w ratio) (divf64 ow oh))
+        (if (gtf64 ratio 3.0) (then (assign az 20.0)))
+        (if (gtf64 ratio 8.0) (then (assign az 12.0)))))
+    (let (w ra) (mulf64 az MATH_DEG2RAD))
+    (let (w re) (mulf64 (get o elevation) MATH_DEG2RAD))
+    (let (w dir) (Vec3 (mulf64 (sinf64 ra) (cosf64 re)) (negf64 (mulf64 (cosf64 ra) (cosf64 re))) (sinf64 re)))
+    (var fl F64 1.0)
+    (if (get o bottom) (then (assign fl -1.0)))
+    (let (w fwd) (vec3_neg dir))
+    (let (w right) (vec3_norm (vec3_cross fwd (Vec3 0.0 0.0 1.0))))
+    (let (w up) (vec3_cross right fwd))
+    (let (w diag) (sqrtf64 (addf64 (mulf64 ow ow) (mulf64 oh oh))))
+    (let (w centre) (Vec3 (mulf64 fl (divf64 ow 2.0)) (divf64 oh 2.0) 0.0))
+    (let (w eye) (vec3_add centre (vec3_scale dir (maxf64 40.0 (mulf64 diag 2.3)))))
+    (var cam R3Cam (R3Cam eye fwd right up fl 1.0 0.0 0.0))
+    (var u0 F64 1.0e9)
+    (var v0 F64 1.0e9)
+    (var u1 F64 -1.0e9)
+    (var v1 F64 -1.0e9)
+    (var ground F64 (negf64 thick))
+    (if (get o bottom) (then (assign ground 0.0)))
+    (for (i 0.. (dbuf_len tris))
+      (let (w t) (dbuf_get tris i))
+      (for (e 0..3)
+        (var v Vec3 (get t a))
+        (if (eq32 e 1) (then (assign v (get t b))))
+        (if (eq32 e 2) (then (assign v (get t c))))
+        (assign ground (minf64 ground (mulf64 fl (get v z))))
+        (let (w q) (r3_view cam v))
+        (let (w d) (maxf64 0.01 (get q z)))
+        (assign u0 (minf64 u0 (divf64 (get q x) d)))
+        (assign u1 (maxf64 u1 (divf64 (get q x) d)))
+        (assign v0 (minf64 v0 (divf64 (get q y) d)))
+        (assign v1 (maxf64 v1 (divf64 (get q y) d)))))
+
+    (let (w ss) (get o samples))
+    (let (w fw) (cast F64 (get o width)))
+    (let (w room) (subf64 fw (mulf64 2.0 (mulf64 fw 0.05))))
+    (var k F64 (divf64 room (subf64 u1 u0)))
+    (var fh F64 (cast F64 (get o height)))
+    (if (eq32 (get o height) 0)
+      (then (assign fh (f64_clamp (addf64 (mulf64 k (subf64 v1 v0)) (mulf64 fw 0.12)) (mulf64 fw 0.3) (mulf64 fw 1.1)))))
+    (assign k (minf64 k (divf64 (mulf64 fh 0.86) (subf64 v1 v0))))
+    (let (w iw) (mul32 (get o width) ss))
+    (let (w ih) (mul32 (cast U32 fh) ss))
+    (if (gtf64 (mulf64 (cast F64 iw) (cast F64 ih)) RD_MAX_PIXELS)
+      (then
+        (buf_push_str (inout report) "image too large; lower width=, height= or samples=\n")
+        (return false)))
+    (let (w sf) (cast F64 ss))
+    (set! cam k (mulf64 k sf))
+    (set! cam px (subf64 (divf64 (cast F64 iw) 2.0) (mulf64 (get cam k) (divf64 (addf64 u0 u1) 2.0))))
+    (set! cam py (addf64 (divf64 (cast F64 ih) 2.0) (mulf64 (get cam k) (divf64 (addf64 v0 v1) 2.0))))
+
+    ; Face, and where there is board at all
+    (let (w big) (maxf64 ow oh))
+    (let (w ts) (minf64 60.0 (minf64 (divf64 9000.0 big) (maxf64 6.0 (divf64 (mulf64 1.3 (cast F64 iw)) big)))))
+    (let (w tw) (cast U32 (ceilf64 (maxf64 4.0 (mulf64 ow ts)))))
+    (let (w th) (cast U32 (ceilf64 (maxf64 4.0 (mulf64 oh ts)))))
+    (let (1 face) (dbuf_new U8 65536))
+    (let (1 mask) (dbuf_new U8 65536))
+    (defer (dbuf_free face) (dbuf_free mask))
+    (let (1 s1) (r3_scene_flat tw th ts 0x0A4A2C))
+    (var layer U32 0)
+    (if (get o bottom) (then (assign layer (sub32 (proj_copper_count (read p)) 1))))
+    (rd_finished_face (read p) (inout s1) layer)
+    (rd_raster (read s1) (inout face))
+    (rd_scene_free s1)
+    (r3_contact (read p) (inout face) tw th ts (get o bottom))
+    (let (1 s2) (r3_scene_flat tw th ts 0x000000))
+    (let (w _g) (rd_group (inout s2) 0xFFFFFF 1.0 FRAGUA_NONE false true))
+    (rd_board_shape (read p) (inout s2))
+    (let (w _h) (rd_group (inout s2) 0x000000 1.0 FRAGUA_NONE false true))
+    (rd_holes (read p) (inout s2))
+    (rd_raster (read s2) (inout mask))
+    (rd_scene_free s2)
+
+    (let (w total) (mul32 iw ih))
+    (let (1 pic) (R3Pic :z (dbuf_new F64 total) :rgb (dbuf_new U8 (mul32 total 3)) :w_px iw :h_px ih))
+    (for (_i 0..total) (dbuf_push (field pic z) 0.0))
+    (buf_push_repeat (inout (field pic rgb)) 0 (mul32 total 3))
+    (for (i 0.. (dbuf_len tris))
+      (r3_draw (inout pic) cam (dbuf_get tris i) (read face) (read mask) tw th ts))
+    (var bx0 F64 0.0)
+    (var bx1 F64 ow)
+    (if (get o bottom) (then (assign bx0 (negf64 ow)) (assign bx1 0.0)))
+    (r3_backdrop (inout pic) cam (subf64 ground 0.3) bx0 0.0 bx1 oh (maxf64 2.0 (mulf64 0.045 diag)))
+
+    (let (1 raw) (dbuf_new U8 (mul32 (cast U32 fh) (add32 (mul32 (get o width) 3) 1))))
+    (for (y 0.. (cast U32 fh))
+      (dbuf_push raw 0)
+      (for (x 0.. (get o width))
+        (for (q 0..3)
+          (var sum U32 0)
+          (for (sy 0..ss)
+            (let (w at) (add32 (mul32 (add32 (mul32 (add32 (mul32 y ss) sy) iw) (mul32 x ss)) 3) q))
+            (for (sx 0..ss) (assign sum (add32 sum (u8_to_u32 (dbuf_get (field pic rgb) (add32 at (mul32 sx 3))))))))
+          (dbuf_push raw (cast U8 (div32 (add32 sum (div32 (mul32 ss ss) 2)) (mul32 ss ss)))))))
+    (unpack pic (:z z :rgb rgb))
+    (dbuf_free z)
+    (dbuf_free rgb)
+    (rd_png_encode (read raw) (get o width) (cast U32 fh) (inout out))
+    (dbuf_free raw)
+    (return true)))
+
+(fn r3_parts (params (read p Project) (w o Render3dOpts) (w thick F64) (inout tris (DynBuf R3Tri)) (inout report (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 set) (models_new))
+    (let (1 cache) (dbuf_new U8 128))
+    (let (1 why) (dbuf_new U8 128))
+    (let (1 list) (dbuf_new U8 512))
+    (defer (dbuf_free cache) (dbuf_free why) (dbuf_free list))
+    (model_cache_dir (inout cache))
+    (let (1 env) (env_get_or "FRAGUA_OFFLINE" ""))
+    (let (w off) (orb (get o offline) (gt32 (dbuf_len env) 0)))
+    (dbuf_free env)
+    (let (w mo) (ModelOpts (get o kicad) (get o easyeda) off))
+    (var n R3Count (R3Count 0 0 0 0 0))
+    (for (fi 0.. (dbuf_len (field p footprints)))
+      (let (w f) (dbuf_get (field p footprints) fi))
+      (let (w h) (part_height (read p) fi))
+      (if (eq32 (get h src) HEIGHT_NONE) (then (continue)))
+      (let (w rot) (mulf64 (cast F64 (get f rot_deg)) MATH_DEG2RAD))
+      (let (w top) (rd_fp_in_side (read p) f 0))
+      (let (w fr) (R3Frame (nm_to_mm (get f x_nm)) (nm_to_mm (get f y_nm)) (cosf64 rot) (sinf64 rot) top thick))
+      (dbuf_clear why)
+      (var q PartModel (part_model_box))
+      (if (orb (get o kicad) (get o easyeda))
+        (then (assign q (models_for (inout set) (read p) fi mo (read cache) (inout why)))))
+      (buf_push_str (inout list) "  ")
+      (proj_span_push (read p) (get f ref) (inout list))
+      (if (eq32 (get q src) MSRC_KICAD) (then (set! n kicad (add32 (get n kicad) 1)) (buf_push_str (inout list) ": KiCad model\n")))
+      (if (eq32 (get q src) MSRC_EASYEDA) (then (set! n easyeda (add32 (get n easyeda) 1)) (buf_push_str (inout list) ": EasyEDA model\n")))
+      (if (eq32 (get q src) MSRC_FILE) (then (set! n file (add32 (get n file) 1)) (buf_push_str (inout list) ": model file\n")))
+      (if (ne32 (get q src) MSRC_BOX)
+        (then
+          (r3_model (read set) q (read p) fi fr (inout tris))
+          (continue)))
+      (buf_push_str (inout list) ": plain body, ")
+      (buf_push_nm_mm (inout list) (get h h_nm) 2)
+      (if (eq32 (get h src) HEIGHT_REAL)
+        (then
+          (set! n real (add32 (get n real) 1))
+          (buf_push_str (inout list) " mm real"))
+        (else
+          (set! n est (add32 (get n est) 1))
+          (buf_push_str (inout list) " mm estimated as ")
+          (buf_push_str (inout list) (get h why))))
+      (if (gt32 (dbuf_len why) 0)
+        (then
+          (buf_push_str (inout list) " (")
+          (buf_push_buf (inout list) (read why))
+          (dbuf_push list ')')))
+      (dbuf_push list '\n')
+      (r3_body (read p) fi fr (nm_to_mm (get h h_nm)) (inout tris)))
+    (models_free set)
+    (buf_push_str (inout report) "parts: ")
+    (buf_push_u32 (inout report) (add32 (get n kicad) (add32 (get n easyeda) (get n file))))
+    (buf_push_str (inout report) " with a 3D model (")
+    (buf_push_u32 (inout report) (get n kicad))
+    (buf_push_str (inout report) " KiCad, ")
+    (buf_push_u32 (inout report) (get n easyeda))
+    (buf_push_str (inout report) " EasyEDA, ")
+    (buf_push_u32 (inout report) (get n file))
+    (buf_push_str (inout report) " file), ")
+    (buf_push_u32 (inout report) (get n real))
+    (buf_push_str (inout report) " plain with real height, ")
+    (buf_push_u32 (inout report) (get n est))
+    (buf_push_str (inout report) " plain with estimated height\n")
+    (buf_push_buf (inout report) (read list))))
+
+; Same, straight to a file. `report` starts with the path when it worked.
+(fn render_3d_to_file (params (read p Project) (w o Render3dOpts) (read path (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
+  (body
+    (if (notb (path_has_ext (read path) ".png"))
+      (then
+        (buf_push_str (inout report) "the 3D picture is a PNG: give a name ending in .png\n")
+        (return false)))
+    (let (1 img) (dbuf_new U8 65536))
+    (let (1 rep) (dbuf_new U8 512))
+    (defer (dbuf_free img) (dbuf_free rep))
+    (if (notb (render_board_3d (read p) o (inout img) (inout rep)))
+      (then
+        (buf_push_buf (inout report) (read rep))
+        (return false)))
+    (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read img))))
+      (then
+        (buf_push_str (inout report) "cannot write ")
+        (buf_push_buf (inout report) (read path))
+        (dbuf_push report '\n')
+        (return false)))
+    (buf_push_buf (inout report) (read path))
+    (dbuf_push report '\n')
+    (buf_push_buf (inout report) (read rep))
+    (return true)))

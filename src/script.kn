@@ -31,6 +31,10 @@
 
 (import "fab.kn")
 
+(import "render3d.kn")
+
+(import "heights.kn")
+
 (import "render.kn")
 
 (fn script_count_stitch_vias (params (read p Project)) (ret U32)
@@ -265,9 +269,25 @@
     (dbuf_push out '\n')
     (return true)
 ))
+(fn v_render_3d (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (var o Render3dOpts (render3d_opts_default))
+    (for (k 2.. (dbuf_len toks))
+      (if (notb (render3d_parse_opt (read line) (dbuf_get toks k) (inout o)))
+        (then (return (err_tok (read line) (read toks) "bad option for a 3D picture" (dbuf_get toks k) (inout out))))))
+    (let (1 path_b) (dbuf_new U8 128))
+    (let (1 rep) (dbuf_new U8 128))
+    (defer (dbuf_free rep) (dbuf_free path_b))
+    (tok_to_buf (read line) (dbuf_get toks 1) (inout path_b))
+    (let (w ok) (render_3d_to_file (read p) o (read path_b) (inout rep)))
+    (if ok (then (buf_push_str (inout out) "ok render: ")) (else (buf_push_str (inout out) "error render: ")))
+    (buf_push_buf (inout out) (read rep))
+    (return ok)))
+
 (fn v_render (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
   (body
     (if (lt32 (dbuf_len toks) 2) (then (return (err_str (read line) (read toks) "usage: render OUT.png|OUT.svg [view=] [width=] [scale=] [crop=] [net=] [marks=] [refs=]" (inout out)))))
+    (if (render3d_wants (read line) (read toks) 2) (then (return (v_render_3d (inout p) (read line) (read toks) (inout out)))))
     (var o RenderOpts (render_opts_default))
     (for (k 2.. (dbuf_len toks))
       (if (notb (render_parse_opt (read p) (read line) (dbuf_get toks k) (inout o))) (then (return (err_tok (read line) (read toks) "bad option" (dbuf_get toks k) (inout out))))))
@@ -372,6 +392,7 @@
     (if (verb_is (read line) (read toks) "drc|erc") (then (return (v_drc (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "impedance") (then (return (v_impedance (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "si-check") (then (return (v_si_check (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "height") (then (return (v_height (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "save") (then (return (v_save (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "pack|export") (then (return (v_pack (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "pack-dxf") (then (return (v_pack_dxf (inout p) (read line) (read toks) (inout out)))))
