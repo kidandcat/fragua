@@ -10,6 +10,7 @@
 
 (import "github.com/kidandcat/kernite/std/deflate.kn")
 (import "model.kn")
+(import "drc.kn")
 
 ; ---- CRC-32 (IEEE 802.3 / PKZIP) & little-endian helpers --------------------
 
@@ -200,6 +201,97 @@
     (gerber_push_xy (inout out) x0 y0 "D01")
     (buf_push_str (inout out) "G37*\n")))
 
+; Board corner radius, limited to half the shorter side.
+(fn fab_corner_r (params (read p Project)) (ret I64)
+  (body
+    (return (i64_min (get p corner_r_nm) (divi64 (i64_min (get p outline_w_nm) (get p outline_h_nm)) 2)))))
+
+; Quarter arc from the current point to (x,y); (i,j) = centre minus current point.
+(fn gerber_push_arc_ccw (params (inout out (DynBuf U8)) (w x I64) (w y I64) (w i I64) (w j I64)) (ret Unit)
+  (body
+    (buf_push_str (inout out) "G03*\nX")
+    (buf_push_i64 (inout out) x)
+    (dbuf_push out 'Y')
+    (buf_push_i64 (inout out) y)
+    (dbuf_push out 'I')
+    (buf_push_i64 (inout out) i)
+    (dbuf_push out 'J')
+    (buf_push_i64 (inout out) j)
+    (buf_push_str (inout out) "D01*\nG01*\n")))
+
+; Board-shaped region inset by `inset` from the (rounded) outline.
+(fn gerber_push_region_board (params (inout out (DynBuf U8)) (w ow I64) (w oh I64) (w corner_r I64) (w inset I64)) (ret Unit)
+  (body
+    (let (w x1) (subi64 ow inset))
+    (let (w y1) (subi64 oh inset))
+    (let (w r) (subi64 corner_r inset))
+    (if (lei64 r 0)
+      (then
+        (gerber_push_region_rect (inout out) inset inset x1 y1)
+        (return)))
+    (buf_push_str (inout out) "G75*\nG01*\nG36*\n")
+    (gerber_push_xy (inout out) corner_r inset "D02")
+    (gerber_push_xy (inout out) (subi64 ow corner_r) inset "D01")
+    (gerber_push_arc_ccw (inout out) x1 corner_r 0 r)
+    (gerber_push_xy (inout out) x1 (subi64 oh corner_r) "D01")
+    (gerber_push_arc_ccw (inout out) (subi64 ow corner_r) y1 (subi64 0 r) 0)
+    (gerber_push_xy (inout out) corner_r y1 "D01")
+    (gerber_push_arc_ccw (inout out) inset (subi64 oh corner_r) 0 (subi64 0 r))
+    (gerber_push_xy (inout out) inset corner_r "D01")
+    (gerber_push_arc_ccw (inout out) corner_r inset r 0)
+    (buf_push_str (inout out) "G37*\n")))
+
+; True if a track of net `net_sp` along (x1,y1)-(x2,y2) keeps `cl` nm to all foreign
+; copper, holes and keepouts on `layer`, and to the board edge.
+(fn fab_track_is_clear (params (read p Project) (w layer U32) (w net_sp StrSpan) (w cl I64) (w width_nm I64) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64)) (ret Bool)
+  (body
+    (let (w ax) (nm_to_mm x1))
+    (let (w ay) (nm_to_mm y1))
+    (let (w bx) (nm_to_mm x2))
+    (let (w by) (nm_to_mm y2))
+    (let (w need) (subf64 (nm_to_mm (addi64 (divi64 width_nm 2) cl)) 0.002))
+    (let (w hw) (divi64 width_nm 2))
+    (let (w e) (addi64 (get (get p rules) edge_clearance_nm) hw))
+    (if (orb (orb (lti64 (i64_min x1 x2) e) (lti64 (i64_min y1 y2) e))
+        (orb (gti64 (i64_max x1 x2) (subi64 (get p outline_w_nm) e)) (gti64 (i64_max y1 y2) (subi64 (get p outline_h_nm) e))))
+      (then (return false)))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (andb (pad_occupies_layer (read p) pd layer) (notb (andb (gt32 (get (get pd net) len) 0) (proj_span_eq (read p) (get pd net) net_sp))))
+        (then
+          (let (w r) (pad_world_rect (dbuf_get (field p footprints) (get pd fp_idx)) pd))
+          (if (ltf64 (dist_seg_rect_mm ax ay bx by r) need) (then (return false))))))
+    (for (i 0.. (dbuf_len (field p traces)))
+      (let (w tr) (dbuf_get (field p traces) i))
+      (if (andb (eq32 (get tr layer) layer) (notb (proj_span_eq (read p) (get tr net) net_sp)))
+        (then
+          (let (w d) (dist_seg_seg_mm ax ay bx by (nm_to_mm (get tr x1_nm)) (nm_to_mm (get tr y1_nm)) (nm_to_mm (get tr x2_nm)) (nm_to_mm (get tr y2_nm))))
+          (if (ltf64 d (addf64 need (nm_to_mm (divi64 (get tr width_nm) 2)))) (then (return false))))))
+    (for (i 0.. (dbuf_len (field p vias)))
+      (let (w v) (dbuf_get (field p vias) i))
+      (if (notb (proj_span_eq (read p) (get v net) net_sp))
+        (then
+          (let (w d) (dist_pt_seg_mm (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm)) ax ay bx by))
+          (if (ltf64 d (addf64 need (nm_to_mm (divi64 (get v diam_nm) 2)))) (then (return false))))))
+    (for (i 0.. (dbuf_len (field p holes)))
+      (let (w h) (dbuf_get (field p holes) i))
+      (let (w d) (dist_pt_seg_mm (nm_to_mm (get h x_nm)) (nm_to_mm (get h y_nm)) ax ay bx by))
+      (if (ltf64 d (nm_to_mm (addi64 hw (addi64 (divi64 (get h diam_nm) 2) (get h keepout_nm))))) (then (return false))))
+    (for (i 0.. (dbuf_len (field p keepouts)))
+      (let (w ko) (dbuf_get (field p keepouts) i))
+      (if (andb (get ko no_copper) (keepout_has_layer ko layer))
+        (then
+          (if (ltf64 (dist_seg_rect_mm ax ay bx by (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y))) (nm_to_mm hw))
+            (then (return false))))))
+    (return true)))
+
+(fn fab_push_spoke (params (read p Project) (w layer U32) (w net_sp StrSpan) (w cl I64) (w sw I64) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (fab_track_is_clear (read p) layer net_sp cl sw x1 y1 x2 y2)
+      (then
+        (gerber_push_xy (inout out) x1 y1 "D02")
+        (gerber_push_xy (inout out) x2 y2 "D01")))))
+
 ; Emits any copper Gerber layer `layer` (0..N-1) including:
 ;   - G36*/G37* copper planes / pours
 ;   - %LPC*% clearance cutouts around foreign pads, traces, vias, NPTH holes, keepouts & thermal moats
@@ -239,14 +331,14 @@
 
         ; 1. Dark-polarity full-board copper pour polygon (inset by edge clearance)
         (buf_push_str (inout pour_buf) "G04 Copper Pour / Plane Region*\n")
-        (gerber_push_region_rect (inout pour_buf) edge_cl edge_cl (subi64 (get p outline_w_nm) edge_cl) (subi64 (get p outline_h_nm) edge_cl))
+        (gerber_push_region_board (inout pour_buf) (get p outline_w_nm) (get p outline_h_nm) (fab_corner_r (read p)) edge_cl)
 
         ; 2. Clear-polarity (%LPC*%) clearance cutouts around foreign copper, NPTH holes, keepouts & thermal moats
         (buf_push_str (inout pour_buf) "%LPC*%\n")
         ; Keepouts (no_copper)
         (for (ki 0..nko)
           (let (w ko) (dbuf_get (field p keepouts) ki))
-          (if (get ko no_copper)
+          (if (andb (get ko no_copper) (keepout_has_layer ko layer))
             (then (gerber_push_region_rect (inout pour_buf) (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))))
 
         ; NPTH mounting holes
@@ -320,10 +412,11 @@
                   (let (w rx) (addi64 (divi64 (subi64 (get r max_x) (get r min_x)) 2) (addi64 gap 100000)))
                   (let (w ry) (addi64 (divi64 (subi64 (get r max_y) (get r min_y)) 2) (addi64 gap 100000)))
                   (gerber_push_dcode (inout pour_buf) sp_dc)
-                  (gerber_push_xy (inout pour_buf) (subi64 (get c x) rx) (get c y) "D02")
-                  (gerber_push_xy (inout pour_buf) (addi64 (get c x) rx) (get c y) "D01")
-                  (gerber_push_xy (inout pour_buf) (get c x) (subi64 (get c y) ry) "D02")
-                  (gerber_push_xy (inout pour_buf) (get c x) (addi64 (get c y) ry) "D01"))))))))
+                  ; Each arm is dropped on its own if it would violate clearance to foreign copper.
+                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (subi64 (get c x) rx) (get c y) (inout pour_buf))
+                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (addi64 (get c x) rx) (get c y) (inout pour_buf))
+                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (get c x) (subi64 (get c y) ry) (inout pour_buf))
+                  (fab_push_spoke (read p) layer pnet cl sw (get c x) (get c y) (get c x) (addi64 (get c y) ry) (inout pour_buf)))))))))
 
     ; Positive copper features on this layer: traces, pads, plated vias
     (for (i 0..ntr)
@@ -442,6 +535,20 @@
           (gerber_push_xy (inout body_buf) (get sl x1_nm) (get sl y1_nm) "D02")
           (gerber_push_xy (inout body_buf) (get sl x2_nm) (get sl y2_nm) "D01"))))
 
+    ; Never print ink on exposed copper: clear every mask opening plus 0.1 mm
+    (buf_push_str (inout body_buf) "%LPC*%\n")
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (pad_occupies_layer (read p) pd rl)
+        (then
+          (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+          (let (w r) (pad_world_rect fp pd))
+          (let (w c) (pad_world_center fp pd))
+          (let (w dc) (gerber_intern_ap (inout aps) true (addi64 (subi64 (get r max_x) (get r min_x)) 300000) (addi64 (subi64 (get r max_y) (get r min_y)) 300000)))
+          (gerber_push_dcode (inout body_buf) dc)
+          (gerber_push_xy (inout body_buf) (get c x) (get c y) "D03"))))
+    (buf_push_str (inout body_buf) "%LPD*%\n")
+
     (if (eq32 rl 0)
       (then (gerber_push_header (inout out) "F.SilkS" "Legend,Top"))
       (else (gerber_push_header (inout out) "B.SilkS" "Legend,Bot")))
@@ -455,11 +562,25 @@
     (buf_push_str (inout out) "%ADD10C,0.050000*%\nD10*\n")
     (let (w ow) (get p outline_w_nm))
     (let (w oh) (get p outline_h_nm))
-    (gerber_push_xy (inout out) 0 0 "D02")
-    (gerber_push_xy (inout out) ow 0 "D01")
-    (gerber_push_xy (inout out) ow oh "D01")
-    (gerber_push_xy (inout out) 0 oh "D01")
-    (gerber_push_xy (inout out) 0 0 "D01")
+    (let (w r) (fab_corner_r (read p)))
+    (if (lei64 r 0)
+      (then
+        (gerber_push_xy (inout out) 0 0 "D02")
+        (gerber_push_xy (inout out) ow 0 "D01")
+        (gerber_push_xy (inout out) ow oh "D01")
+        (gerber_push_xy (inout out) 0 oh "D01")
+        (gerber_push_xy (inout out) 0 0 "D01"))
+      (else
+        (buf_push_str (inout out) "G75*\nG01*\n")
+        (gerber_push_xy (inout out) r 0 "D02")
+        (gerber_push_xy (inout out) (subi64 ow r) 0 "D01")
+        (gerber_push_arc_ccw (inout out) ow r 0 r)
+        (gerber_push_xy (inout out) ow (subi64 oh r) "D01")
+        (gerber_push_arc_ccw (inout out) (subi64 ow r) oh (subi64 0 r) 0)
+        (gerber_push_xy (inout out) r oh "D01")
+        (gerber_push_arc_ccw (inout out) 0 (subi64 oh r) 0 (subi64 0 r))
+        (gerber_push_xy (inout out) 0 r "D01")
+        (gerber_push_arc_ccw (inout out) r 0 r 0)))
     (buf_push_str (inout out) "M02*\n")))
 
 ; ---- Excellon Drill Writer (PTH & NPTH) -------------------------------------
@@ -576,15 +697,38 @@
     (buf_push_nm_mm (inout out) r 4)
     (dbuf_push out '\n')))
 
+(fn dxf_push_arc (params (inout out (DynBuf U8)) (w layer Str) (w cx I64) (w cy I64) (w r I64) (w a0 U32) (w a1 U32)) (ret Unit)
+  (body
+    (buf_push_str (inout out) "0\nARC\n8\n")
+    (buf_push_str (inout out) layer)
+    (buf_push_str (inout out) "\n10\n")
+    (buf_push_nm_mm (inout out) cx 4)
+    (buf_push_str (inout out) "\n20\n")
+    (buf_push_nm_mm (inout out) cy 4)
+    (buf_push_str (inout out) "\n40\n")
+    (buf_push_nm_mm (inout out) r 4)
+    (buf_push_str (inout out) "\n50\n")
+    (buf_push_u32 (inout out) a0)
+    (buf_push_str (inout out) "\n51\n")
+    (buf_push_u32 (inout out) a1)
+    (dbuf_push out '\n')))
+
 (fn fab_write_dxf (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
   (body
     (buf_push_str (inout out) "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
     (let (w ow) (get p outline_w_nm))
     (let (w oh) (get p outline_h_nm))
-    (dxf_push_line (inout out) "OUTLINE" 0 0 ow 0)
-    (dxf_push_line (inout out) "OUTLINE" ow 0 ow oh)
-    (dxf_push_line (inout out) "OUTLINE" ow oh 0 oh)
-    (dxf_push_line (inout out) "OUTLINE" 0 oh 0 0)
+    (let (w r) (fab_corner_r (read p)))
+    (dxf_push_line (inout out) "OUTLINE" r 0 (subi64 ow r) 0)
+    (dxf_push_line (inout out) "OUTLINE" ow r ow (subi64 oh r))
+    (dxf_push_line (inout out) "OUTLINE" (subi64 ow r) oh r oh)
+    (dxf_push_line (inout out) "OUTLINE" 0 (subi64 oh r) 0 r)
+    (if (gti64 r 0)
+      (then
+        (dxf_push_arc (inout out) "OUTLINE" r r r 180 270)
+        (dxf_push_arc (inout out) "OUTLINE" (subi64 ow r) r r 270 360)
+        (dxf_push_arc (inout out) "OUTLINE" (subi64 ow r) (subi64 oh r) r 0 90)
+        (dxf_push_arc (inout out) "OUTLINE" r (subi64 oh r) r 90 180)))
     (let (w nho) (dbuf_len (field p holes)))
     (for (i 0..nho)
       (let (w h) (dbuf_get (field p holes) i))

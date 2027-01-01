@@ -92,7 +92,7 @@
         (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
         (buf_push_buf (inout out) (read id_raw))
         (buf_push_str (inout out) ",\"result\":{\"tools\":[")
-        (buf_push_str (inout out) "{\"name\":\"fragua_script\",\"description\":\"Run Fragua DSL lines (outline, layer, part, place, net, pour, stitch, trace, via, keepout, rule-area, class, fab-rules, route, drc, si-check, pack, save).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_script\",\"description\":\"Run Fragua DSL lines (outline, layer, rules, part, pad, place, net, pour, stitch, trace, via, keepout, rule-area, class, fab-rules, route, drc, si-check, pack, save).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"}},\"required\":[\"script\"]}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_help\",\"description\":\"Return the Fragua script verb reference.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_status\",\"description\":\"Return concise board summary (stackup, outline, parts, routed nets, pours, stitch vias, DRC).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_state\",\"description\":\"Return the full board project JSON snapshot.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")

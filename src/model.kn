@@ -383,7 +383,15 @@
   (max_y I64)
   (no_copper Bool)
   (no_place Bool)
-  (label StrSpan))
+  (label StrSpan)
+  (layers U32)) ; bit mask of copper layers (bit 0 = F.Cu); KEEPOUT_ALL_LAYERS = every layer
+
+(const KEEPOUT_ALL_LAYERS U32 0xFFFFFFFF)
+
+; True if keepout `ko` applies to copper layer `layer`.
+(fn keepout_has_layer (params (w ko Keepout) (w layer U32)) (ret Bool)
+  (body
+    (return (ne32 (and32 (shr32 (get ko layers) (and32 layer 31)) 1) 0))))
 
 (struct RuleArea
   (name StrSpan)
@@ -955,7 +963,7 @@
 (fn proj_add_keepout (params (inout p Project) (w min_x I64) (w min_y I64) (w max_x I64) (w max_y I64) (w no_copper Bool) (w no_place Bool) (w label Str)) (ret Unit)
   (body
     (let (w lsp) (proj_intern_str (inout p) label))
-    (dbuf_push (field p keepouts) (Keepout (i64_min min_x max_x) (i64_min min_y max_y) (i64_max min_x max_x) (i64_max min_y max_y) no_copper no_place lsp))))
+    (dbuf_push (field p keepouts) (Keepout (i64_min min_x max_x) (i64_min min_y max_y) (i64_max min_x max_x) (i64_max min_y max_y) no_copper no_place lsp KEEPOUT_ALL_LAYERS))))
 
 (fn proj_add_rule_area (params (inout p Project) (w name Str) (w min_x I64) (w min_y I64) (w max_x I64) (w max_y I64) (w clearance_nm I64) (w trace_w_nm I64)) (ret Unit)
   (body
@@ -1257,6 +1265,10 @@
       (buf_push_bool (inout out) (get ko no_copper))
       (buf_push_str (inout out) ",\"no_place\":")
       (buf_push_bool (inout out) (get ko no_place))
+      (if (ne32 (get ko layers) KEEPOUT_ALL_LAYERS)
+        (then
+          (buf_push_str (inout out) ",\"layers\":")
+          (buf_push_u32 (inout out) (get ko layers))))
       (buf_push_str (inout out) ",\"label\":")
       (json_push_escaped_span (read p) (get ko label) (inout out))
       (dbuf_push out '}'))
@@ -1971,8 +1983,10 @@
                   (let (w ky1) (jget_i64_def (read doc) kobj "max_y" 0))
                   (let (w knc) (jget_bool_def (read doc) kobj "no_copper" true))
                   (let (w knp) (jget_bool_def (read doc) kobj "no_place" true))
+                  (let (w kly_s) (jget_i64_def (read doc) kobj "layers" 4294967295))
+                  (let (w kly) (cast U32 (and64 (cast U64 kly_s) 4294967295)))
                   (let (w klbl) (jget_str_intern (read doc) kobj "label" (inout p)))
-                  (dbuf_push (field p keepouts) (Keepout kx0 ky0 kx1 ky1 knc knp klbl)))))))
+                  (dbuf_push (field p keepouts) (Keepout kx0 ky0 kx1 ky1 knc knp klbl kly)))))))
         (match (json_obj_get_str (read doc) brd "holes")
           (None)
           ((Some arr)

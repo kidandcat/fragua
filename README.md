@@ -32,6 +32,8 @@ An AI coding agent drives schematic capture, multilayer stackup configuration, p
   - **Mechanical R12 ASCII DXF** (`mechanical.dxf`)
   - **IPC-D-356** netlist test file (`ipc-d-356.ipc`)
   - **BOM** (`bom.csv`), **Pick-and-Place CPL** (`pos.csv`), `netlist.txt`, `README.txt`, and vector SVG preview
+- **Fine-Pitch Negotiated Router**: `route grid=<mm> [passes=N]` routes on a 0.02-0.1 mm grid with rip-up and learned congestion, keeps hand-drawn copper, and respects per-net widths and per-layer keepouts. Made for boards only a few mm wide.
+- **Custom Parts & Rules from the DSL**: `part <REF> custom` + `pad …` define any land pattern; `rules clearance=… via=…` override single design rules; `keepout … layers=In1.Cu,B.Cu` limits a zone to some layers.
 - **Agent DSL & MCP JSON-RPC 2.0 Stdio Server**: 11 structured MCP tools (`fragua_script`, `fragua_help`, `fragua_status`, `fragua_state`, `fragua_drc`, `fragua_route`, `fragua_stitch`, `fragua_si`, `fragua_screenshot`, `fragua_pack`, `fragua_save`) plus full CLI script execution.
 - **Native Desktop CAD UI (`std/ui`)**: Backend-agnostic interactive desktop interface with dynamic layer toggles, copper plane/relief/stitch visualization, Board and Schematic views, Parts/Nets browser, Component Inspector, DRC table, SI/`Z0` tab, and one-click ZIP export — rendered interactively on macOS via Metal (`build/fragua-ui`) and headlessly to PNG via the pure Kernite software rasterizer (`std/ui_sw`).
 
@@ -48,6 +50,7 @@ An AI coding agent drives schematic capture, multilayer stackup configuration, p
 | `src/router.kn` | Legalizing auto-placer, 8-direction 45° A\* autorouter, thermal pad via arrays, and GND/power stitching |
 | `src/si.kn` | Closed-form IPC-2141 microstrip/stripline `Z0` calculator and signal integrity audit |
 | `src/fab.kn` | Gerber RS-274X/X2, Excellon, R12 DXF, IPC-D-356, SVG, BOM, CPL, and PKZIP exporter |
+| `src/fineroute.kn` | Fine-pitch negotiated-congestion router (`route grid=0.05`) for narrow boards and 0.5-0.65 mm pitch parts |
 | `src/script.kn` | Agent DSL parser and command dispatcher |
 | `src/mcp.kn` | MCP JSON-RPC 2.0 stdio server exposing 11 tools |
 | `src/ui_app.kn` | Interactive desktop UI (Board, Schematic, Stackup, Inspector, DRC, SI/`Z0`) over `std/ui` |

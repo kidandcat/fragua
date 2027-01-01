@@ -250,7 +250,8 @@
       (if (get ko no_copper)
         (then
           (for (l 0..nlayers)
-            (mark_rect_blocked_off (inout obs_all) (mul32 l plane) gw gh (subi64 (get ko min_x) hw_nm) (subi64 (get ko min_y) hw_nm) (addi64 (get ko max_x) hw_nm) (addi64 (get ko max_y) hw_nm) 1))
+            (if (keepout_has_layer ko l)
+              (then (mark_rect_blocked_off (inout obs_all) (mul32 l plane) gw gh (subi64 (get ko min_x) hw_nm) (subi64 (get ko min_y) hw_nm) (addi64 (get ko max_x) hw_nm) (addi64 (get ko max_y) hw_nm) 1))))
           (mark_rect_blocked_off (inout obs_v) 0 gw gh (subi64 (get ko min_x) vr_nm) (subi64 (get ko min_y) vr_nm) (addi64 (get ko max_x) vr_nm) (addi64 (get ko max_y) vr_nm) 1))))
 
     ; 3. NPTH mounting holes

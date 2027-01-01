@@ -485,7 +485,7 @@
       ; Keepout check
       (for (ki 0..nko)
         (let (w ko) (dbuf_get (field p keepouts) ki))
-        (if (get ko no_copper)
+        (if (andb (get ko no_copper) (keepout_has_layer ko (get ta layer)))
           (then
             (let (w kr) (RectNm (get ko min_x) (get ko min_y) (get ko max_x) (get ko max_y)))
             (if (ltf64 (dist_seg_rect_mm ax1 ay1 ax2 ay2 kr) (divf64 wa 2.0))

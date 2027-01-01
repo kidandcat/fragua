@@ -39,7 +39,7 @@
 
 (fn lib_list_text (params) (ret Str)
   (body
-    (return "Built-in IPC-7351B library keys:\n  Passives:   r_0603, c_0603, led_0603, r_0805, c_0805, r_1206\n  ICs:        sot23, soic8, qfn16 (with exposed GND thermal pad EP)\n  Connectors: header_1x04_2.54mm, header_1x06_2.54mm, screw_term_5mm\n  Modules:    esp32_s3_zero, lora_sx1262 (with central GND thermal pad EP)\n")))
+    (return "Built-in IPC-7351B library keys:\n  Passives:   r_0603, c_0603, led_0603, r_0805, c_0805, r_1206\n  ICs:        sot23, soic8, qfn16 (with exposed GND thermal pad EP)\n  Connectors: header_1x04_2.54mm, header_1x06_2.54mm, screw_term_5mm\n  Modules:    esp32_s3_zero, lora_sx1262 (with central GND thermal pad EP)\n  Any other:  custom (empty part, add its copper with `pad`)\n")))
 
 ; Instantiates a library part (both schematic symbol + PCB footprint) at (x_nm, y_nm).
 (fn lib_place_part (params (inout p Project) (w ref Str) (w key Str) (w value Str) (w lcsc Str) (w mpn Str) (w x_nm I64) (w y_nm I64) (w rot_deg I32)) (ret U32)
@@ -72,6 +72,8 @@
 
     (dbuf_push (field p footprints) (Footprint rsp vsp ksp lsp msp x_nm y_nm (norm_rot_deg rot_deg) LAYER_FCU bw bh 0 0 true false))
     (dbuf_push (field p symbols) (Symbol rsp vsp ksp skind lsp msp 0 0))
+
+    (if (str_eq key "custom") (then (return fp_idx)))
 
     (if (orb (str_eq key "r_0603") (orb (str_eq key "c_0603") (str_eq key "led_0603")))
       (then

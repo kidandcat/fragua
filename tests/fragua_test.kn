@@ -382,3 +382,61 @@
             (let (w ok3) (andb (eqi64 (get (field p2 rules) min_clearance_nm) 88900) (eq32 (drc_run_all (inout p2)) 0)))
             (project_free p2)
             (return (andb ok1 (andb ok2 ok3)))))))))
+
+; 12. Fine-pitch flow: custom parts, rules, per-layer keepouts, narrow board and the negotiated router.
+(fn test_fine_pitch_narrow_board (params) (ret Bool)
+  (body
+    (let (1 sc) (buf_from_str "outline 14 5 radius=0.4\nlayer 4l in1=GND in2=signal prepreg=0.2 core=0.5\nrules clearance=0.1 edge=0.18 min-width=0.1 width=0.1 drill=0.2 annular=0.1 hole=0.25 body-gap=0 via=0.45 via-drill=0.25\npart U1 custom body=2x3 kind=ic\nplace U1 3 2.5\npart U2 custom body=2x3 kind=ic\nplace U2 9 2.5\npad U1 1 0.9 1.0 0.5 0.3\npad U1 2 0.9 0.5 0.5 0.3\npad U1 3 0.9 0.0 0.5 0.3\npad U1 4 0.9 -0.5 0.5 0.3\npad U1 5 0.9 -1.0 0.5 0.3\npad U2 1 -0.9 -1.0 0.5 0.3\npad U2 2 -0.9 -0.5 0.5 0.3\npad U2 3 -0.9 0.0 0.5 0.3\npad U2 4 -0.9 0.5 0.5 0.3\npad U2 5 -0.9 1.0 0.5 0.3\nnet A U1.1 U2.1\nnet B U1.2 U2.2\nnet C U1.3 U2.3\nnet D U1.4 U2.4\nnet GND U1.5 U2.5\nkeepout 11 0 14 5 label=ANT layers=In1.Cu,B.Cu\npour GND layer=In1.Cu relief=solid stitch=false\nroute grid=0.05 passes=60\n"))
+    (let (1 out) (dbuf_new U8 1024))
+    (let (1 p) (project_new "fine"))
+    (defer (project_free p) (dbuf_free out) (dbuf_free sc))
+    (if (notb (script_run (inout p) (read sc) (inout out))) (then (return false)))
+    (let (w ok1) (eq32 (get p drc_errors) 0))
+    (let (w ok2) (eq32 (drc_count_routed_nets (read p)) 5))
+    ; Keepout bound to In1 and B only
+    (let (w ko) (dbuf_get (field p keepouts) 0))
+    (let (w ok3) (andb (notb (keepout_has_layer ko 0)) (andb (keepout_has_layer ko 1) (andb (notb (keepout_has_layer ko 2)) (keepout_has_layer ko 3)))))
+    ; The layer mask survives a JSON round trip
+    (let (1 js) (dbuf_new U8 2048))
+    (defer (dbuf_free js))
+    (project_to_json (read p) (inout js))
+    (var ok4 Bool false)
+    (match (project_from_json (read js))
+      ((Err _))
+      ((Ok q)
+        (assign ok4 (eq32 (get (dbuf_get (field q keepouts) 0) layers) 10))
+        (project_free q)))
+    (return (andb (andb ok1 ok2) (andb ok3 ok4)))))
+
+(fn test_script_rejects_bad_input (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "bad"))
+    (let (1 out) (dbuf_new U8 256))
+    (let (1 a) (buf_from_str "part R1 r_9999\n"))
+    (let (1 b) (buf_from_str "rules clearence=0.1\n"))
+    (let (1 c) (buf_from_str "pad X9 1 0 0 1 1\n"))
+    (defer (dbuf_free c) (dbuf_free b) (dbuf_free a) (dbuf_free out) (project_free p))
+    (let (w r1) (script_run (inout p) (read a) (inout out)))
+    (let (w r2) (script_run (inout p) (read b) (inout out)))
+    (let (w r3) (script_run (inout p) (read c) (inout out)))
+    (return (andb (notb r1) (andb (notb r2) (notb r3))))))
+
+; 14. A thermal spoke must never bridge to a neighbouring foreign pad; edge keeps its corner radius.
+(fn test_fab_spokes_and_rounded_edge (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "spokes"))
+    (let (1 out) (dbuf_new U8 256))
+    (let (1 e) (dbuf_new U8 512))
+    (let (1 sc) (buf_from_str "outline 10 6 radius=1\npart U1 custom body=2x2\nplace U1 5 3\npad U1 1 0 0 0.3 0.3\npad U1 2 0.5 0 0.3 0.3\nnet GND U1.1\nnet SIG U1.2\npour GND layer=F.Cu relief=spokes4\n"))
+    (defer (dbuf_free sc) (dbuf_free e) (dbuf_free out) (project_free p))
+    (let (w _r) (script_run (inout p) (read sc) (inout out)))
+    (let (w gnd) (get (dbuf_get (field p pads) 0) net))
+    (let (w bad) (fab_track_is_clear (read p) 0 gnd 150000 300000 5000000 3000000 5600000 3000000))
+    (let (w good) (fab_track_is_clear (read p) 0 gnd 150000 300000 5000000 3000000 4400000 3000000))
+    (fab_write_edge_cuts_gerber (read p) (inout e))
+    (let (w arc) (buf_find_str (read e) "G03*\nX10000000Y1000000I0J1000000D01*" 0))
+    (var has_arc Bool false)
+    (match arc
+      ((Some _i) (assign has_arc true))
+      (None))
+    (return (andb (notb bad) (andb good has_arc)))))
