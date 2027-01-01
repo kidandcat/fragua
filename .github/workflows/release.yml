@@ -66,7 +66,7 @@ jobs:
           tar -czf "${stage}.tar.gz" "$stage"
           shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: fragua-${{ matrix.label }}
           path: |
