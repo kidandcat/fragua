@@ -14,8 +14,10 @@ pass=0; fail=0
 for src in "$here"/cases/*.dsl; do
   name=$(basename "$src" .dsl)
   dir=$work/$name; mkdir -p "$dir"
+  cp -R "$FIX/models" "$dir/models"
+  FRAGUA_MODEL_CACHE=$dir/models
   FRAGUA_LIBRARY=$dir/lib FRAGUA_EASYEDA_DIR=$FIX/easyeda FRAGUA_KICAD_LIBS=$FIX/kicad FRAGUA_OFFLINE=1
-  export F FIX FRAGUA_LIBRARY FRAGUA_EASYEDA_DIR FRAGUA_KICAD_LIBS FRAGUA_OFFLINE
+  export F FIX FRAGUA_MODEL_CACHE FRAGUA_LIBRARY FRAGUA_EASYEDA_DIR FRAGUA_KICAD_LIBS FRAGUA_OFFLINE
   sed "s#@FIX@#$FIX#g" "$src" > "$dir/in.dsl"
   ( cd "$dir" && "$F" script in.dsl; sed -n 's/^# sh: //p' in.dsl > after.sh; sh after.sh ) 2>&1 |
     sed "s#$FIX#@FIX@#g" > "$dir/out.txt"

@@ -1,0 +1,42 @@
+ok outline-poly: 6 pts  40x34 mm
+ok cutout: slot (4 pts)
+ok hole: H d=3
+ok lib-import: kicad 4 footprint(s)
+ok part: R1 R_0603_1608Metric
+ok part: J1 PinHeader_1x04_P2.54mm_Vertical
+ok part: Q2 SOT-23_v9
+ok part: K1 custom
+ok pad
+ok pad
+ok height: K1 is 4.20 mm tall (real)
+ok height: 1 real, 3 estimated
+  R1 0.45 mm estimated, chip resistor
+  J1 8.50 mm estimated, pin header
+  Q2 1.10 mm estimated, SOT-23
+  K1 4.20 mm real
+ok render: top.png
+parts: 1 with a 3D model (1 KiCad, 0 EasyEDA, 0 file), 1 plain with real height, 2 plain with estimated height
+  R1: KiCad model
+  J1: plain body, 8.50 mm estimated as pin header (not in the local copy, and working offline)
+  Q2: plain body, 1.10 mm estimated as SOT-23 (not in the local copy, and working offline)
+  K1: plain body, 4.20 mm real (no model known for this footprint)
+ok render: bot.png
+parts: 0 with a 3D model (0 KiCad, 0 EasyEDA, 0 file), 1 plain with real height, 3 plain with estimated height
+  R1: plain body, 0.45 mm estimated as chip resistor
+  J1: plain body, 8.50 mm estimated as pin header
+  Q2: plain body, 1.10 mm estimated as SOT-23
+  K1: plain body, 4.20 mm real
+ok save: b.fragua
+wrote cli.png
+parts: 1 with a 3D model (1 KiCad, 0 EasyEDA, 0 file), 1 plain with real height, 2 plain with estimated height
+  R1: KiCad model
+  J1: plain body, 8.50 mm estimated as pin header (not in the local copy, and working offline)
+  Q2: plain body, 1.10 mm estimated as SOT-23 (not in the local copy, and working offline)
+  K1: plain body, 4.20 mm real (no model known for this footprint)
+0000012c000000c8
+0000012c000000c8
+0000012c000000c8
+same picture from a script and from the command
+the two sides differ
+error: bad render option: side=left
+exit 1

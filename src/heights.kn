@@ -137,8 +137,11 @@
       (then
         (if drilled (then (return (PackGuess PK_HEADER 8.5 0.0 0.0 "through-hole connector"))))
         (return (PackGuess PK_OTHER 3.0 0.0 0.0 "surface connector"))))
+    (if (andb (eq8 letter 'K') drilled) (then (return (PackGuess PK_OTHER 15.0 0.0 0.0 "relay"))))
+    (if (ref_is (read p) (get f ref) "DS") (then (return (PackGuess PK_OTHER 2.0 0.0 0.0 "display"))))
     (if (eq32 pads 2)
       (then
+        (if (eq8 letter 'F') (then (return (PackGuess PK_CHIP (maxf64 0.5 (minf64 1.5 (mulf64 small 0.4))) 0.0 0.0 "fuse"))))
         (if (orb (eq32 kind SYM_INDUCTOR) (eq8 letter 'L')) (then (return (PackGuess PK_CHIP (maxf64 0.5 (minf64 4.0 (mulf64 small 0.5))) 0.0 0.0 "inductor"))))
         (if (eq8 letter 'C') (then (return (PackGuess PK_CHIP (maxf64 0.3 (minf64 2.5 (mulf64 small 0.6))) 0.0 0.0 "capacitor"))))
         (if (eq8 letter 'R') (then (return (PackGuess PK_CHIP (maxf64 0.25 (minf64 0.6 (mulf64 small 0.4))) 0.0 0.0 "resistor"))))
@@ -147,6 +150,14 @@
     (if (get f module) (then (return (PackGuess PK_MODULE 2.5 0.0 0.0 "module"))))
     (if (gt32 pads 2) (then (return (PackGuess PK_OTHER 1.0 0.0 0.0 "integrated circuit"))))
     (return (PackGuess PK_OTHER 1.0 0.0 0.0 "unknown part"))))
+
+; `DS3` is a "DS": the letters and then a digit.
+(fn ref_is (params (read p Project) (w r StrSpan) (w a Str)) (ret Bool)
+  (body
+    (let (w n) (str_len a))
+    (if (le32 (get r len) n) (then (return false)))
+    (for (i 0..n) (if (ne8 (dbuf_get (field p pool) (add32 (get r off) i)) (str_get a i)) (then (return false))))
+    (return (u8_is_digit (dbuf_get (field p pool) (add32 (get r off) n))))))
 
 (fn ref_letter (params (read p Project) (w r StrSpan)) (ret U8)
   (body
@@ -185,7 +196,7 @@
     (if (orb (pack_named (read t) "soic") (orb (pack_named (read t) "sop8") (pack_named (read t) "sop_8"))) (then (return (PackGuess PK_DUAL 1.75 0.0 0.0 "SOIC"))))
     (if (orb (pack_named (read t) "sot_223") (pack_named (read t) "sot223")) (then (return (PackGuess PK_DUAL 1.7 0.0 0.0 "SOT-223"))))
     (if (orb (pack_named (read t) "sot_89") (pack_named (read t) "sot89")) (then (return (PackGuess PK_DUAL 1.5 0.0 0.0 "SOT-89"))))
-    (if (orb (pack_named (read t) "sot_23_") (pack_named (read t) "sot23_")) (then (return (PackGuess PK_DUAL 1.45 0.0 0.0 "SOT-23-5/6"))))
+    (if (orb (orb (pack_named (read t) "sot_23_5") (pack_named (read t) "sot_23_6")) (orb (pack_named (read t) "sot23_5") (pack_named (read t) "sot23_6"))) (then (return (PackGuess PK_DUAL 1.45 0.0 0.0 "SOT-23-5/6"))))
     (if (orb (pack_named (read t) "sot_23") (pack_named (read t) "sot23")) (then (return (PackGuess PK_DUAL 1.1 0.0 0.0 "SOT-23"))))
     (if (orb (pack_named (read t) "sc_70") (orb (pack_named (read t) "sot_363") (pack_named (read t) "sot_323"))) (then (return (PackGuess PK_DUAL 1.0 0.0 0.0 "SC-70"))))
     (if (orb (pack_named (read t) "sod_") (pack_named (read t) "sod")) (then (return (PackGuess PK_CHIP 1.1 0.0 0.0 "SOD diode"))))
@@ -214,13 +225,13 @@
 ; `height REF MM` states a measured height; `height list` shows them all.
 (fn v_height (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
   (body
-    (let (w a) (pos_tok (read line) (read toks) 1))
+    (let (w a) (pos_tok (read line) (read toks) 0))
     (if (orb (eq32 (get a len) 0) (tok_is (read line) a "list"))
       (then
         (heights_say (read p) (inout out))
         (return true)))
     (if (notb (args_ok (read line) (read toks) "sn" "" "height REF MM | height list" (inout out))) (then (return false)))
-    (let (w mm) (pos_mm (read line) (read toks) 2))
+    (let (w mm) (pos_mm (read line) (read toks) 1))
     (if (lei64 mm 0) (then (buf_push_str (inout out) "error height: it has to be above 0\n") (return false)))
     (for (i 0.. (dbuf_len (field p footprints)))
       (let (w f) (dbuf_get (field p footprints) i))

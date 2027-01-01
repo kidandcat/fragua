@@ -689,6 +689,15 @@
     (buf_push_str (inout dir) "/index.json")
     (buf_push_str (inout tmp) "/index.json.new")
     (if (notb (res_unit_is_ok (fs_write_file_all_buf (read tmp) (read out)))) (then (return false)))
+    ; The library as it was before this change stays next to it
+    (if had
+      (then
+        (let (1 prev) (dbuf_new U8 128))
+        (buf_push_buf (inout prev) (read dir))
+        (buf_push_str (inout prev) ".prev")
+        (let (w kept) (res_unit_is_ok (fs_write_file_all_buf (read prev) (read txt))))
+        (dbuf_free prev)
+        (if (notb kept) (then (return false)))))
     (return (fs_rename_buf (read tmp) (read dir)))))
 
 (fn disk_keep_fields (params (read doc JsonDoc) (w oe U32) (read extra (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)

@@ -90,25 +90,105 @@
       (if (eq32 k 4) (then (assign key "net")))
       (if (eq32 k 5) (then (assign key "marks")))
       (if (eq32 k 6) (then (assign key "refs")))
-      (match (json_obj_get_str (read doc) args key)
-        (None)
-        ((Some v)
-          (let (1 tok) (dbuf_new U8 32))
-          (buf_push_str (inout tok) key)
-          (dbuf_push tok '=')
-          (match (json_as_bool (read doc) v)
-            ((Some b) (buf_push_bool (inout tok) b))
-            (None
-              (if (notb (json_str_push (read doc) v (inout tok)))
-                (then (let (w _n) (json_num_push (read doc) v (inout tok)))))))
+      (let (1 tok) (dbuf_new U8 32))
+      (if (mcp_arg_tok (read doc) args key (inout tok))
+        (then
           (if (notb (render_parse_opt (read p) (read tok) (StrSpan 0 (dbuf_len tok)) (inout o)))
             (then
               (assign ok false)
               (buf_push_str (inout err) "bad render option: ")
-              (buf_push_buf (inout err) (read tok))))
-          (dbuf_free tok)))
+              (buf_push_buf (inout err) (read tok))))))
+      (dbuf_free tok)
       (if (notb ok) (then (break))))
     (return ok)))
+
+(fn mcp_render_3d (params (read p Project) (read doc JsonDoc) (w args U32) (read id_raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 msg) (dbuf_new U8 256))
+    (let (1 img) (dbuf_new U8 65536))
+    (let (1 pth) (dbuf_new U8 64))
+    (defer (dbuf_free pth) (dbuf_free img) (dbuf_free msg))
+    (var o Render3dOpts (render3d_opts_default))
+    (var ok Bool true)
+    (for (k 0..8)
+      (var key Str "side")
+      (if (eq32 k 1) (then (assign key "width")))
+      (if (eq32 k 2) (then (assign key "height")))
+      (if (eq32 k 3) (then (assign key "samples")))
+      (if (eq32 k 4) (then (assign key "models")))
+      (if (eq32 k 5) (then (assign key "offline")))
+      (if (eq32 k 6) (then (assign key "azimuth")))
+      (if (eq32 k 7) (then (assign key "elevation")))
+      (let (1 tok) (dbuf_new U8 32))
+      (if (mcp_arg_tok (read doc) args key (inout tok))
+        (then
+          (if (notb (render3d_parse_opt (read tok) (StrSpan 0 (dbuf_len tok)) (inout o)))
+            (then
+              (assign ok false)
+              (buf_push_str (inout msg) "bad option for a 3D picture: ")
+              (buf_push_buf (inout msg) (read tok))))))
+      (dbuf_free tok)
+      (if (notb ok) (then (break))))
+    (if ok (then (assign ok (render_board_3d (read p) o (inout img) (inout msg)))))
+    (if ok
+      (then
+        (match (json_obj_get_str (read doc) args "path")
+          (None)
+          ((Some pn)
+            (let (w _s) (json_str_push (read doc) pn (inout pth)))
+            (if (notb (path_has_ext (read pth) ".png"))
+              (then
+                (dbuf_clear msg)
+                (buf_push_str (inout msg) "the 3D picture is a PNG: give a path ending in .png")
+                (assign ok false))
+              (else
+                (if (res_unit_is_ok (fs_write_file_all_buf (read pth) (read img)))
+                  (then
+                    (buf_push_str (inout msg) "wrote ")
+                    (buf_push_buf (inout msg) (read pth)))
+                  (else
+                    (assign ok false)
+                    (dbuf_clear msg)
+                    (buf_push_str (inout msg) "cannot write ")
+                    (buf_push_buf (inout msg) (read pth))))))))))
+    (if (notb ok)
+      (then
+        (mcp_wrap_tool_text (read id_raw) (read msg) true (inout out))
+        (return)))
+    (mcp_image_reply (read id_raw) (read img) (read msg) (inout out))))
+
+(fn mcp_arg_is (params (read doc JsonDoc) (w args U32) (w key Str) (w want Str)) (ret Bool)
+  (body
+    (let (1 tok) (dbuf_new U8 32))
+    (defer (dbuf_free tok))
+    (if (notb (mcp_arg_tok (read doc) args key (inout tok))) (then (return false)))
+    (return (buf_eq_str (read tok) want))))
+
+; `key=value` for an argument of the call; false when it is not there.
+(fn mcp_arg_tok (params (read doc JsonDoc) (w args U32) (w key Str) (inout tok (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 args FRAGUA_NONE) (then (return false)))
+    (match (json_obj_get_str (read doc) args key)
+      (None (return false))
+      ((Some v)
+        (buf_push_str (inout tok) key)
+        (dbuf_push tok '=')
+        (match (json_as_bool (read doc) v)
+          ((Some b) (buf_push_bool (inout tok) b))
+          (None
+            (if (notb (json_str_push (read doc) v (inout tok)))
+              (then (let (w _n) (json_num_push (read doc) v (inout tok)))))))
+        (return true)))))
+
+(fn mcp_image_reply (params (read id_raw (DynBuf U8)) (read img (DynBuf U8)) (read msg (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+    (buf_push_buf (inout out) (read id_raw))
+    (buf_push_str (inout out) ",\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+    (mcp_push_base64 (read img) (inout out))
+    (buf_push_str (inout out) "\"},{\"type\":\"text\",\"text\":")
+    (mcp_push_json_escaped_buf (read msg) (inout out))
+    (buf_push_str (inout out) "}]}}")))
 
 ; fragua_render returns an MCP image (and writes `path` if given); fragua_screenshot returns SVG text.
 (fn mcp_render (params (inout p Project) (read doc JsonDoc) (w args U32) (w as_text Bool) (read id_raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
@@ -153,13 +233,7 @@
         (mcp_wrap_tool_text (read id_raw) (read msg) is_err (inout out))
         (return)))
     (if (get o marks) (then (drc_format_detail (read p) (inout msg))))
-    (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
-    (buf_push_buf (inout out) (read id_raw))
-    (buf_push_str (inout out) ",\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
-    (mcp_push_base64 (read img) (inout out))
-    (buf_push_str (inout out) "\"},{\"type\":\"text\",\"text\":")
-    (mcp_push_json_escaped_buf (read msg) (inout out))
-    (buf_push_str (inout out) "}]}}")))
+    (mcp_image_reply (read id_raw) (read img) (read msg) (inout out))))
 
 (fn mcp_handle_doc (params (inout p Project) (read doc JsonDoc) (inout out (DynBuf U8))) (ret Bool)
   (body
@@ -205,7 +279,7 @@
         (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Run deterministic N-layer 45-degree A* autorouter, GND/power stitching, and DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_stitch\",\"description\":\"Place thermal and GND stitching vias on copper pours/planes and run DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"grid\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_si\",\"description\":\"Compute closed-form IPC-2141 microstrip/stripline Z0 and signal integrity audit.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_render\",\"description\":\"Draw the board as a PNG image: sides, parts, copper layers, DRC errors numbered in place and unjoined nets as dashed lines. Returns the image, and also writes it when path is given (view=all needs path: one file per view).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional .png or .svg file to write\"},\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_render\",\"description\":\"Draw the board as a PNG image: sides, parts, copper layers, DRC errors numbered in place and unjoined nets as dashed lines. Returns the image, and also writes it when path is given (view=all needs path: one file per view).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional .png or .svg file to write\"},\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu; 3d for a picture of the board with its parts (height, side, samples, models, offline, azimuth and elevation only apply there)\"},\"side\":{\"type\":\"string\",\"enum\":[\"top\",\"bottom\"]},\"height\":{\"type\":\"number\",\"description\":\"Image height in px\"},\"samples\":{\"type\":\"number\",\"description\":\"Smoothing, 1 to 3\"},\"models\":{\"type\":\"string\",\"description\":\"Where part models come from: kicad, easyeda, kicad,easyeda or none\"},\"offline\":{\"type\":\"boolean\",\"description\":\"Use only models already downloaded\"},\"azimuth\":{\"type\":\"number\"},\"elevation\":{\"type\":\"number\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_screenshot\",\"description\":\"Same drawing as fragua_render, returned as SVG text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_pack\",\"description\":\"Export fab-ready ZIP (N-layer Gerbers RS-274X with planes & thermal reliefs, Excellon, DXF, IPC-356, BOM, CPL).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_save\",\"description\":\"Save the project JSON (.fragua) to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}")
@@ -299,6 +373,10 @@
 
         (if (orb (buf_eq_str (read tname) "fragua_render") (buf_eq_str (read tname) "fragua_screenshot"))
           (then
+            (if (mcp_arg_is (read doc) args_node "view" "view=3d")
+              (then
+                (mcp_render_3d (read p) (read doc) args_node (read id_raw) (inout out))
+                (return true)))
             (mcp_render (inout p) (read doc) args_node (buf_eq_str (read tname) "fragua_screenshot") (read id_raw) (inout out))
             (return true)))
 

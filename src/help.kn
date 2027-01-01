@@ -9,7 +9,7 @@
   (about Str)
   (example Str))
 
-(const HELP_COUNT U32 59)
+(const HELP_COUNT U32 61)
 
 (fn help_row (params (w i U32)) (ret HelpRow)
   (body
@@ -71,6 +71,8 @@
     (if (eq32 i 55) (then (return (HelpRow "pack-dxf" "pack-dxf OUT.dxf" "Outline, holes and bodies for the mechanical design." "pack-dxf board.dxf"))))
     (if (eq32 i 56) (then (return (HelpRow "save" "save PATH.fragua" "Saves the project." "save board.fragua"))))
     (if (eq32 i 57) (then (return (HelpRow "reset" "reset" "Starts again with an empty project." "reset"))))
+    (if (eq32 i 58) (then (return (HelpRow "height" "height REF MM | height [list]" "States how tall a part is, or lists every height and whether it is real or estimated from the package." "height J1 8.5"))))
+    (if (eq32 i 59) (then (return (HelpRow "render view=3d" "render OUT.png view=3d [side=top | bottom] [width=PX] [height=PX] [samples=1..3] [models=kicad,easyeda | none] [offline=] [azimuth=DEG] [elevation=DEG]" "Draws the board with its parts in 3D." "render board.png view=3d"))))
     (return (HelpRow "help" "help [VERB]" "This list, or everything about one command." "help route"))))
 
 (fn script_usage_text (params) (ret Str)

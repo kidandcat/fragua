@@ -638,6 +638,40 @@
     (if (buf_has_str (read k) "sw_smd_4x4") (then (return "Button_Switch_SMD.3dshapes/SW_SPST_B3U-1000P.wrl")))
     (return "")))
 
+; The model EasyEDA gives an LCSC part, as ee_model writes it; nothing when there is none.
+; The answer is kept next to the models, so each part is asked for once.
+(fn model_of_lcsc (params (read p Project) (w code StrSpan) (read cache (DynBuf U8)) (w offline Bool) (inout mk (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 c) (dbuf_new U8 32))
+    (let (1 id) (dbuf_new U8 32))
+    (let (1 path) (dbuf_new U8 256))
+    (defer (dbuf_free c) (dbuf_free id) (dbuf_free path))
+    (proj_span_push (read p) code (inout c))
+    (if (notb (lcsc_id (read c) (StrSpan 0 (dbuf_len c)) (inout id))) (then (return)))
+    (buf_push_buf (inout path) (read cache))
+    (buf_push_str (inout path) "/easyeda/")
+    (buf_push_buf (inout path) (read id))
+    (buf_push_str (inout path) ".model")
+    (if (eq32 (os_stat_kind path) 1)
+      (then
+        (let (w _g) (fs_read_file_into (read path) (inout mk)))
+        (return)))
+    (if offline (then (return)))
+    (let (1 raw) (dbuf_new U8 4096))
+    (let (1 junk) (dbuf_new U8 64))
+    (let (1 pre) (dbuf_new U8 8))
+    (let (1 tp) (project_new "x"))
+    (defer (dbuf_free raw) (dbuf_free junk) (dbuf_free pre) (project_free tp))
+    (if (notb (easyeda_fetch (read id) (inout raw) (inout junk))) (then (return)))
+    (dbuf_clear junk)
+    (let (1 extra) (dbuf_new U8 64))
+    (let (w key) (proj_intern_str (inout tp) "x"))
+    (let (w li) (easyeda_read (inout tp) (read raw) key (inout pre) (inout extra) (inout junk)))
+    (dbuf_free extra)
+    (if (ne32 li FRAGUA_NONE) (then (proj_span_push (read tp) (get (dbuf_get (field tp lib_fps) li) model) (inout mk))))
+    (mkdirs_for (read path))
+    (let (w _w) (res_unit_is_ok (fs_write_file_all_buf (read path) (read mk))))))
+
 ; Model for part `fi`; a box, with the reason in `why`, when none can be had.
 (fn models_for (params (inout m ModelSet) (read p Project) (w fi U32) (w o ModelOpts) (read cache (DynBuf U8)) (inout why (DynBuf U8))) (ret PartModel)
   (body
@@ -647,6 +681,12 @@
     (let (1 path) (dbuf_new U8 256))
     (defer (dbuf_free mk) (dbuf_free rel) (dbuf_free path))
     (proj_span_push (read p) (get f model) (inout mk))
+    ; Parts that only know their LCSC code: EasyEDA says which model is theirs
+    (if (andb (eq32 (dbuf_len mk) 0) (andb (get o easyeda) (gt32 (get (get f lcsc) len) 0)))
+      (then
+        (let (w kg) (kicad_model_name (read p) fi (inout rel)))
+        (dbuf_clear rel)
+        (if (notb (andb (get kg ok) (get o kicad))) (then (model_of_lcsc (read p) (get f lcsc) (read cache) (get o offline) (inout mk))))))
     (var q PartModel (part_model_box))
     (if (buf_starts_with_str (read mk) "easyeda:")
       (then

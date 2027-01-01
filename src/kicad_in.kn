@@ -19,6 +19,35 @@
 
 ; Reads the footprint in `src` as library entry `key` (its own name when `key` is empty).
 ; FRAGUA_NONE, with the reason in `out`, when there is none to read.
+; `(model "FILE" (offset (xyz …)) (scale …) (rotate (xyz …)))` as `FILE@rx,ry,rz@x,y,z`. Only the
+; first one that is drawn at its own size; a scaled or hidden model is left out.
+(fn kicad_model_of (params (read d SxDoc) (w root U32) (inout p Project)) (ret StrSpan)
+  (body
+    (var c U32 (sx_child (read d) root "model"))
+    (if (eq32 c FRAGUA_NONE) (then (return (StrSpan 0 0))))
+    (if (orb (sx_arg_is (read d) c 1 "hide") (ne32 (sx_child (read d) c "hide") FRAGUA_NONE)) (then (return (StrSpan 0 0))))
+    (let (w sc) (sx_child (read d) c "scale"))
+    (if (ne32 sc FRAGUA_NONE)
+      (then
+        (let (w xyz) (sx_child (read d) sc "xyz"))
+        (for (k 0..3)
+          (if (gtf64 (absf64 (subf64 (sx_num (read d) xyz k) 1.0)) 0.001) (then (return (StrSpan 0 0)))))))
+    (let (1 b) (dbuf_new U8 96))
+    (defer (dbuf_free b))
+    (sx_text_to (read d) (sx_arg (read d) c 0) (inout b))
+    (for (part 0..2)
+      (dbuf_push b '@')
+      (var g U32 (sx_child (read d) c "rotate"))
+      (if (eq32 part 1) (then (assign g (sx_child (read d) c "offset"))))
+      (var xyz U32 FRAGUA_NONE)
+      (if (ne32 g FRAGUA_NONE) (then (assign xyz (sx_child (read d) g "xyz"))))
+      (for (k 0..3)
+        (if (gt32 k 0) (then (dbuf_push b ',')))
+        (var v F64 0.0)
+        (if (ne32 xyz FRAGUA_NONE) (then (assign v (sx_num (read d) xyz k))))
+        (buf_push_nm_mm (inout b) (mm_to_nm v) 3)))
+    (return (proj_intern_buf (inout p) (read b)))))
+
 (fn kicad_read_mod (params (inout p Project) (read src (DynBuf U8)) (w key StrSpan) (inout out (DynBuf U8))) (ret U32)
   (body
     (let (1 d) (sx_parse (read src)))
@@ -66,8 +95,9 @@
     (dbuf_push hint ' ')
     (proj_span_push (read p) name (inout hint))
     (let (w kind) (pb_infer_kind (read p) li (read hint)))
+    (let (w model) (kicad_model_of (read d) root (inout p)))
     (let (w e) (dbuf_get (field p lib_fps) li))
-    (dbuf_set (field p lib_fps) li (setf (setf e ref desc) kind kind))
+    (dbuf_set (field p lib_fps) li (setf (setf (setf e ref desc) kind kind) model model))
     (return (pb_finish (inout p) li))))
 
 ; `Library:Name` without the library.
