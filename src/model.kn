@@ -379,7 +379,8 @@
   (x2_nm I64)
   (y2_nm I64)
   (width_nm I64)
-  (net StrSpan))
+  (net StrSpan)
+  (tear Bool)) ; part of a teardrop: derived copper, rebuilt by `tear_refresh`
 
 (struct Via
   (x_nm I64)
@@ -547,7 +548,6 @@
   (cutouts (DynBuf Cutout))
   (cut_pts (DynBuf PointNm))
   (edges (DynBuf EdgeSeg)) ; derived; empty = plain rounded rectangle
-  (teardrops Bool)
   (rules DesignRules)
   (stackup (DynBuf LayerSpec))
   (footprints (DynBuf Footprint))
@@ -563,6 +563,7 @@
   (silk_texts (DynBuf SilkText))
   (via_in_pad (DynBuf ViaInPad))
   (via_in_pad_stranded Bool)
+  (teardrops Bool) ; keep a flare where each track meets a pad or via
   (lib_fps (DynBuf Footprint)) ; project library: `key` names the entry, `ref` its source
   (lib_pads (DynBuf Pad)) ; fp_idx indexes lib_fps; `net` holds the pin role
   (lib_silk (DynBuf PartSilk)) ; fp_idx indexes lib_fps
@@ -605,7 +606,6 @@
         :cutouts (dbuf_new Cutout 4)
         :cut_pts (dbuf_new PointNm 16)
         :edges (dbuf_new EdgeSeg 16)
-        :teardrops false
         :rules (design_rules_default)
         :stackup st
         :footprints (dbuf_new Footprint 32)
@@ -621,6 +621,7 @@
         :silk_texts (dbuf_new SilkText 8)
         :via_in_pad (dbuf_new ViaInPad 4)
         :via_in_pad_stranded false
+        :teardrops false
         :lib_fps (dbuf_new Footprint 8)
         :lib_pads (dbuf_new Pad 32)
         :lib_silk (dbuf_new PartSilk 32)
@@ -633,6 +634,50 @@
         :erc_warnings 0
         :drc_errors 0
         :drc_warnings 0))))
+
+; Back to an empty board with the default rules, keeping the same storage.
+(fn project_clear (params (inout p Project) (w name Str)) (ret Unit)
+  (body
+    (dbuf_clear (field p pool))
+    (dbuf_clear (field p outline_pts))
+    (dbuf_clear (field p cutouts))
+    (dbuf_clear (field p cut_pts))
+    (dbuf_clear (field p edges))
+    (dbuf_clear (field p footprints))
+    (dbuf_clear (field p pads))
+    (dbuf_clear (field p traces))
+    (dbuf_clear (field p vias))
+    (dbuf_clear (field p pours))
+    (dbuf_clear (field p keepouts))
+    (dbuf_clear (field p rule_areas))
+    (dbuf_clear (field p net_classes))
+    (dbuf_clear (field p holes))
+    (dbuf_clear (field p silk_lines))
+    (dbuf_clear (field p silk_texts))
+    (dbuf_clear (field p via_in_pad))
+    (dbuf_clear (field p lib_fps))
+    (dbuf_clear (field p lib_pads))
+    (dbuf_clear (field p lib_silk))
+    (dbuf_clear (field p part_silk))
+    (dbuf_clear (field p symbols))
+    (dbuf_clear (field p pins))
+    (dbuf_clear (field p nets))
+    (dbuf_clear (field p drc_items))
+    (let (w n_sp) (proj_intern_str (inout p) name))
+    (let (w fab_sp) (proj_intern_str (inout p) "jlcpcb-2l"))
+    (set! p name n_sp)
+    (set! p fab_preset fab_sp)
+    (set! p outline_w_nm 60000000)
+    (set! p outline_h_nm 40000000)
+    (set! p corner_r_nm 2000000)
+    (set! p rules (design_rules_default))
+    (set! p via_in_pad_stranded false)
+    (set! p teardrops false)
+    (set! p erc_errors 0)
+    (set! p erc_warnings 0)
+    (set! p drc_errors 0)
+    (set! p drc_warnings 0)
+    (proj_set_stackup_2l (inout p))))
 
 (fn project_free (params (1 p Project)) (ret Unit)
   (body
@@ -1233,7 +1278,7 @@
 
 (fn proj_add_trace (params (inout p Project) (w layer U32) (w x1 I64) (w y1 I64) (w x2 I64) (w y2 I64) (w width I64) (w net StrSpan)) (ret Unit)
   (body
-    (dbuf_push (field p traces) (Trace (proj_resolve_layer (read p) layer) x1 y1 x2 y2 width net))))
+    (dbuf_push (field p traces) (Trace (proj_resolve_layer (read p) layer) x1 y1 x2 y2 width net false))))
 
 (fn proj_add_via (params (inout p Project) (w x I64) (w y I64) (w drill I64) (w diam I64) (w net StrSpan)) (ret Unit)
   (body
@@ -1499,7 +1544,6 @@
 ; Board data added after the 3.0 format: shape, silk texts, via-in-pad list, project library.
 (fn jw_board_extras (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
   (body
-    (if (get p teardrops) (then (jw_bool (inout out) "teardrops" true)))
     (let (w no) (dbuf_len (field p outline_pts)))
     (if (gt32 no 0)
       (then
@@ -1539,6 +1583,7 @@
           (dbuf_push out '}'))
         (dbuf_push out ']')))
     (if (get p via_in_pad_stranded) (then (jw_bool (inout out) "via_in_pad_stranded" true)))
+    (if (get p teardrops) (then (jw_bool (inout out) "teardrops" true)))
     (let (w ne) (dbuf_len (field p via_in_pad)))
     (if (gt32 ne 0)
       (then
@@ -1700,6 +1745,7 @@
       (buf_push_i64 (inout out) (get tr width_nm))
       (buf_push_str (inout out) ",\"net\":")
       (json_push_escaped_span (read p) (get tr net) (inout out))
+      (if (get tr tear) (then (jw_bool (inout out) "tear" true)))
       (dbuf_push out '}'))
     (buf_push_str (inout out) "],\"vias\":[")
     (let (w nvi) (dbuf_len (field p vias)))
@@ -1994,7 +2040,7 @@
       (dbuf_set (field p footprints) i (setf (setf f x_nm (addi64 (get f x_nm) dx)) y_nm (addi64 (get f y_nm) dy))))
     (for (i 0.. (dbuf_len (field p traces)))
       (let (w t) (dbuf_get (field p traces) i))
-      (dbuf_set (field p traces) i (Trace (get t layer) (addi64 (get t x1_nm) dx) (addi64 (get t y1_nm) dy) (addi64 (get t x2_nm) dx) (addi64 (get t y2_nm) dy) (get t width_nm) (get t net))))
+      (dbuf_set (field p traces) i (Trace (get t layer) (addi64 (get t x1_nm) dx) (addi64 (get t y1_nm) dy) (addi64 (get t x2_nm) dx) (addi64 (get t y2_nm) dy) (get t width_nm) (get t net) (get t tear))))
     (for (i 0.. (dbuf_len (field p vias)))
       (let (w v) (dbuf_get (field p vias) i))
       (dbuf_set (field p vias) i (setf (setf v x_nm (addi64 (get v x_nm) dx)) y_nm (addi64 (get v y_nm) dy))))
@@ -2026,9 +2072,9 @@
 ; origin becomes a polygon, and boards with negative coordinates are moved to >= 0.
 (fn jget_board_shape_v1 (params (read doc JsonDoc) (w brd U32) (inout p Project)) (ret Unit)
   (body
-    (set! p teardrops (jget_bool_def (read doc) brd "teardrops" false))
     (jget_board_shape (read doc) brd (inout p))
     (set! p via_in_pad_stranded (jget_bool_def (read doc) brd "auto_via_in_pad_stranded" false))
+    (set! p teardrops (jget_bool_def (read doc) brd "teardrops" false))
     (let (w ea) (jget_child (read doc) brd "escape_exceptions"))
     (for (i 0.. (jarr_len (read doc) ea))
       (let (w e) (jarr_at (read doc) ea i))
@@ -2769,7 +2815,7 @@
                       (assign y2 (jget_i64_def (read doc) en "y" 0))))
                   (let (w tw) (jget_i64_def (read doc) tobj "width" 200000))
                   (let (w tnet) (jget_str_intern (read doc) tobj "net" (inout p)))
-                  (dbuf_push (field p traces) (Trace tl x1 y1 x2 y2 tw tnet)))))))
+                  (dbuf_push (field p traces) (Trace tl x1 y1 x2 y2 tw tnet false)))))))
 
         ; 6. Vias
         (match (json_obj_get_str (read doc) brd "vias")
@@ -3029,7 +3075,6 @@
 
 (fn jget_board_extras (params (read doc JsonDoc) (w brd U32) (inout p Project)) (ret Unit)
   (body
-    (set! p teardrops (jget_bool_def (read doc) brd "teardrops" false))
     (jget_board_shape (read doc) brd (inout p))
     (let (w ta) (jget_child (read doc) brd "silk_texts"))
     (for (i 0.. (jarr_len (read doc) ta))
@@ -3045,6 +3090,7 @@
           :anchor (cast U32 (jget_i64_def (read doc) t "anchor" 0))
           :text tx)))
     (set! p via_in_pad_stranded (jget_bool_def (read doc) brd "via_in_pad_stranded" false))
+    (set! p teardrops (jget_bool_def (read doc) brd "teardrops" false))
     (let (w va) (jget_child (read doc) brd "via_in_pad"))
     (for (i 0.. (jarr_len (read doc) va))
       (let (w v) (jarr_at (read doc) va i))
@@ -3177,7 +3223,7 @@
                   (let (w y2) (jget_i64_def (read doc) tobj "y2_nm" 0))
                   (let (w tw) (jget_i64_def (read doc) tobj "width_nm" 250000))
                   (let (w tnet) (jget_str_intern (read doc) tobj "net" (inout p)))
-                  (dbuf_push (field p traces) (Trace tl x1 y1 x2 y2 tw tnet)))))))
+                  (dbuf_push (field p traces) (Trace tl x1 y1 x2 y2 tw tnet (jget_bool_def (read doc) tobj "tear" false))))))))
         (match (json_obj_get_str (read doc) brd "vias")
           (None)
           ((Some arr)

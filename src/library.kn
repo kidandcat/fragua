@@ -367,3 +367,22 @@
     (proj_add_pour_full (inout p) LAYER_BOTTOM_SIDE gnd_sp RELIEF_SPOKES4 350000 300000 true 10000000)
 
     (return p)))
+
+(const LIB_BUILTIN_COUNT U32 14)
+
+(fn lib_builtin_key (params (w i U32)) (ret Str)
+  (body
+    (if (eq32 i 0) (then (return "r_0603")))
+    (if (eq32 i 1) (then (return "c_0603")))
+    (if (eq32 i 2) (then (return "led_0603")))
+    (if (eq32 i 3) (then (return "r_0805")))
+    (if (eq32 i 4) (then (return "c_0805")))
+    (if (eq32 i 5) (then (return "r_1206")))
+    (if (eq32 i 6) (then (return "sot23")))
+    (if (eq32 i 7) (then (return "soic8")))
+    (if (eq32 i 8) (then (return "qfn16")))
+    (if (eq32 i 9) (then (return "header_1x04_2.54mm")))
+    (if (eq32 i 10) (then (return "header_1x06_2.54mm")))
+    (if (eq32 i 11) (then (return "screw_term_5mm")))
+    (if (eq32 i 12) (then (return "esp32_s3_zero")))
+    (return "lora_sx1262")))

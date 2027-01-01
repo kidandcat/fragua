@@ -248,7 +248,7 @@
     (dbuf_clear req)
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_si\",\"arguments\":{}}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "IPC-2141" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "SI / Impedance Report" 0))) (then (return false)))
 
     (dbuf_clear req)
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_screenshot\",\"arguments\":{}}}")
@@ -363,7 +363,7 @@
     ; 15 fixed fab files + 6 copper layers = 21 ZIP entries
     (return (eq8 (dbuf_get zbuf (add32 eocd 10)) 21))))
 
-; 9. Closed-form IPC-2141 impedance & SI calculations return physically valid Z0.
+; 9. Closed-form SI / Impedance Report impedance & SI calculations return physically valid Z0.
 (fn test_impedance_si_calculations (params) (ret Bool)
   (body
     (let (1 p) (fragua_build_demo_board))

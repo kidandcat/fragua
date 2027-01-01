@@ -1,0 +1,697 @@
+; Fragua — the parts library. A key is looked up in the project's own library first, then
+; in the built-in parts, then in the library on disk (~/.pcb-library/index.json, the same
+; file and format Fragua 1.x uses). Whatever is found is copied into the project, so a
+; saved project never depends on the disk library.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "github.com/kidandcat/kernite/std/env.kn")
+
+(import "model.kn")
+
+(import "library.kn")
+
+(import "tok.kn")
+
+; ---- Project library --------------------------------------------------------
+
+(fn lib_find (params (read p Project) (read key (DynBuf U8))) (ret U32)
+  (body
+    (for (i 0.. (dbuf_len (field p lib_fps)))
+      (let (w f) (dbuf_get (field p lib_fps) i))
+      (if (proj_span_eq_buf (read p) (get f key) (read key)) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn lib_find_span (params (read p Project) (w key StrSpan)) (ret U32)
+  (body
+    (for (i 0.. (dbuf_len (field p lib_fps)))
+      (let (w f) (dbuf_get (field p lib_fps) i))
+      (if (proj_span_eq (read p) (get f key) key) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn lib_pad_count (params (read p Project) (w li U32)) (ret U32)
+  (body
+    (var n U32 0)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w pd) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get pd fp_idx) li) (then (assign n (add32 n 1)))))
+    (return n)))
+
+(fn lib_remove_entry (params (inout p Project) (w li U32)) (ret Unit)
+  (body
+    (var k U32 0)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w q) (dbuf_get (field p lib_pads) i))
+      (let (w o) (get q fp_idx))
+      (if (ne32 o li)
+        (then
+          (var o2 U32 o)
+          (if (gt32 o li) (then (assign o2 (sub32 o 1))))
+          (dbuf_set (field p lib_pads) k (setf q fp_idx o2))
+          (assign k (add32 k 1)))))
+    (dbuf_trunc (field p lib_pads) k)
+    (assign k 0)
+    (for (i 0.. (dbuf_len (field p lib_silk)))
+      (let (w q) (dbuf_get (field p lib_silk) i))
+      (let (w o) (get q fp_idx))
+      (if (ne32 o li)
+        (then
+          (var o2 U32 o)
+          (if (gt32 o li) (then (assign o2 (sub32 o 1))))
+          (dbuf_set (field p lib_silk) k (setf q fp_idx o2))
+          (assign k (add32 k 1)))))
+    (dbuf_trunc (field p lib_silk) k)
+    (for (i (add32 li 1) .. (dbuf_len (field p lib_fps)))
+      (let (w f) (dbuf_get (field p lib_fps) i))
+      (dbuf_set (field p lib_fps) (sub32 i 1) f))
+    (dbuf_trunc (field p lib_fps) (sub32 (dbuf_len (field p lib_fps)) 1))))
+
+; The x of a piece of part artwork seen from the other side of the board.
+(fn silk_mirror_x (params (w s PartSilk)) (ret PartSilk)
+  (body
+    (let (w a) (setf s x1 (subi64 0 (get s x1))))
+    (if (lti64 (get s width) 0) (then (return a)))
+    (return (setf a x2 (subi64 0 (get s x2))))))
+
+; Saves placed part `fi` as library entry `key`, with the roles its symbol gives its pins.
+(fn lib_store_fp (params (inout p Project) (w fi U32) (w key StrSpan)) (ret U32)
+  (body
+    (let (w old) (lib_find_span (read p) key))
+    (if (ne32 old FRAGUA_NONE) (then (lib_remove_entry (inout p) old)))
+    (let (w fp) (dbuf_get (field p footprints) fi))
+    (let (w bottom) (ne32 (get fp layer) LAYER_FCU))
+    (let (w li) (dbuf_len (field p lib_fps)))
+    (let (w si) (fp_symbol (read p) fi))
+    (var e Footprint (setf (setf (setf (setf (setf fp ref (StrSpan 0 0)) key key) layer LAYER_FCU) x_nm 0) y_nm 0))
+    (assign e (setf (setf (setf e rot_deg 0) pinned false) fiducial false))
+    (if bottom
+      (then
+        (let (w m) (get fp margin))
+        (assign e (setf (setf e body_ox_nm (subi64 0 (get fp body_ox_nm))) margin (RectNm (get m max_x) (get m min_y) (get m min_x) (get m max_y))))))
+    (dbuf_push (field p lib_fps) e)
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (eq32 (get pd fp_idx) fi)
+        (then
+          (var q Pad (setf (setf pd fp_idx li) net (StrSpan 0 0)))
+          (if (ne32 si FRAGUA_NONE)
+            (then
+              (let (w pi) (sym_find_pin (read p) si (get pd num)))
+              (if (ne32 pi FRAGUA_NONE)
+                (then
+                  (let (w pn) (dbuf_get (field p pins) pi))
+                  (let (w rs) (proj_intern_str (inout p) (role_str (get pn role))))
+                  (assign q (setf q net rs))))))
+          (if bottom
+            (then
+              (assign q (setf q ox_nm (subi64 0 (get q ox_nm))))
+              (if (ne32 (get q layer) LAYER_BOTH) (then (assign q (setf q layer LAYER_FCU))))))
+          (dbuf_push (field p lib_pads) q))))
+    (for (i 0.. (dbuf_len (field p part_silk)))
+      (let (w s) (dbuf_get (field p part_silk) i))
+      (if (eq32 (get s fp_idx) fi)
+        (then
+          (var q PartSilk (setf s fp_idx li))
+          (if bottom (then (assign q (silk_mirror_x q))))
+          (dbuf_push (field p lib_silk) q))))
+    (return li)))
+
+; Symbol with the same reference as part `fi`, or FRAGUA_NONE.
+(fn fp_symbol (params (read p Project) (w fi U32)) (ret U32)
+  (body
+    (let (w fp) (dbuf_get (field p footprints) fi))
+    (return (sym_find_span (read p) (get fp ref)))))
+
+(fn sym_find_span (params (read p Project) (w ref StrSpan)) (ret U32)
+  (body
+    (for (i 0.. (dbuf_len (field p symbols)))
+      (let (w s) (dbuf_get (field p symbols) i))
+      (if (proj_span_eq (read p) (get s ref) ref) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn fp_find_span (params (read p Project) (w ref StrSpan)) (ret U32)
+  (body
+    (for (i 0.. (dbuf_len (field p footprints)))
+      (let (w f) (dbuf_get (field p footprints) i))
+      (if (proj_span_eq (read p) (get f ref) ref) (then (return i))))
+    (return FRAGUA_NONE)))
+
+; Pin of symbol `si` with this number, or with this name; FRAGUA_NONE if none.
+(fn sym_find_pin (params (read p Project) (w si U32) (w num StrSpan)) (ret U32)
+  (body
+    (for (i 0.. (dbuf_len (field p pins)))
+      (let (w q) (dbuf_get (field p pins) i))
+      (if (eq32 (get q sym_idx) si)
+        (then (if (proj_span_eq (read p) (get q num) num) (then (return i))))))
+    (for (i 0.. (dbuf_len (field p pins)))
+      (let (w q) (dbuf_get (field p pins) i))
+      (if (eq32 (get q sym_idx) si)
+        (then (if (proj_span_eq (read p) (get q name) num) (then (return i))))))
+    (return FRAGUA_NONE)))
+
+; ---- Lookup -----------------------------------------------------------------
+
+; Finds `key` and makes sure the project holds a copy. FRAGUA_NONE if nobody knows it.
+(fn lib_ensure (params (inout p Project) (read key (DynBuf U8))) (ret U32)
+  (body
+    (let (w li) (lib_find (read p) (read key)))
+    (if (ne32 li FRAGUA_NONE) (then (return li)))
+    (let (w bi) (lib_builtin_index (read key)))
+    (if (ne32 bi FRAGUA_NONE) (then (return (lib_from_builtin (inout p) bi))))
+    (return (disk_lib_fetch (inout p) (read key) false))))
+
+(fn lib_ensure_span (params (inout p Project) (w key StrSpan)) (ret U32)
+  (body
+    (if (eq32 (get key len) 0) (then (return FRAGUA_NONE)))
+    (let (1 kb) (dbuf_new U8 32))
+    (proj_span_push (read p) key (inout kb))
+    (let (w li) (lib_ensure (inout p) (read kb)))
+    (dbuf_free kb)
+    (return li)))
+
+(fn lib_builtin_index (params (read key (DynBuf U8))) (ret U32)
+  (body
+    (for (i 0..LIB_BUILTIN_COUNT)
+      (if (buf_eq_str (read key) (lib_builtin_key i)) (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn lib_from_builtin (params (inout p Project) (w bi U32)) (ret U32)
+  (body
+    (let (w name) (lib_builtin_key bi))
+    (let (w fi) (lib_place_part (inout p) "~builtin~" name "" "" "" 0 0 0))
+    (let (w ks) (proj_intern_str (inout p) name))
+    (let (w li) (lib_store_fp (inout p) fi ks))
+    (let (w ds) (proj_intern_str (inout p) "built-in"))
+    (let (w f) (dbuf_get (field p lib_fps) li))
+    (dbuf_set (field p lib_fps) li (setf f ref ds))
+    (let (w si) (fp_symbol (read p) fi))
+    (proj_remove_footprint (inout p) fi)
+    (if (ne32 si FRAGUA_NONE) (then (proj_remove_symbol (inout p) si)))
+    (return li)))
+
+; ---- Instances --------------------------------------------------------------
+
+; Side of a symbol a pad belongs on, from where the pad sits on the body.
+(fn lib_pin_side (params (w e Footprint) (w pd Pad)) (ret U32)
+  (body
+    (let (w x) (subi64 (get pd ox_nm) (get e body_ox_nm)))
+    (let (w y) (subi64 (get pd oy_nm) (get e body_oy_nm)))
+    (let (w ax) (muli64 (i64_abs x) (i64_max 1 (get e body_h_nm))))
+    (let (w ay) (muli64 (i64_abs y) (i64_max 1 (get e body_w_nm))))
+    (if (gei64 ax ay)
+      (then
+        (if (lti64 x 0) (then (return PIN_LEFT)))
+        (return PIN_RIGHT)))
+    (if (gti64 y 0) (then (return PIN_TOP)))
+    (return PIN_BOTTOM)))
+
+(fn role_from_span (params (read p Project) (w sp StrSpan)) (ret U32)
+  (body
+    (for (r 0..7)
+      (if (proj_span_eq_str (read p) sp (role_str r)) (then (return r))))
+    (return ROLE_PASSIVE)))
+
+; Creates the symbol `ref` with one pin per pad number of entry `li`; returns its index.
+; Identity data comes from the entry when the caller passes empty spans.
+(fn sym_from_lib (params (inout p Project) (w li U32) (w ref StrSpan) (w value StrSpan)) (ret U32)
+  (body
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (let (w si) (dbuf_len (field p symbols)))
+    (var v StrSpan value)
+    (if (eq32 (get v len) 0) (then (assign v (get e value))))
+    (dbuf_push (field p symbols) (Symbol ref v (get e key) (get e kind) (get e lcsc) (get e mpn) 0 0))
+    (sym_pins_from_lib (inout p) li si)
+    (return si)))
+
+(fn sym_pins_from_lib (params (inout p Project) (w li U32) (w si U32)) (ret Unit)
+  (body
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w pd) (dbuf_get (field p lib_pads) i))
+      (if (andb (eq32 (get pd fp_idx) li) (gt32 (get (get pd num) len) 0))
+        (then
+          (if (notb (sym_has_num (read p) si (get pd num)))
+            (then
+              (let (w role) (role_from_span (read p) (get pd net)))
+              (dbuf_push (field p pins) (SchPin si (get pd num) (get pd name) (lib_pin_side e pd) role (StrSpan 0 0))))))))))
+
+(fn sym_has_num (params (read p Project) (w si U32) (w num StrSpan)) (ret Bool)
+  (body
+    (for (i 0.. (dbuf_len (field p pins)))
+      (let (w q) (dbuf_get (field p pins) i))
+      (if (eq32 (get q sym_idx) si)
+        (then (if (proj_span_eq (read p) (get q num) num) (then (return true))))))
+    (return false)))
+
+; Puts entry `li` on the board as `ref`, taking value, identity and nets from its symbol
+; when there is one. `layer` is LAYER_FCU or LAYER_BOTTOM_SIDE.
+(fn lib_instantiate (params (inout p Project) (w li U32) (w ref StrSpan) (w x I64) (w y I64) (w rot I32) (w layer U32)) (ret U32)
+  (body
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (let (w bottom) (ne32 layer LAYER_FCU))
+    (let (w fi) (dbuf_len (field p footprints)))
+    (let (w si) (sym_find_span (read p) ref))
+    (var f Footprint (setf (setf (setf (setf (setf e ref ref) x_nm x) y_nm y) rot_deg (norm_rot_deg rot)) layer LAYER_FCU))
+    (if bottom
+      (then
+        (let (w m) (get e margin))
+        (assign f (setf (setf f layer LAYER_BOTTOM_SIDE) body_ox_nm (subi64 0 (get e body_ox_nm))))
+        (assign f (setf f margin (RectNm (get m max_x) (get m min_y) (get m min_x) (get m max_y))))))
+    (if (ne32 si FRAGUA_NONE)
+      (then
+        (let (w s) (dbuf_get (field p symbols) si))
+        (assign f (setf f kind (get s kind)))
+        (if (gt32 (get (get s value) len) 0) (then (assign f (setf f value (get s value)))))
+        ; A resistor or capacitor footprint is shared by many values: the order code of the
+        ; entry only holds for the value it was saved with.
+        (if (andb (sym_is_passive (get s kind)) (eq32 (get (get s lcsc) len) 0))
+          (then
+            (if (orb (eq32 (get (get e value) len) 0) (notb (proj_span_eq (read p) (get e value) (get s value))))
+              (then (assign f (setf (setf (setf f lcsc (StrSpan 0 0)) mpn (StrSpan 0 0)) mfr (StrSpan 0 0)))))))
+        (if (gt32 (get (get s lcsc) len) 0) (then (assign f (setf f lcsc (get s lcsc)))))
+        (if (gt32 (get (get s mpn) len) 0) (then (assign f (setf f mpn (get s mpn)))))))
+    (dbuf_push (field p footprints) f)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w pd) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get pd fp_idx) li)
+        (then
+          (var q Pad (setf (setf pd fp_idx fi) net (StrSpan 0 0)))
+          (if bottom
+            (then
+              (assign q (setf q ox_nm (subi64 0 (get q ox_nm))))
+              (if (ne32 (get q layer) LAYER_BOTH) (then (assign q (setf q layer LAYER_BOTTOM_SIDE))))))
+          (if (ne32 si FRAGUA_NONE)
+            (then
+              (let (w pi) (sym_find_pin (read p) si (get pd num)))
+              (if (ne32 pi FRAGUA_NONE)
+                (then
+                  (let (w pn) (dbuf_get (field p pins) pi))
+                  (assign q (setf q net (get pn net)))))))
+          (dbuf_push (field p pads) q))))
+    (for (i 0.. (dbuf_len (field p lib_silk)))
+      (let (w s) (dbuf_get (field p lib_silk) i))
+      (if (eq32 (get s fp_idx) li)
+        (then
+          (var q PartSilk (setf s fp_idx fi))
+          (if bottom (then (assign q (silk_mirror_x q))))
+          (dbuf_push (field p part_silk) q))))
+    (return fi)))
+
+(fn sym_is_passive (params (w kind U32)) (ret Bool)
+  (body
+    (return (orb (eq32 kind SYM_RESISTOR) (orb (eq32 kind SYM_CAPACITOR) (eq32 kind SYM_INDUCTOR))))))
+
+; Indices of the symbols that have no part on the board but whose footprint is known.
+(fn lib_pending (params (inout p Project) (inout out (DynBuf U32))) (ret Unit)
+  (body
+    (for (i 0.. (dbuf_len (field p symbols)))
+      (let (w s) (dbuf_get (field p symbols) i))
+      (if (eq32 (fp_find_span (read p) (get s ref)) FRAGUA_NONE)
+        (then
+          (if (ne32 (lib_ensure_span (inout p) (get s key)) FRAGUA_NONE)
+            (then (dbuf_push out i))))))))
+
+; Puts every pending symbol on the board, on a loose grid, unpinned; returns how many.
+(fn lib_seat_pending (params (inout p Project)) (ret U32)
+  (body
+    (let (1 todo) (dbuf_new U32 16))
+    (defer (dbuf_free todo))
+    (lib_pending (inout p) (inout todo))
+    (let (w n) (dbuf_len todo))
+    (if (eq32 n 0) (then (return 0)))
+    (var cols U32 1)
+    (while (lt32 (mul32 cols cols) n) (assign cols (add32 cols 1)))
+    (let (w rows) (div32 (add32 n (sub32 cols 1)) cols))
+    (let (w bw) (get p outline_w_nm))
+    (let (w bh) (get p outline_h_nm))
+    (let (w m) (i64_min 2000000 (divi64 (i64_min bw bh) 10)))
+    (let (w cw) (divi64 (subi64 bw (muli64 m 2)) (cast I64 cols)))
+    (let (w ch) (divi64 (subi64 bh (muli64 m 2)) (cast I64 rows)))
+    (for (k 0..n)
+      (let (w s) (dbuf_get (field p symbols) (dbuf_get todo k)))
+      (let (w li) (lib_find_span (read p) (get s key)))
+      (let (w e) (dbuf_get (field p lib_fps) li))
+      (let (w x) (addi64 m (addi64 (divi64 cw 2) (muli64 cw (cast I64 (mod32 k cols))))))
+      (let (w y) (addi64 m (addi64 (divi64 ch 2) (muli64 ch (cast I64 (div32 k cols))))))
+      (let (w fi) (lib_instantiate (inout p) li (get s ref) x y (get e rot_deg) LAYER_FCU))
+      (let (w f) (dbuf_get (field p footprints) fi))
+      (dbuf_set (field p footprints) fi (setf f pinned false)))
+    (return n)))
+
+; Lowest PREFIXn that neither a symbol nor a part uses, ignoring case.
+(fn lib_next_ref (params (inout p Project) (read prefix (DynBuf U8))) (ret StrSpan)
+  (body
+    (let (1 b) (dbuf_new U8 16))
+    (defer (dbuf_free b))
+    (var n U32 1)
+    (while true
+      (dbuf_clear b)
+      (buf_push_buf (inout b) (read prefix))
+      (buf_push_u32 (inout b) n)
+      (if (notb (lib_ref_used (read p) (read b))) (then (break)))
+      (assign n (add32 n 1)))
+    (return (proj_intern_buf (inout p) (read b)))))
+
+(fn lib_ref_used (params (read p Project) (read ref (DynBuf U8))) (ret Bool)
+  (body
+    (for (i 0.. (dbuf_len (field p symbols)))
+      (let (w s) (dbuf_get (field p symbols) i))
+      (if (span_eq_nocase (read p) (get s ref) (read ref)) (then (return true))))
+    (for (i 0.. (dbuf_len (field p footprints)))
+      (let (w s) (dbuf_get (field p footprints) i))
+      (if (span_eq_nocase (read p) (get s ref) (read ref)) (then (return true))))
+    (return false)))
+
+(fn span_eq_nocase (params (read p Project) (w sp StrSpan) (read b (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (get sp len))
+    (if (ne32 n (dbuf_len b)) (then (return false)))
+    (for (i 0..n)
+      (if (ne8 (ascii_lower (dbuf_get (field p pool) (add32 (get sp off) i))) (ascii_lower (dbuf_get b i)))
+        (then (return false))))
+    (return true)))
+
+; ---- Library on disk --------------------------------------------------------
+
+; Folder of the shared library: $FRAGUA_LIBRARY, or ~/.pcb-library. False without a home.
+(fn disk_lib_dir (params (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear out)
+    (let (1 v) (env_get_or "FRAGUA_LIBRARY" ""))
+    (defer (dbuf_free v))
+    (if (gt32 (dbuf_len v) 0)
+      (then
+        (buf_push_buf (inout out) (read v))
+        (return true)))
+    (let (1 h) (env_get_or "HOME" ""))
+    (defer (dbuf_free h))
+    (if (eq32 (dbuf_len h) 0) (then (return false)))
+    (buf_push_buf (inout out) (read h))
+    (buf_push_str (inout out) "/.pcb-library")
+    (return true)))
+
+; Reads the index into `out`; false if there is none.
+(fn disk_lib_read (params (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 path) (dbuf_new U8 128))
+    (defer (dbuf_free path))
+    (if (notb (disk_lib_dir (inout path))) (then (return false)))
+    (buf_push_str (inout path) "/index.json")
+    (if (notb (fs_exists_buf (read path))) (then (return false)))
+    (return (fs_read_file_into (read path) (inout out)))))
+
+(fn disk_entry_find (params (read doc JsonDoc) (read key (DynBuf U8)) (w by_lcsc Bool)) (ret U32)
+  (body
+    (let (w ea) (jget_child (read doc) (json_doc_root (read doc)) "entries"))
+    (if (eq32 ea FRAGUA_NONE) (then (return FRAGUA_NONE)))
+    (let (1 t) (dbuf_new U8 64))
+    (defer (dbuf_free t))
+    (var hit U32 FRAGUA_NONE)
+    (for (i 0.. (jarr_len (read doc) ea))
+      (let (w e) (jarr_at (read doc) ea i))
+      (var kv U32 (jget_child (read doc) e "key"))
+      (if by_lcsc (then (assign kv (jget_child (read doc) e "lcsc_id"))))
+      (if (eq32 kv FRAGUA_NONE) (then (continue)))
+      (dbuf_clear t)
+      (if (json_str_push (read doc) kv (inout t))
+        (then (if (buf_eq (read t) (read key)) (then (assign hit e) (break))))))
+    (return hit)))
+
+; Copies an entry of the disk library into the project, found by key or by LCSC code.
+; With `by_lcsc`, only entries that came from LCSC with pads and pins count.
+(fn disk_lib_fetch (params (inout p Project) (read key (DynBuf U8)) (w by_lcsc Bool)) (ret U32)
+  (body
+    (let (1 txt) (dbuf_new U8 4096))
+    (defer (dbuf_free txt))
+    (if (notb (disk_lib_read (inout txt))) (then (return FRAGUA_NONE)))
+    (var li U32 FRAGUA_NONE)
+    (match (json_parse_buf (read txt))
+      ((OkJson doc)
+        (var e U32 (disk_entry_find (read doc) (read key) false))
+        (if (andb by_lcsc (eq32 e FRAGUA_NONE)) (then (assign e (disk_entry_find (read doc) (read key) true))))
+        (if (andb by_lcsc (ne32 e FRAGUA_NONE))
+          (then
+            (let (w src) (jget_child (read doc) e "source"))
+            (var fine Bool false)
+            (if (ne32 src FRAGUA_NONE) (then (assign fine (json_str_eq (read doc) src "lcsc"))))
+            (if (orb (eq32 (jarr_len (read doc) (jget_child (read doc) e "pads")) 0) (eq32 (jarr_len (read doc) (jget_child (read doc) e "pins")) 0))
+              (then (assign fine false)))
+            (if (notb fine) (then (assign e FRAGUA_NONE)))))
+        (if (ne32 e FRAGUA_NONE)
+          (then
+            (let (w ksp) (jget_str_intern (read doc) e "key" (inout p)))
+            (assign li (lib_find_span (read p) ksp))
+            (if (eq32 li FRAGUA_NONE) (then (assign li (jget_lib_entry_v1 (read doc) e (inout p)))))))
+        (json_doc_free doc))
+      ((ErrJson _ _)))
+    (return li)))
+
+(fn jw_mm (params (inout out (DynBuf U8)) (w key Str) (w nm I64)) (ret Unit)
+  (body
+    (jw_key (inout out) key)
+    (buf_push_nm_mm (inout out) nm 6)))
+
+(fn role_str_v1 (params (w r U32)) (ret Str)
+  (body
+    (if (eq32 r ROLE_INPUT) (then (return "input")))
+    (if (eq32 r ROLE_OUTPUT) (then (return "output")))
+    (if (eq32 r ROLE_POWER_IN) (then (return "power_in")))
+    (return (role_str r))))
+
+(fn side_str (params (w s U32)) (ret Str)
+  (body
+    (if (eq32 s PIN_RIGHT) (then (return "right")))
+    (if (eq32 s PIN_TOP) (then (return "top")))
+    (if (eq32 s PIN_BOTTOM) (then (return "bottom")))
+    (return "left")))
+
+(fn edge_str (params (w s U32)) (ret Str)
+  (body
+    (if (eq32 s EDGE_LEFT) (then (return "left")))
+    (if (eq32 s EDGE_RIGHT) (then (return "right")))
+    (if (eq32 s EDGE_TOP) (then (return "top")))
+    (if (eq32 s EDGE_BOTTOM) (then (return "bottom")))
+    (return "")))
+
+(fn kind_str_v1 (params (w k U32)) (ret Str)
+  (body
+    (if (eq32 k SYM_RESISTOR) (then (return "resistor")))
+    (if (eq32 k SYM_CAPACITOR) (then (return "capacitor")))
+    (if (eq32 k SYM_INDUCTOR) (then (return "inductor")))
+    (if (eq32 k SYM_LED) (then (return "led")))
+    (return "generic_ic")))
+
+; The entry as an object of the shared library, without its closing brace.
+(fn disk_entry_json (params (read p Project) (w li U32) (w source Str) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (buf_push_str (inout out) "{\"key\":")
+    (json_push_escaped_span (read p) (get e key) (inout out))
+    (jw_span (inout out) "description" (read p) (get e ref))
+    (jw_span (inout out) "default_value" (read p) (get e value))
+    (jw_i64 (inout out) "default_rotation_deg" (cast I64 (get e rot_deg)))
+    (jw_bool (inout out) "edge_mounted" (ne32 (get e edge_side) EDGE_NONE))
+    (jw_key (inout out) "edge_side")
+    (if (eq32 (get e edge_side) EDGE_NONE)
+      (then (buf_push_str (inout out) "null"))
+      (else
+        (dbuf_push out '"')
+        (buf_push_str (inout out) (edge_str (get e edge_side)))
+        (dbuf_push out '"')))
+    (if (get e elevated) (then (jw_bool (inout out) "elevated" true)))
+    (if (get e module) (then (jw_bool (inout out) "module" true)))
+    (jw_key (inout out) "pads")
+    (dbuf_push out '[')
+    (var first Bool true)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w pd) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get pd fp_idx) li)
+        (then
+          (if (notb first) (then (dbuf_push out ',')))
+          (assign first false)
+          (buf_push_str (inout out) "{\"number\":")
+          (json_push_escaped_span (read p) (get pd num) (inout out))
+          (jw_span (inout out) "name" (read p) (get pd name))
+          (jw_mm (inout out) "x_mm" (get pd ox_nm))
+          (jw_mm (inout out) "y_mm" (get pd oy_nm))
+          (jw_mm (inout out) "w_mm" (get pd w_nm))
+          (jw_mm (inout out) "h_mm" (get pd h_nm))
+          (if (gti64 (get pd drill_nm) 0) (then (jw_mm (inout out) "drill_mm" (get pd drill_nm))))
+          (dbuf_push out '}'))))
+    (dbuf_push out ']')
+    (jw_key (inout out) "silk")
+    (dbuf_push out '[')
+    (assign first true)
+    (for (i 0.. (dbuf_len (field p lib_silk)))
+      (let (w s) (dbuf_get (field p lib_silk) i))
+      (if (eq32 (get s fp_idx) li)
+        (then
+          (if (notb first) (then (dbuf_push out ',')))
+          (assign first false)
+          (if (lti64 (get s width) 0)
+            (then
+              (let (w sz) (subi64 0 (get s width)))
+              (buf_push_str (inout out) "{\"kind\":\"text\",\"layer\":\"Top\",\"text\":\"{REF}\"")
+              (jw_mm (inout out) "x_mm" (get s x1))
+              (jw_mm (inout out) "y_mm" (get s y1))
+              (jw_mm (inout out) "size_mm" sz)
+              (jw_mm (inout out) "width_mm" (divi64 sz 8))
+              (jw_i64 (inout out) "rotation_deg" (get s y2))
+              (jw_key (inout out) "anchor")
+              (if (eqi64 (get s x2) (cast I64 FONT_ANCHOR_MIDDLE))
+                (then (buf_push_str (inout out) "\"Middle\""))
+                (else
+                  (if (eqi64 (get s x2) (cast I64 FONT_ANCHOR_END))
+                    (then (buf_push_str (inout out) "\"End\""))
+                    (else (buf_push_str (inout out) "\"Start\""))))))
+            (else
+              (buf_push_str (inout out) "{\"kind\":\"line\",\"layer\":\"Top\"")
+              (jw_mm (inout out) "x1_mm" (get s x1))
+              (jw_mm (inout out) "y1_mm" (get s y1))
+              (jw_mm (inout out) "x2_mm" (get s x2))
+              (jw_mm (inout out) "y2_mm" (get s y2))
+              (jw_mm (inout out) "width_mm" (get s width))))
+          (dbuf_push out '}'))))
+    (dbuf_push out ']')
+    (let (w m) (get e margin))
+    (buf_push_str (inout out) ",\"placement_margin\":{\"top_mm\":")
+    (buf_push_nm_mm (inout out) (get m max_y) 6)
+    (jw_mm (inout out) "right_mm" (get m max_x))
+    (jw_mm (inout out) "bottom_mm" (get m min_y))
+    (jw_mm (inout out) "left_mm" (get m min_x))
+    (let (w hw) (divi64 (get e body_w_nm) 2))
+    (let (w hh) (divi64 (get e body_h_nm) 2))
+    (buf_push_str (inout out) "},\"body_rect\":{\"min_x_mm\":")
+    (buf_push_nm_mm (inout out) (subi64 (get e body_ox_nm) hw) 6)
+    (jw_mm (inout out) "min_y_mm" (subi64 (get e body_oy_nm) hh))
+    (jw_mm (inout out) "max_x_mm" (addi64 (get e body_ox_nm) hw))
+    (jw_mm (inout out) "max_y_mm" (addi64 (get e body_oy_nm) hh))
+    (dbuf_push out '}')
+    (jw_span_opt (inout out) "lcsc_id" (read p) (get e lcsc))
+    (jw_span_opt (inout out) "mpn" (read p) (get e mpn))
+    (jw_span_opt (inout out) "manufacturer" (read p) (get e mfr))
+    (jw_span_opt (inout out) "model" (read p) (get e model))
+    (if (gt32 (str_len source) 0)
+      (then
+        (jw_key (inout out) "source")
+        (dbuf_push out '"')
+        (buf_push_str (inout out) source)
+        (dbuf_push out '"')))
+    (jw_key (inout out) "pins")
+    (dbuf_push out '[')
+    (assign first true)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w pd) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get pd fp_idx) li)
+        (then
+          (if (notb first) (then (dbuf_push out ',')))
+          (assign first false)
+          (buf_push_str (inout out) "{\"number\":")
+          (json_push_escaped_span (read p) (get pd num) (inout out))
+          (jw_span (inout out) "name" (read p) (get pd name))
+          (buf_push_str (inout out) ",\"side\":\"")
+          (buf_push_str (inout out) (side_str (lib_pin_side e pd)))
+          (buf_push_str (inout out) "\",\"role\":\"")
+          (let (w role) (role_from_span (read p) (get pd net)))
+          (buf_push_str (inout out) (role_str_v1 role))
+          (dbuf_push out '"')
+          (if (eq32 role ROLE_NC) (then (jw_bool (inout out) "nc" true)))
+          (dbuf_push out '}'))))
+    (buf_push_str (inout out) "],\"symbol_kind\":\"")
+    (buf_push_str (inout out) (kind_str_v1 (get e kind)))
+    (dbuf_push out '"')))
+
+(const DISK_OWN_KEYS Str "key|description|default_value|default_rotation_deg|edge_mounted|edge_side|elevated|module|pads|silk|placement_margin|body_rect|lcsc_id|mpn|manufacturer|model|source|pins|symbol_kind|footprint_view_transform")
+
+; Writes entry `li` to the shared library, replacing the one with the same key. Every other
+; entry is copied as it was; so are the fields of the replaced one that Fragua does not
+; manage. `extra` is JSON text such as `,"jlc_class":"Basic Part"`. The new file takes the
+; place of the old one only once it is complete.
+(fn disk_lib_put (params (read p Project) (w li U32) (w source Str) (read extra (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 dir) (dbuf_new U8 128))
+    (let (1 txt) (dbuf_new U8 4096))
+    (let (1 key) (dbuf_new U8 64))
+    (let (1 out) (dbuf_new U8 4096))
+    (defer (dbuf_free dir) (dbuf_free txt) (dbuf_free key) (dbuf_free out))
+    (if (notb (disk_lib_dir (inout dir))) (then (return false)))
+    (if (eq32 (os_stat_kind dir) 0) (then (if (notb (os_mkdir dir)) (then (return false)))))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (proj_span_push (read p) (get e key) (inout key))
+    (buf_push_str (inout out) "{\n\"entries\":[\n")
+    (let (w had) (disk_lib_read (inout txt)))
+    (var replaced Bool false)
+    (var first Bool true)
+    (if had
+      (then
+        (match (json_parse_buf (read txt))
+          ((OkJson doc)
+            (let (w ea) (jget_child (read doc) (json_doc_root (read doc)) "entries"))
+            (let (w hit) (disk_entry_find (read doc) (read key) false))
+            (if (ne32 ea FRAGUA_NONE)
+              (then
+                (for (i 0.. (jarr_len (read doc) ea))
+                  (let (w oe) (jarr_at (read doc) ea i))
+                  (if (notb first) (then (buf_push_str (inout out) ",\n")))
+                  (assign first false)
+                  (if (eq32 oe hit)
+                    (then
+                      (assign replaced true)
+                      (disk_entry_json (read p) li source (inout out))
+                      (disk_keep_fields (read doc) oe (read extra) (inout out))
+                      (buf_push_buf (inout out) (read extra))
+                      (dbuf_push out '}'))
+                    (else (json_write_compact (read doc) oe (inout out)))))))
+            (json_doc_free doc))
+          ; Never overwrite a library that could not be read.
+          ((ErrJson _ _) (return false)))))
+    (if (notb replaced)
+      (then
+        (if (notb first) (then (buf_push_str (inout out) ",\n")))
+        (disk_entry_json (read p) li source (inout out))
+        (buf_push_buf (inout out) (read extra))
+        (dbuf_push out '}')))
+    (buf_push_str (inout out) "\n]}\n")
+    (let (1 tmp) (dbuf_new U8 128))
+    (defer (dbuf_free tmp))
+    (buf_push_buf (inout tmp) (read dir))
+    (buf_push_str (inout dir) "/index.json")
+    (buf_push_str (inout tmp) "/index.json.new")
+    (if (notb (res_unit_is_ok (fs_write_file_all_buf (read tmp) (read out)))) (then (return false)))
+    (return (fs_rename_buf (read tmp) (read dir)))))
+
+(fn disk_keep_fields (params (read doc JsonDoc) (w oe U32) (read extra (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 k) (dbuf_new U8 32))
+    (let (1 kq) (dbuf_new U8 32))
+    (defer (dbuf_free k) (dbuf_free kq))
+    (var it U32 (opt_u32_unwrap_or (json_obj_first (read doc) oe) FRAGUA_NONE))
+    (while (ne32 it FRAGUA_NONE)
+      (dbuf_clear k)
+      (dbuf_clear kq)
+      (let (w _ok) (json_pair_key_push (read doc) it (inout k)))
+      (dbuf_push kq '"')
+      (buf_push_buf (inout kq) (read k))
+      (buf_push_str (inout kq) "\":")
+      (let (w own) (tok_is (read k) (StrSpan 0 (dbuf_len k)) DISK_OWN_KEYS))
+      (if (notb (orb own (buf_has (read extra) (read kq))))
+        (then
+          (match (json_pair_val (read doc) it)
+            ((Some v)
+              (dbuf_push out ',')
+              (buf_push_buf (inout out) (read kq))
+              (json_write_compact (read doc) v (inout out)))
+            (None))))
+      (assign it (opt_u32_unwrap_or (json_obj_next (read doc) it) FRAGUA_NONE)))))
+
+(fn buf_has (params (read hay (DynBuf U8)) (read needle (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (dbuf_len needle))
+    (let (w h) (dbuf_len hay))
+    (if (gt32 n h) (then (return false)))
+    (for (i 0.. (add32 (sub32 h n) 1))
+      (var same Bool true)
+      (for (k 0..n)
+        (if (ne8 (dbuf_get hay (add32 i k)) (dbuf_get needle k)) (then (assign same false) (break))))
+      (if same (then (return true))))
+    (return false)))

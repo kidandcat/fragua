@@ -1,0 +1,98 @@
+; Fragua — teardrops: a flare where a track meets a pad or a via of its net. Each one is a
+; few short overlapping tracks of growing width, so planes, DRC, Gerber and renders treat
+; them as the copper they are. They are derived data: rebuilt whenever the board is checked,
+; drawn or exported, and taken off before routing.
+
+(import "model.kn")
+
+(const TEAR_STEPS U32 6)
+
+(struct TearJoint
+  (x F64)
+  (y F64)
+  (half F64)) ; half width of the copper across the track; 0 = no joint
+
+(fn tear_strip (params (inout p Project)) (ret Unit)
+  (body
+    (var k U32 0)
+    (for (i 0.. (dbuf_len (field p traces)))
+      (let (w t) (dbuf_get (field p traces) i))
+      (if (notb (get t tear))
+        (then
+          (dbuf_set (field p traces) k t)
+          (assign k (add32 k 1)))))
+    (dbuf_trunc (field p traces) k)))
+
+; Rebuilds every teardrop; leaves none when they are off. Returns how many there are.
+(fn tear_refresh (params (inout p Project)) (ret U32)
+  (body
+    (tear_strip (inout p))
+    (if (notb (get p teardrops)) (then (return 0)))
+    (let (w n) (dbuf_len (field p traces)))
+    (var made U32 0)
+    (for (i 0..n)
+      (let (w t) (dbuf_get (field p traces) i))
+      (if (tear_at (inout p) t (get t x1_nm) (get t y1_nm) (get t x2_nm) (get t y2_nm)) (then (assign made (add32 made 1))))
+      (if (tear_at (inout p) t (get t x2_nm) (get t y2_nm) (get t x1_nm) (get t y1_nm)) (then (assign made (add32 made 1)))))
+    (return made)))
+
+(fn tear_at (params (inout p Project) (w t Trace) (w ex I64) (w ey I64) (w ox I64) (w oy I64)) (ret Bool)
+  (body
+    (let (w j) (tear_joint (read p) t ex ey ox oy))
+    (let (w th) (divf64 (nm_to_mm (get t width_nm)) 2.0))
+    (if (lef64 (get j half) (addf64 th 0.000001)) (then (return false)))
+    (let (w dx) (subf64 (nm_to_mm ox) (get j x)))
+    (let (w dy) (subf64 (nm_to_mm oy) (get j y)))
+    (let (w seg) (sqrtf64 (addf64 (mulf64 dx dx) (mulf64 dy dy))))
+    (if (ltf64 seg 0.000001) (then (return false)))
+    (let (w len) (minf64 (mulf64 (get j half) 2.25) (mulf64 seg 0.8)))
+    (if (ltf64 len (addf64 (get j half) 0.05)) (then (return false)))
+    (for (k 0..TEAR_STEPS)
+      (let (w f) (divf64 (cast F64 k) (cast F64 TEAR_STEPS)))
+      ; Half width falls in a straight line from the joint's to the track's.
+      (let (w h) (addf64 (mulf64 (get j half) (subf64 1.0 f)) (mulf64 th f)))
+      (let (w d) (divf64 (mulf64 (subf64 len h) f) seg))
+      (if (lef64 d 0.0) (then (continue)))
+      (let (w qx) (mm_to_nm (addf64 (get j x) (mulf64 dx d))))
+      (let (w qy) (mm_to_nm (addf64 (get j y) (mulf64 dy d))))
+      (dbuf_push (field p traces) (Trace (get t layer) (mm_to_nm (get j x)) (mm_to_nm (get j y)) qx qy (mm_to_nm (mulf64 h 2.0)) (get t net) true)))
+    (return true)))
+
+; Widest pad or via of the track's net that its end (ex, ey) touches.
+(fn tear_joint (params (read p Project) (w t Trace) (w ex I64) (w ey I64) (w ox I64) (w oy I64)) (ret TearJoint)
+  (body
+    (var r TearJoint (TearJoint 0.0 0.0 0.0))
+    (let (w tol) (addi64 (divi64 (get t width_nm) 2) 1000))
+    (let (w dx) (nm_to_mm (subi64 ox ex)))
+    (let (w dy) (nm_to_mm (subi64 oy ey)))
+    (let (w l2) (addf64 (mulf64 dx dx) (mulf64 dy dy)))
+    (if (lef64 l2 0.0) (then (return r)))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (notb (proj_span_eq (read p) (get pd net) (get t net))) (then (continue)))
+      (if (notb (pad_occupies_layer (read p) pd (get t layer))) (then (continue)))
+      (let (w rc) (pad_world_rect (dbuf_get (field p footprints) (get pd fp_idx)) pd))
+      (if (orb (orb (lti64 ex (subi64 (get rc min_x) tol)) (gti64 ex (addi64 (get rc max_x) tol)))
+          (orb (lti64 ey (subi64 (get rc min_y) tol)) (gti64 ey (addi64 (get rc max_y) tol))))
+        (then (continue)))
+      (let (w pw) (nm_to_mm (subi64 (get rc max_x) (get rc min_x))))
+      (let (w ph) (nm_to_mm (subi64 (get rc max_y) (get rc min_y))))
+      ; Width of the pad across the track, never more than its shorter side on a diagonal.
+      (var h F64 (divf64 (addf64 (mulf64 (mulf64 dx dx) ph) (mulf64 (mulf64 dy dy) pw)) (mulf64 l2 2.0)))
+      (if (andb (gtf64 (f64_abs_v dx) 0.001) (gtf64 (f64_abs_v dy) 0.001))
+        (then (assign h (minf64 h (divf64 (minf64 pw ph) 2.0)))))
+      (if (gtf64 h (get r half))
+        (then
+          (assign r (TearJoint (divf64 (addf64 (nm_to_mm (get rc min_x)) (nm_to_mm (get rc max_x))) 2.0)
+              (divf64 (addf64 (nm_to_mm (get rc min_y)) (nm_to_mm (get rc max_y))) 2.0)
+              h)))))
+    (for (i 0.. (dbuf_len (field p vias)))
+      (let (w v) (dbuf_get (field p vias) i))
+      (if (notb (proj_span_eq (read p) (get v net) (get t net))) (then (continue)))
+      (let (w vx) (nm_to_mm (subi64 ex (get v x_nm))))
+      (let (w vy) (nm_to_mm (subi64 ey (get v y_nm))))
+      (let (w reach) (addf64 (divf64 (nm_to_mm (get v diam_nm)) 2.0) (nm_to_mm tol)))
+      (if (gtf64 (addf64 (mulf64 vx vx) (mulf64 vy vy)) (mulf64 reach reach)) (then (continue)))
+      (let (w h) (divf64 (nm_to_mm (get v diam_nm)) 2.0))
+      (if (gtf64 h (get r half)) (then (assign r (TearJoint (nm_to_mm (get v x_nm)) (nm_to_mm (get v y_nm)) h)))))
+    (return r)))

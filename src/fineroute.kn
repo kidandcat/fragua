@@ -444,7 +444,7 @@
     (let (w nl) (get f nl))
     (let (w plane) (get f plane))
     (var r RectNm (RectNm (get t x) (get t y) (get t x) (get t y)))
-    (var tr Trace (Trace 0 0 0 0 0 0 (StrSpan 0 0)))
+    (var tr Trace (Trace 0 0 0 0 0 0 (StrSpan 0 0) false))
     (if (eq32 (get t kind) 0)
       (then
         (let (w pd) (dbuf_get (field p pads) (get t idx)))
