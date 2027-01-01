@@ -1,0 +1,533 @@
+; Fragua — commands that bring parts from elsewhere: LCSC / EasyEDA, the KiCad libraries and
+; the land pattern generators. What they bring stays in the library on disk.
+
+(import "github.com/kidandcat/kernite/std/env.kn")
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "model.kn")
+
+(import "tok.kn")
+
+(import "verbs.kn")
+
+(import "parts_verbs.kn")
+
+(import "partlib.kn")
+
+(import "partbuild.kn")
+
+(import "sexp.kn")
+
+(import "kicad_in.kn")
+
+(import "easyeda.kn")
+
+(import "libgen.kn")
+
+(const PART_IMPORT_USAGE Str "part C2040 | part LCSC:C2040 | part kicad:LIB:NAME  [as=REF] [key=] [value=] [x= y=] [rot=] [side=top|bottom] [sym=LIB:SYMBOL] [refresh=true]")
+
+; Rest of `b[sp]` after `prefix`, ignoring case; off = FRAGUA_NONE when it does not start so.
+(fn span_after (params (read b (DynBuf U8)) (w sp StrSpan) (w prefix Str)) (ret StrSpan)
+  (body
+    (let (w n) (str_len prefix))
+    (if (lt32 (get sp len) n) (then (return (StrSpan FRAGUA_NONE 0))))
+    (for (i 0..n)
+      (if (ne8 (ascii_lower (dbuf_get b (add32 (get sp off) i))) (str_get prefix i)) (then (return (StrSpan FRAGUA_NONE 0)))))
+    (return (StrSpan (add32 (get sp off) n) (sub32 (get sp len) n)))))
+
+; `part SPEC ...` brings a part; `part REF KEY ...` uses one of the library.
+(fn part_is_import (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan))) (ret Bool)
+  (body
+    (let (w n) (pos_count (read line) (read toks)))
+    (if (eq32 n 0) (then (return false)))
+    (let (w t) (pos_tok (read line) (read toks) 0))
+    (if (ne32 (get (span_after (read line) t "kicad:") off) FRAGUA_NONE) (then (return true)))
+    (if (ne32 (get (span_after (read line) t "lcsc:") off) FRAGUA_NONE) (then (return true)))
+    (return (eq32 n 1))))
+
+; Reads `path` whole, with `~` as the home directory.
+(fn read_user_file (params (read path (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear out)
+    (return (fs_read_file_into (read path) (inout out)))))
+
+(fn user_path (params (read line (DynBuf U8)) (w t StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w r) (span_after (read line) t "~/"))
+    (if (eq32 (get r off) FRAGUA_NONE)
+      (then
+        (buf_push_span (inout out) (read line) t)
+        (return)))
+    (let (1 home) (env_get_or "HOME" ""))
+    (buf_push_buf (inout out) (read home))
+    (dbuf_free home)
+    (dbuf_push out '/')
+    (buf_push_span (inout out) (read line) r)))
+
+; `LIB:NAME` in two; without a colon `lib` stays empty.
+(fn split_lib_name (params (read line (DynBuf U8)) (w t StrSpan) (inout lib (DynBuf U8)) (inout name (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear lib)
+    (dbuf_clear name)
+    (var cut U32 FRAGUA_NONE)
+    (for (i 0.. (get t len)) (if (eq8 (dbuf_get line (add32 (get t off) i)) ':') (then (assign cut i))))
+    (if (eq32 cut FRAGUA_NONE)
+      (then
+        (buf_push_span (inout name) (read line) t)
+        (return)))
+    (buf_push_span (inout lib) (read line) (StrSpan (get t off) cut))
+    (buf_push_span (inout name) (read line) (StrSpan (add32 (get t off) (add32 cut 1)) (sub32 (get t len) (add32 cut 1))))))
+
+; How many different pin numbers entry `li` has.
+(fn lib_pin_count (params (read p Project) (w li U32)) (ret U32)
+  (body
+    (var n U32 0)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w a) (dbuf_get (field p lib_pads) i))
+      (if (orb (ne32 (get a fp_idx) li) (eq32 (get (get a num) len) 0)) (then (continue)))
+      (var fresh Bool true)
+      (for (j 0..i)
+        (let (w b) (dbuf_get (field p lib_pads) j))
+        (if (eq32 (get b fp_idx) li) (then (if (proj_span_eq (read p) (get a num) (get b num)) (then (assign fresh false) (break))))))
+      (if fresh (then (assign n (add32 n 1)))))
+    (return n)))
+
+; ---- part SPEC --------------------------------------------------------------
+
+; An error of `out` so far, closed as the answer to this command.
+(fn err_reason (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (read why (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (err_begin (read line) (read toks) (inout out))
+    (buf_push_buf (inout out) (read why))
+    (dbuf_push out '\n')
+    (return false)))
+
+(fn v_part_import (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (if (notb (args_ok (read line) (read toks) "s" "as:s key:s value:s x:n y:n rot:n side:s layer:s refresh:b sym:s" PART_IMPORT_USAGE (inout out))) (then (return false)))
+    (let (w t) (pos_tok (read line) (read toks) 0))
+    (let (w rot) (kv_deg (read line) (read toks) 0))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (let (w seat) (andb (kv_has (read line) (read toks) "x") (kv_has (read line) (read toks) "y")))
+    (let (w face) (kv_face (read p) (read line) (read toks) LAYER_FCU))
+    (if (eq32 face FRAGUA_NONE) (then (return (err_str (read line) (read toks) "side is top or bottom" (inout out)))))
+    (if (andb (notb seat) (ne32 face LAYER_FCU)) (then (return (err_str (read line) (read toks) "a side needs x= and y=; `place` and `auto-place` take it later" (inout out)))))
+    (let (1 why) (dbuf_new U8 64))
+    (let (1 prefix) (dbuf_new U8 8))
+    (let (1 id) (dbuf_new U8 32))
+    (defer (dbuf_free why) (dbuf_free prefix) (dbuf_free id))
+    (let (w ra) (kv_get (read line) (read toks) "as"))
+    (if (ne32 (get ra off) FRAGUA_NONE)
+      (then
+        (if (orb (ne32 (tok_sym (read p) (read line) ra) FRAGUA_NONE) (ne32 (tok_fp (read p) (read line) ra) FRAGUA_NONE)) (then (return (err_tok (read line) (read toks) "reference already in use" ra (inout out)))))))
+    (let (w kt) (span_after (read line) t "kicad:"))
+    (var li U32 FRAGUA_NONE)
+    (var how Str "cached")
+    (if (ne32 (get kt off) FRAGUA_NONE)
+      (then
+        (assign li (part_from_kicad (inout p) (read line) (read toks) kt (inout why)))
+        (assign how "read"))
+      (else
+        (if (notb (lcsc_id (read line) t (inout id))) (then (return (err_tok (read line) (read toks) "neither an LCSC code such as C2040 nor kicad:LIBRARY:FOOTPRINT" t (inout out)))))
+        (if (notb (kv_bool (read line) (read toks) "refresh" false)) (then (assign li (disk_lib_fetch (inout p) (read id) true))))
+        (if (eq32 li FRAGUA_NONE)
+          (then
+            (assign how "fetched")
+            (assign li (part_from_lcsc (inout p) (read line) (read toks) (read id) (inout prefix) (inout why)))))))
+    (if (eq32 li FRAGUA_NONE) (then (return (err_reason (read line) (read toks) (read why) (inout out)))))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (if (eq32 (dbuf_len prefix) 0) (then (pb_kind_prefix (get e kind) (inout prefix))))
+    (var ref StrSpan (StrSpan 0 0))
+    (if (ne32 (get ra off) FRAGUA_NONE)
+      (then (assign ref (tok_intern (inout p) (read line) ra)))
+      (else (assign ref (lib_next_ref (inout p) (read prefix)))))
+    (let (w value) (kv_intern (inout p) (read line) (read toks) "value" (get e value)))
+    (let (w _si) (sym_from_lib (inout p) li ref value))
+    (if seat
+      (then
+        (let (w fi) (lib_instantiate (inout p) li ref (kv_mm (read line) (read toks) "x" 0) (kv_mm (read line) (read toks) "y" 0) rot LAYER_FCU))
+        (let (w f) (dbuf_get (field p footprints) fi))
+        (dbuf_set (field p footprints) fi (setf (setf f pinned true) value value))
+        (if (ne32 face LAYER_FCU) (then (fp_flip (inout p) fi))))
+      (else (if (kv_has (read line) (read toks) "rot") (then (dbuf_set (field p lib_fps) li (setf e rot_deg rot))))))
+    (ok_begin (read line) (read toks) (inout out))
+    (proj_span_push (read p) ref (inout out))
+    (buf_push_str (inout out) " key=")
+    (proj_span_push (read p) (get e key) (inout out))
+    (say_lib_counts (read p) li (inout out))
+    (dbuf_push out ' ')
+    (buf_push_str (inout out) how)
+    (if (gt32 (get value len) 0)
+      (then
+        (buf_push_str (inout out) " value=")
+        (proj_span_push (read p) value (inout out))))
+    (dbuf_push out '\n')
+    (return true)))
+
+(fn say_lib_counts (params (read p Project) (w li U32) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) " pads=")
+    (buf_push_u32 (inout out) (lib_pad_count (read p) li))
+    (buf_push_str (inout out) " pins=")
+    (buf_push_u32 (inout out) (lib_pin_count (read p) li))))
+
+(fn part_from_lcsc (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (read id (DynBuf U8)) (inout prefix (DynBuf U8)) (inout why (DynBuf U8))) (ret U32)
+  (body
+    (let (1 raw) (dbuf_new U8 65536))
+    (let (1 extra) (dbuf_new U8 128))
+    (defer (dbuf_free raw) (dbuf_free extra))
+    (if (notb (easyeda_fetch (read id) (inout raw) (inout why))) (then (return FRAGUA_NONE)))
+    (let (w ids) (proj_intern_buf (inout p) (read id)))
+    (let (w key) (kv_intern (inout p) (read line) (read toks) "key" ids))
+    (let (w li) (easyeda_read (inout p) (read raw) key (inout prefix) (inout extra) (inout why)))
+    (if (eq32 li FRAGUA_NONE) (then (return li)))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (dbuf_set (field p lib_fps) li (setf e lcsc ids))
+    (if (notb (disk_lib_put (read p) li "lcsc" (read extra)))
+      (then
+        (buf_push_str (inout why) "the library on disk could not be written")
+        (return FRAGUA_NONE)))
+    (return li)))
+
+(fn part_from_kicad (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w t StrSpan) (inout why (DynBuf U8))) (ret U32)
+  (body
+    (let (1 lib) (dbuf_new U8 32))
+    (let (1 name) (dbuf_new U8 64))
+    (let (1 path) (dbuf_new U8 128))
+    (let (1 src) (dbuf_new U8 8192))
+    (defer (dbuf_free lib) (dbuf_free name) (dbuf_free path) (dbuf_free src))
+    (split_lib_name (read line) t (inout lib) (inout name))
+    (if (eq32 (dbuf_len name) 0)
+      (then
+        (buf_push_str (inout why) "the form is kicad:LIBRARY:FOOTPRINT")
+        (return FRAGUA_NONE)))
+    (if (notb (kicad_find_mod (read lib) (read name) (inout path)))
+      (then
+        (buf_push_str (inout why) "no KiCad library has the footprint ")
+        (buf_push_buf (inout why) (read name))
+        (buf_push_str (inout why) " (FRAGUA_KICAD_LIBS adds folders)")
+        (return FRAGUA_NONE)))
+    (if (notb (read_user_file (read path) (inout src)))
+      (then
+        (buf_push_str (inout why) "cannot read ")
+        (buf_push_buf (inout why) (read path))
+        (return FRAGUA_NONE)))
+    (let (w ns) (proj_intern_buf (inout p) (read name)))
+    (let (w key) (kv_intern (inout p) (read line) (read toks) "key" ns))
+    (let (w li) (kicad_read_mod (inout p) (read src) key (inout why)))
+    (if (eq32 li FRAGUA_NONE) (then (return li)))
+    (let (w st) (kv_get (read line) (read toks) "sym"))
+    (if (ne32 (get st off) FRAGUA_NONE)
+      (then
+        (if (notb (apply_named_symbol (inout p) (read line) st li (inout why)))
+          (then
+            (lib_remove_entry (inout p) li)
+            (return FRAGUA_NONE)))))
+    (let (w _ok) (lib_save_disk (read p) li "kicad"))
+    (return li)))
+
+; Names the pins of `li` from `LIB:SYMBOL`, where LIB may be the path of a .kicad_sym.
+(fn apply_named_symbol (params (inout p Project) (read line (DynBuf U8)) (w st StrSpan) (w li U32) (inout why (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 lib) (dbuf_new U8 32))
+    (let (1 name) (dbuf_new U8 64))
+    (let (1 path) (dbuf_new U8 128))
+    (let (1 src) (dbuf_new U8 65536))
+    (defer (dbuf_free lib) (dbuf_free name) (dbuf_free path) (dbuf_free src))
+    (split_lib_name (read line) st (inout lib) (inout name))
+    (if (path_has_ext (read lib) ".kicad_sym")
+      (then
+        (let (w lt) (StrSpan (get st off) (dbuf_len lib)))
+        (user_path (read line) lt (inout path)))
+      (else
+        (if (notb (kicad_find_sym (read lib) (read name) (inout path)))
+          (then
+            (buf_push_str (inout why) "no KiCad library has the symbol ")
+            (buf_push_buf (inout why) (read name))
+            (buf_push_str (inout why) " (FRAGUA_KICAD_LIBS adds folders)")
+            (return false)))))
+    (if (notb (read_user_file (read path) (inout src)))
+      (then
+        (buf_push_str (inout why) "cannot read ")
+        (buf_push_buf (inout why) (read path))
+        (return false)))
+    (var named U32 (apply_symbol_text (inout p) (read src) (inout name) li))
+    ; A symbol that extends another has its pins there, maybe in a file of its own.
+    (if (eq32 named 0)
+      (then
+        (if (notb (path_has_ext (read lib) ".kicad_sym"))
+          (then
+            (if (kicad_find_sym (read lib) (read name) (inout path))
+              (then (if (read_user_file (read path) (inout src)) (then (assign named (apply_symbol_text (inout p) (read src) (inout name) li))))))))))
+    (if (eq32 named 0)
+      (then
+        (buf_push_str (inout why) "the symbol ")
+        (buf_push_buf (inout why) (read name))
+        (buf_push_str (inout why) " shares no pin number with the footprint")
+        (return false)))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (dbuf_set (field p lib_fps) li (setf e kind SYM_IC))
+    (return true)))
+
+; Pin names of symbol `name` in the text of a library. When the symbol only extends one that
+; is not there, leaves that other in `name`.
+(fn apply_symbol_text (params (inout p Project) (read src (DynBuf U8)) (inout name (DynBuf U8)) (w li U32)) (ret U32)
+  (body
+    (let (1 d) (sx_parse (read src)))
+    (defer (sx_free d))
+    (var n U32 (kicad_sym_find (read d) (read name)))
+    (for (hop 0..8)
+      (if (eq32 n FRAGUA_NONE) (then (break)))
+      (let (w ext) (sx_child (read d) n "extends"))
+      (if (eq32 ext FRAGUA_NONE) (then (break)))
+      (dbuf_clear name)
+      (sx_text_to (read d) (sx_arg (read d) ext 0) (inout name))
+      (assign n (kicad_sym_find (read d) (read name))))
+    (if (eq32 n FRAGUA_NONE) (then (return 0)))
+    (return (kicad_apply_symbol (read d) n (inout p) li))))
+
+; ---- lib-import -------------------------------------------------------------
+
+(fn v_lib_import (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (if (notb (args_ok (read line) (read toks) "s?s" "key:s as:s" "lib-import kicad FILE.kicad_mod | DIR | FILE.kicad_sym [key=] [as=REF]" (inout out))) (then (return false)))
+    (var at U32 0)
+    (if (tok_is (read line) (pos_tok (read line) (read toks) 0) "kicad") (then (assign at 1)))
+    (let (w t) (pos_tok (read line) (read toks) at))
+    (if (eq32 (get t off) FRAGUA_NONE) (then (return (err_str (read line) (read toks) "it needs a file or a folder" (inout out)))))
+    (if (andb (eq32 at 0) (gt32 (pos_count (read line) (read toks)) 1)) (then (return (err_str (read line) (read toks) "only `kicad` can be imported" (inout out)))))
+    (let (1 path) (dbuf_new U8 128))
+    (defer (dbuf_free path))
+    (user_path (read line) t (inout path))
+    (if (path_has_ext (read path) ".kicad_sym") (then (return (import_symbols (inout p) (read line) (read toks) (read path) (inout out)))))
+    (return (import_footprints (inout p) (read line) (read toks) (read path) (inout out)))))
+
+(fn import_footprints (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (read path (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 files) (dbuf_new U8 256))
+    (let (1 one) (dbuf_new U8 128))
+    (let (1 base) (dbuf_new U8 64))
+    (let (1 src) (dbuf_new U8 8192))
+    (let (1 why) (dbuf_new U8 64))
+    (defer (dbuf_free files) (dbuf_free one) (dbuf_free base) (dbuf_free src) (dbuf_free why))
+    (let (w kind) (os_stat_kind path))
+    (if (eq32 kind 2)
+      (then (kicad_collect_mods (read path) true (inout files)))
+      (else
+        (if (notb (path_has_ext (read path) ".kicad_mod")) (then (return (err_str (read line) (read toks) "it takes a .kicad_mod, a .kicad_sym or a folder of footprints" (inout out)))))
+        (buf_push_buf (inout files) (read path))
+        (dbuf_push files '\n')))
+    (var total U32 0)
+    (for (i 0.. (dbuf_len files)) (if (eq8 (dbuf_get files i) '\n') (then (assign total (add32 total 1)))))
+    (if (eq32 total 0) (then (return (err_str (read line) (read toks) "there is no footprint there" (inout out)))))
+    (if (andb (gt32 total 1) (orb (kv_has (read line) (read toks) "key") (kv_has (read line) (read toks) "as")))
+      (then (return (err_str (read line) (read toks) "key= and as= are for a single footprint" (inout out)))))
+    (let (w ra) (kv_get (read line) (read toks) "as"))
+    (if (ne32 (get ra off) FRAGUA_NONE)
+      (then
+        (if (orb (ne32 (tok_sym (read p) (read line) ra) FRAGUA_NONE) (ne32 (tok_fp (read p) (read line) ra) FRAGUA_NONE)) (then (return (err_tok (read line) (read toks) "reference already in use" ra (inout out)))))))
+    (var good U32 0)
+    (var stuck Bool false)
+    (var li U32 FRAGUA_NONE)
+    (var from U32 0)
+    (for (i 0.. (dbuf_len files))
+      (if (ne8 (dbuf_get files i) '\n') (then (continue)))
+      (dbuf_clear one)
+      (buf_push_range (inout one) (read files) from i)
+      (assign from (add32 i 1))
+      (dbuf_clear why)
+      (if (notb (read_user_file (read one) (inout src)))
+        (then (buf_push_str (inout why) "cannot read the file"))
+        (else
+          (dbuf_clear base)
+          (buf_push_no_ext (inout base) (read one) ".kicad_mod")
+          (let (w cut) (last_slash (read base)))
+          (let (w ns) (proj_intern_span (inout p) (read base) (StrSpan cut (sub32 (dbuf_len base) cut))))
+          (let (w key) (kv_intern (inout p) (read line) (read toks) "key" ns))
+          (let (w k) (kicad_read_mod (inout p) (read src) key (inout why)))
+          (if (ne32 k FRAGUA_NONE)
+            (then
+              (assign li k)
+              (assign good (add32 good 1))
+              (if (notb (lib_save_disk (read p) k "kicad")) (then (assign stuck true)))))))
+      (if stuck (then (break))))
+    (if stuck (then (return (err_str (read line) (read toks) "the library on disk could not be written" (inout out)))))
+    (if (eq32 good 0) (then (return (err_reason (read line) (read toks) (read why) (inout out)))))
+    (ok_begin (read line) (read toks) (inout out))
+    (buf_push_str (inout out) "kicad ")
+    (buf_push_u32 (inout out) good)
+    (buf_push_str (inout out) " footprint(s)")
+    (if (lt32 good total)
+      (then
+        (buf_push_str (inout out) ", ")
+        (buf_push_u32 (inout out) (sub32 total good))
+        (buf_push_str (inout out) " skipped")))
+    (if (eq32 total 1)
+      (then
+        (buf_push_str (inout out) " key=")
+        (proj_span_push (read p) (get (dbuf_get (field p lib_fps) li) key) (inout out))
+        (say_lib_counts (read p) li (inout out))))
+    (if (ne32 (get ra off) FRAGUA_NONE) (then (pending_as (inout p) (read line) li ra (inout out))))
+    (dbuf_push out '\n')
+    (return true)))
+
+(fn last_slash (params (read b (DynBuf U8))) (ret U32)
+  (body
+    (var cut U32 0)
+    (for (i 0.. (dbuf_len b)) (if (eq8 (dbuf_get b i) '/') (then (assign cut (add32 i 1)))))
+    (return cut)))
+
+; Adds entry `li` to the schematic as `ra`, waiting for its place.
+(fn pending_as (params (inout p Project) (read line (DynBuf U8)) (w li U32) (w ra StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w ref) (tok_intern (inout p) (read line) ra))
+    (let (w _si) (sym_from_lib (inout p) li ref (get (dbuf_get (field p lib_fps) li) value)))
+    (buf_push_str (inout out) " as ")
+    (proj_span_push (read p) ref (inout out))))
+
+; Pin names of a symbol library for the footprints called like its symbols, or for `key=`.
+(fn import_symbols (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (read path (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (if (kv_has (read line) (read toks) "as") (then (return (err_str (read line) (read toks) "a symbol library has no footprint to place" (inout out)))))
+    (let (1 src) (dbuf_new U8 65536))
+    (defer (dbuf_free src))
+    (if (notb (read_user_file (read path) (inout src))) (then (return (err_str (read line) (read toks) "cannot read the file" (inout out)))))
+    (let (1 want) (dbuf_new U8 32))
+    (let (1 nm) (dbuf_new U8 32))
+    (defer (dbuf_free want) (dbuf_free nm))
+    (let (w kt) (kv_get (read line) (read toks) "key"))
+    (if (ne32 (get kt off) FRAGUA_NONE) (then (buf_push_span (inout want) (read line) kt)))
+    (let (1 d) (sx_parse (read src)))
+    (defer (sx_free d))
+    (let (w root) (kicad_sym_root (read d)))
+    (if (eq32 root FRAGUA_NONE) (then (return (err_str (read line) (read toks) "not a KiCad symbol library" (inout out)))))
+    (var symbols U32 0)
+    (var entries U32 0)
+    (var pins U32 0)
+    (var n U32 (sx_first (read d) root))
+    (while (ne32 n FRAGUA_NONE)
+      (if (sx_is (read d) n "symbol")
+        (then
+          (assign symbols (add32 symbols 1))
+          (dbuf_clear nm)
+          (if (gt32 (dbuf_len want) 0)
+            (then (buf_push_buf (inout nm) (read want)))
+            (else (sx_text_to (read d) (sx_arg (read d) n 0) (inout nm))))
+          (let (w li) (lib_ensure (inout p) (read nm)))
+          (if (ne32 li FRAGUA_NONE)
+            (then
+              (let (w k) (kicad_apply_symbol (read d) n (inout p) li))
+              (if (gt32 k 0)
+                (then
+                  (assign entries (add32 entries 1))
+                  (assign pins (add32 pins k))
+                  (let (w _ok) (lib_save_disk (read p) li "kicad")))))))
+        (else))
+      (assign n (sx_next (read d) n)))
+    (if (eq32 entries 0) (then (return (err_str (read line) (read toks) "no symbol there matches a footprint of the library; import the footprint first, or name it with key=" (inout out)))))
+    (ok_begin (read line) (read toks) (inout out))
+    (buf_push_str (inout out) "kicad ")
+    (buf_push_u32 (inout out) symbols)
+    (buf_push_str (inout out) " symbol(s), ")
+    (buf_push_u32 (inout out) pins)
+    (buf_push_str (inout out) " pads named in ")
+    (buf_push_u32 (inout out) entries)
+    (buf_push_str (inout out) " footprint(s)\n")
+    (return true)))
+
+; ---- lib-gen ----------------------------------------------------------------
+
+(fn kv_first (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w a Str) (w b Str) (w c Str)) (ret F64)
+  (body
+    (var v I64 (kv_mm (read line) (read toks) a 0))
+    (if (eqi64 v 0) (then (assign v (kv_mm (read line) (read toks) b 0))))
+    (if (eqi64 v 0) (then (assign v (kv_mm (read line) (read toks) c 0))))
+    (return (nm_to_mm v))))
+
+(fn kv_count (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str)) (ret U32)
+  (body
+    (let (w v) (kv_int (read line) (read toks) key 0))
+    (if (lti64 v 0) (then (return 0)))
+    (if (gti64 v 100000) (then (return 100000)))
+    (return (cast U32 v))))
+
+(fn v_lib_gen (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (if (notb (args_ok (read line) (read toks) "s" "family:s size:s pins:n pitch:n body:n body_len:n bodylen:n length:n ep:n ep_x:n ep_y:n rows:n cols:n columns:n spacing:n row:n row_spacing:n pad:n pad_size:n bump:n density:s kind:s value:s rot:n as:s" "lib-gen NAME family=chip|sot23|sot23-5|sot23-6|sot223|sot89|soic|tssop|ssop|msop|qfn|dfn|qfp|lqfp|wlp|dip|header [size=0603] [pins=] [pitch=] [body=] [body_len=] [ep=] [ep_y=] [rows=] [cols=] [spacing=] [pad=] [density=M|N|L] [kind=] [value=] [rot=] [as=REF]" (inout out))) (then (return false)))
+    (let (1 family) (dbuf_new U8 16))
+    (let (1 size) (dbuf_new U8 16))
+    (let (1 why) (dbuf_new U8 64))
+    (defer (dbuf_free family) (dbuf_free size) (dbuf_free why))
+    (let (w ft) (kv_get (read line) (read toks) "family"))
+    (if (eq32 (get ft off) FRAGUA_NONE) (then (return (err_str (read line) (read toks) "family= is needed, such as family=soic" (inout out)))))
+    (buf_push_span (inout family) (read line) ft)
+    (buf_to_lower_inplace (inout family))
+    (let (w zt) (kv_get (read line) (read toks) "size"))
+    (if (ne32 (get zt off) FRAGUA_NONE) (then (buf_push_span (inout size) (read line) zt)))
+    (var density U32 DENSITY_NOMINAL)
+    (let (w dt) (kv_get (read line) (read toks) "density"))
+    (if (ne32 (get dt off) FRAGUA_NONE)
+      (then
+        (assign density FRAGUA_NONE)
+        (if (tok_is (read line) dt "m|most|max|a") (then (assign density DENSITY_MOST)))
+        (if (tok_is (read line) dt "n|nominal|b") (then (assign density DENSITY_NOMINAL)))
+        (if (tok_is (read line) dt "l|least|min|c") (then (assign density DENSITY_LEAST)))
+        (if (eq32 density FRAGUA_NONE) (then (return (err_tok (read line) (read toks) "density is M, N or L, not" dt (inout out)))))))
+    (let (w rot) (kv_deg (read line) (read toks) 0))
+    (if (eqi32 rot DEG_BAD) (then (return (err_str (read line) (read toks) "rotation is in whole degrees" (inout out)))))
+    (let (w kt) (kv_get (read line) (read toks) "kind"))
+    (var kind U32 FRAGUA_NONE)
+    (if (ne32 (get kt off) FRAGUA_NONE)
+      (then
+        (assign kind (kind_from_tok (read line) kt))
+        (if (eq32 kind FRAGUA_NONE) (then (return (err_tok (read line) (read toks) "unknown kind" kt (inout out)))))))
+    (let (w ra) (kv_get (read line) (read toks) "as"))
+    (if (ne32 (get ra off) FRAGUA_NONE)
+      (then
+        (if (orb (ne32 (tok_sym (read p) (read line) ra) FRAGUA_NONE) (ne32 (tok_fp (read p) (read line) ra) FRAGUA_NONE)) (then (return (err_tok (read line) (read toks) "reference already in use" ra (inout out)))))))
+    (var cols U32 (kv_count (read line) (read toks) "cols"))
+    (if (eq32 cols 0) (then (assign cols (kv_count (read line) (read toks) "columns"))))
+    (let (w s)
+      (GenSpec (kv_count (read line) (read toks) "pins")
+        (kv_first (read line) (read toks) "pitch" "pitch" "pitch")
+        (kv_first (read line) (read toks) "body" "body" "body")
+        (kv_first (read line) (read toks) "body_len" "bodylen" "length")
+        (kv_first (read line) (read toks) "ep" "ep_x" "ep_x")
+        (kv_first (read line) (read toks) "ep_y" "ep_y" "ep_y")
+        (kv_count (read line) (read toks) "rows")
+        cols
+        (kv_first (read line) (read toks) "spacing" "row" "row_spacing")
+        (kv_first (read line) (read toks) "pad" "pad_size" "bump")
+        density))
+    (let (w nt) (pos_tok (read line) (read toks) 0))
+    (let (w key) (tok_intern (inout p) (read line) nt))
+    (let (w li) (libgen_make (inout p) key (read family) (read size) s (inout why)))
+    (if (eq32 li FRAGUA_NONE) (then (return (err_reason (read line) (read toks) (read why) (inout out)))))
+    (if (eq32 kind FRAGUA_NONE) (then (assign kind (gen_kind (read p) li (read line) nt (read family)))))
+    (let (w value) (kv_intern (inout p) (read line) (read toks) "value" (StrSpan 0 0)))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (dbuf_set (field p lib_fps) li (setf (setf (setf e kind kind) value value) rot_deg rot))
+    (if (notb (lib_save_disk (read p) li "ipc")) (then (return (err_str (read line) (read toks) "the library on disk could not be written" (inout out)))))
+    (ok_begin (read line) (read toks) (inout out))
+    (buf_push_span (inout out) (read line) nt)
+    (buf_push_str (inout out) " family=")
+    (buf_push_buf (inout out) (read family))
+    (say_lib_counts (read p) li (inout out))
+    (buf_push_str (inout out) " density=")
+    (dbuf_push out (str_get "MNL" density))
+    (if (ne32 (get ra off) FRAGUA_NONE) (then (pending_as (inout p) (read line) li ra (inout out))))
+    (dbuf_push out '\n')
+    (return true)))
+
+; A land pattern does not say what goes on it: two pads follow the first letter of the name.
+(fn gen_kind (params (read p Project) (w li U32) (read line (DynBuf U8)) (w nt StrSpan) (read family (DynBuf U8))) (ret U32)
+  (body
+    (if (orb (buf_eq_str (read family) "header") (buf_eq_str (read family) "pinheader")) (then (return SYM_CONNECTOR)))
+    (if (ne32 (lib_pad_count (read p) li) 2) (then (return SYM_IC)))
+    (let (w c) (ascii_lower (dbuf_get line (get nt off))))
+    (if (eq8 c 'r') (then (return SYM_RESISTOR)))
+    (if (eq8 c 'c') (then (return SYM_CAPACITOR)))
+    (if (eq8 c 'l') (then (return SYM_INDUCTOR)))
+    (return SYM_IC)))

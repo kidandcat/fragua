@@ -1,0 +1,660 @@
+; Fragua — parts from LCSC / JLCPCB, as EasyEDA publishes them: footprint, pin names, order
+; code, manufacturer and datasheet. Coordinates come in units of 0.254 mm with Y downwards.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "github.com/kidandcat/kernite/std/env.kn")
+
+(import "github.com/kidandcat/kernite/std/json.kn")
+
+(import "model.kn")
+
+(import "tok.kn")
+
+(import "partlib.kn")
+
+(import "partbuild.kn")
+
+(const EE_UNIT F64 0.254)
+
+; ---- Fields of a shape ------------------------------------------------------
+
+; Splits `b[sp]` at every `sep` into spans.
+(fn split_span (params (read b (DynBuf U8)) (w sp StrSpan) (w sep U8) (inout out (DynBuf StrSpan))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w end) (add32 (get sp off) (get sp len)))
+    (var from U32 (get sp off))
+    (for (i (get sp off) .. end)
+      (if (eq8 (dbuf_get b i) sep)
+        (then
+          (dbuf_push out (StrSpan from (sub32 i from)))
+          (assign from (add32 i 1)))))
+    (dbuf_push out (StrSpan from (sub32 end from)))))
+
+; Field `i`, or an empty span when the shape is shorter.
+(fn fld (params (read f (DynBuf StrSpan)) (w i U32)) (ret StrSpan)
+  (body
+    (if (ge32 i (dbuf_len f)) (then (return (StrSpan 0 0))))
+    (return (dbuf_get f i))))
+
+(fn fld_is (params (read b (DynBuf U8)) (read f (DynBuf StrSpan)) (w i U32) (w s Str)) (ret Bool)
+  (body
+    (let (w sp) (fld (read f) i))
+    (if (ne32 (get sp len) (str_len s)) (then (return false)))
+    (for (k 0.. (get sp len))
+      (if (ne8 (dbuf_get b (add32 (get sp off) k)) (str_get s k)) (then (return false))))
+    (return true)))
+
+(fn fld_num (params (read b (DynBuf U8)) (read f (DynBuf StrSpan)) (w i U32)) (ret F64)
+  (body (return (span_num (read b) (fld (read f) i)))))
+
+; ---- Coordinates ------------------------------------------------------------
+
+(fn is_num_char (params (w c U8)) (ret Bool)
+  (body
+    (if (andb (ge8 c '0') (le8 c '9')) (then (return true)))
+    (return (orb (eq8 c '.') (orb (eq8 c '-') (orb (eq8 c '+') (orb (eq8 c 'e') (eq8 c 'E'))))))))
+
+; Every number of a path between two command letters.
+(fn path_nums (params (read b (DynBuf U8)) (w from U32) (w to U32) (inout nums (DynBuf F64))) (ret Unit)
+  (body
+    (dbuf_clear nums)
+    (var i U32 from)
+    (while (lt32 i to)
+      (if (notb (is_num_char (dbuf_get b i))) (then (assign i (add32 i 1)) (continue)))
+      (let (w s) i)
+      (while (lt32 i to)
+        (if (notb (is_num_char (dbuf_get b i))) (then (break)))
+        (if (gt32 i s)
+          (then
+            ; A sign starts the next number unless it follows an exponent.
+            (let (w c) (dbuf_get b i))
+            (let (w q) (dbuf_get b (sub32 i 1)))
+            (if (andb (orb (eq8 c '-') (eq8 c '+')) (notb (orb (eq8 q 'e') (eq8 q 'E')))) (then (break)))))
+        (assign i (add32 i 1)))
+      (dbuf_push nums (span_num (read b) (StrSpan s (sub32 i s)))))))
+
+(fn is_path_cmd (params (w c U8)) (ret Bool)
+  (body (return (andb (ge8 c 'A') (andb (le8 c 'Z') (ne8 c 'E'))))))
+
+; Corners of an SVG path, with its arcs as chords.
+(fn path_points (params (read b (DynBuf U8)) (w sp StrSpan) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (let (1 nums) (dbuf_new F64 32))
+    (defer (dbuf_free nums))
+    (let (w end) (add32 (get sp off) (get sp len)))
+    (var i U32 (get sp off))
+    (var cur PtF (PtF 0.0 0.0))
+    (while (lt32 i end)
+      (let (w cmd) (dbuf_get b i))
+      (if (notb (is_path_cmd cmd)) (then (assign i (add32 i 1)) (continue)))
+      (var j U32 (add32 i 1))
+      (while (lt32 j end)
+        (if (is_path_cmd (dbuf_get b j)) (then (break)))
+        (assign j (add32 j 1)))
+      (path_nums (read b) (add32 i 1) j (inout nums))
+      (assign cur (path_step cmd (read nums) cur (inout pts)))
+      (assign i j))))
+
+(fn path_step (params (w cmd U8) (read nums (DynBuf F64)) (w from PtF) (inout pts (DynBuf PtF))) (ret PtF)
+  (body
+    (var cur PtF from)
+    (let (w n) (dbuf_len nums))
+    (var size U32 2)
+    (if (orb (eq8 cmd 'H') (eq8 cmd 'V')) (then (assign size 1)))
+    (if (eq8 cmd 'A') (then (assign size 7)))
+    (if (eq8 cmd 'C') (then (assign size 6)))
+    (if (eq8 cmd 'Q') (then (assign size 4)))
+    (var i U32 0)
+    (while (le32 (add32 i size) n)
+      (if (eq8 cmd 'H')
+        (then (assign cur (PtF (dbuf_get nums i) (get cur y))))
+        (else
+          (if (eq8 cmd 'V')
+            (then (assign cur (PtF (get cur x) (dbuf_get nums i))))
+            (else
+              (let (w to) (PtF (dbuf_get nums (add32 i (sub32 size 2))) (dbuf_get nums (add32 i (sub32 size 1)))))
+              (if (eq8 cmd 'A')
+                (then
+                  (let (w r) (maxf64 (f64_abs_v (dbuf_get nums i)) (f64_abs_v (dbuf_get nums (add32 i 1)))))
+                  (let (w big) (notb (eqf64 (dbuf_get nums (add32 i 3)) 0.0)))
+                  (let (w sweep) (notb (eqf64 (dbuf_get nums (add32 i 4)) 0.0)))
+                  (path_arc cur to r big sweep (inout pts))))
+              (assign cur to)))))
+      (dbuf_push pts cur)
+      (assign i (add32 i size)))
+    (return cur)))
+
+; Chords of a circular arc given SVG style, without its last point.
+(fn path_arc (params (w a PtF) (w b PtF) (w r F64) (w big Bool) (w sweep Bool) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (if (lef64 r 0.0) (then (return)))
+    (let (w dx) (divf64 (subf64 (get b x) (get a x)) 2.0))
+    (let (w dy) (divf64 (subf64 (get b y) (get a y)) 2.0))
+    (let (w d2) (addf64 (mulf64 dx dx) (mulf64 dy dy)))
+    (if (ltf64 d2 0.000000000001) (then (return)))
+    (let (w hh) (maxf64 0.0 (subf64 (mulf64 r r) d2)))
+    (var h F64 (sqrtf64 (divf64 hh d2)))
+    (if (andb (orb big sweep) (notb (andb big sweep))) (then (assign h (subf64 0.0 h))))
+    (let (w cx) (addf64 (divf64 (addf64 (get a x) (get b x)) 2.0) (mulf64 h dy)))
+    (let (w cy) (subf64 (divf64 (addf64 (get a y) (get b y)) 2.0) (mulf64 h dx)))
+    (let (w rr) (sqrtf64 (addf64 d2 hh)))
+    (let (w a0) (atan2f64 (subf64 (get a y) cy) (subf64 (get a x) cx)))
+    (var a1 F64 (atan2f64 (subf64 (get b y) cy) (subf64 (get b x) cx)))
+    (let (w tau) (mulf64 2.0 PI_F))
+    (if (andb sweep (ltf64 a1 a0)) (then (assign a1 (addf64 a1 tau))))
+    (if (andb (notb sweep) (gtf64 a1 a0)) (then (assign a1 (subf64 a1 tau))))
+    (pts_arc cx cy rr a0 a1 8 (inout pts))
+    (let (w _e) (dbuf_pop pts))))
+
+; `x y x y ...` as points.
+(fn coord_points (params (read b (DynBuf U8)) (w sp StrSpan) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (let (1 nums) (dbuf_new F64 32))
+    (path_nums (read b) (get sp off) (add32 (get sp off) (get sp len)) (inout nums))
+    (var i U32 0)
+    (while (lt32 (add32 i 1) (dbuf_len nums))
+      (dbuf_push pts (PtF (dbuf_get nums i) (dbuf_get nums (add32 i 1))))
+      (assign i (add32 i 2)))
+    (dbuf_free nums)))
+
+; From EasyEDA units to millimetres around the origin of the footprint, Y upwards.
+(fn ee_to_mm (params (w o PtF) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (for (i 0.. (dbuf_len pts))
+      (let (w q) (dbuf_get pts i))
+      (dbuf_set pts i (PtF (mulf64 (subf64 (get q x) (get o x)) EE_UNIT) (mulf64 (subf64 (get o y) (get q y)) EE_UNIT))))))
+
+; ---- Footprint --------------------------------------------------------------
+
+(const EE_BOTTOM U32 2)
+
+(const EE_BODY U32 99)
+
+(fn ee_layer (params (read b (DynBuf U8)) (read f (DynBuf StrSpan)) (w i U32)) (ret U32)
+  (body
+    (let (w v) (fld_num (read b) (read f) i))
+    (if (orb (ltf64 v 0.0) (gtf64 v 1000.0)) (then (return 0)))
+    (return (cast U32 v))))
+
+(fn ee_is_silk (params (w ly U32)) (ret Bool)
+  (body (return (orb (eq32 ly 3) (eq32 ly 101)))))
+
+; One shape of the footprint; returns what it adds to the box of the body.
+(fn ee_shape (params (read b (DynBuf U8)) (read f (DynBuf StrSpan)) (w o PtF) (inout p Project) (w li U32)) (ret BoxF)
+  (body
+    (var box BoxF (boxf_empty))
+    (if (fld_is (read b) (read f) 0 "PAD")
+      (then
+        (ee_pad (read b) (read f) o (inout p) li)
+        (return box)))
+    (let (1 pts) (dbuf_new PtF 32))
+    (defer (dbuf_free pts))
+    (if (fld_is (read b) (read f) 0 "HOLE")
+      (then
+        (dbuf_push pts (PtF (fld_num (read b) (read f) 1) (fld_num (read b) (read f) 2)))
+        (ee_to_mm o (inout pts))
+        (let (w c) (dbuf_get pts 0))
+        (let (w d) (mulf64 (mulf64 2.0 (fld_num (read b) (read f) 3)) EE_UNIT))
+        (let (w z) (StrSpan 0 0))
+        (if (gtf64 d 0.0) (then (pb_pad (inout p) li z z (get c x) (get c y) d d d LAYER_BOTH)))
+        (return box)))
+    (var ly U32 0)
+    (var wd F64 0.0)
+    (if (fld_is (read b) (read f) 0 "TRACK")
+      (then
+        (assign ly (ee_layer (read b) (read f) 2))
+        (assign wd (fld_num (read b) (read f) 1))
+        (coord_points (read b) (fld (read f) 4) (inout pts))))
+    (if (fld_is (read b) (read f) 0 "ARC")
+      (then
+        (assign ly (ee_layer (read b) (read f) 2))
+        (assign wd (fld_num (read b) (read f) 1))
+        (path_points (read b) (fld (read f) 4) (inout pts))))
+    (if (fld_is (read b) (read f) 0 "CIRCLE")
+      (then
+        (assign ly (ee_layer (read b) (read f) 5))
+        (assign wd (fld_num (read b) (read f) 4))
+        (pts_circle (fld_num (read b) (read f) 1) (fld_num (read b) (read f) 2) (fld_num (read b) (read f) 3) (inout pts))))
+    (if (fld_is (read b) (read f) 0 "RECT")
+      (then
+        (assign ly (ee_layer (read b) (read f) 5))
+        (assign wd (fld_num (read b) (read f) 8))
+        (let (w x) (fld_num (read b) (read f) 1))
+        (let (w y) (fld_num (read b) (read f) 2))
+        (let (w x2) (addf64 x (fld_num (read b) (read f) 3)))
+        (let (w y2) (addf64 y (fld_num (read b) (read f) 4)))
+        (dbuf_push pts (PtF x y))
+        (dbuf_push pts (PtF x2 y))
+        (dbuf_push pts (PtF x2 y2))
+        (dbuf_push pts (PtF x y2))
+        (dbuf_push pts (PtF x y))))
+    (if (fld_is (read b) (read f) 0 "SOLIDREGION")
+      (then
+        (assign ly (ee_layer (read b) (read f) 1))
+        (if (eq32 ly EE_BODY)
+          (then (path_points (read b) (fld (read f) 3) (inout pts)))
+          (else (return box)))))
+    (ee_to_mm o (inout pts))
+    (if (eq32 ly EE_BODY)
+      (then
+        (for (i 0.. (dbuf_len pts))
+          (let (w q) (dbuf_get pts i))
+          (assign box (boxf_add box (get q x) (get q y))))))
+    (if (ee_is_silk ly) (then (pb_polyline (inout p) li (read pts) (mulf64 wd EE_UNIT))))
+    (return box)))
+
+(fn ee_pad (params (read b (DynBuf U8)) (read f (DynBuf StrSpan)) (w o PtF) (inout p Project) (w li U32)) (ret Unit)
+  (body
+    (if (lt32 (dbuf_len f) 12) (then (return)))
+    (let (w num) (ee_pad_number (read b) (fld (read f) 8)))
+    (if (eq32 (get num len) 0) (then (return)))
+    (var x F64 (mulf64 (subf64 (fld_num (read b) (read f) 2) (get o x)) EE_UNIT))
+    (var y F64 (mulf64 (subf64 (get o y) (fld_num (read b) (read f) 3)) EE_UNIT))
+    (var ext PtF (turned_extent (mulf64 (fld_num (read b) (read f) 4) EE_UNIT) (mulf64 (fld_num (read b) (read f) 5) EE_UNIT) (fld_num (read b) (read f) 11)))
+    (if (fld_is (read b) (read f) 1 "POLYGON")
+      (then
+        (let (1 pts) (dbuf_new PtF 32))
+        (coord_points (read b) (fld (read f) 10) (inout pts))
+        (ee_to_mm o (inout pts))
+        (var box BoxF (boxf_empty))
+        (for (i 0.. (dbuf_len pts))
+          (let (w q) (dbuf_get pts i))
+          (assign box (boxf_add box (get q x) (get q y))))
+        (if (ge32 (dbuf_len pts) 3)
+          (then
+            (assign x (divf64 (addf64 (get box x0) (get box x1)) 2.0))
+            (assign y (divf64 (addf64 (get box y0) (get box y1)) 2.0))
+            (assign ext (PtF (subf64 (get box x1) (get box x0)) (subf64 (get box y1) (get box y0))))))
+        (dbuf_free pts)))
+    (if (orb (lef64 (get ext x) 0.0) (lef64 (get ext y) 0.0)) (then (return)))
+    (let (w dr) (minf64 (mulf64 (mulf64 2.0 (fld_num (read b) (read f) 9)) EE_UNIT) (minf64 (get ext x) (get ext y))))
+    (var layer U32 LAYER_FCU)
+    (if (eq32 (ee_layer (read b) (read f) 6) EE_BOTTOM) (then (assign layer LAYER_BOTTOM_SIDE)))
+    (let (w ns) (proj_intern_span (inout p) (read b) num))
+    (pb_pad (inout p) li ns (StrSpan 0 0) x y (get ext x) (get ext y) dr layer)))
+
+; `A1(GND)`-style labels keep the number between the last parentheses.
+(fn ee_pad_number (params (read b (DynBuf U8)) (w sp0 StrSpan)) (ret StrSpan)
+  (body
+    (let (w sp) (buf_trim_span (read b) sp0))
+    (let (w n) (get sp len))
+    (if (lt32 n 3) (then (return sp)))
+    (if (ne8 (dbuf_get b (add32 (get sp off) (sub32 n 1))) ')') (then (return sp)))
+    (var i U32 (sub32 n 2))
+    (while (gt32 i 0)
+      (if (eq8 (dbuf_get b (add32 (get sp off) i)) '(')
+        (then
+          (if (eq32 (add32 i 2) n) (then (return sp)))
+          (return (buf_trim_span (read b) (StrSpan (add32 (get sp off) (add32 i 1)) (sub32 (sub32 n i) 2))))))
+      (assign i (sub32 i 1)))
+    (return sp)))
+
+(fn proj_intern_span (params (inout p Project) (read b (DynBuf U8)) (w sp StrSpan)) (ret StrSpan)
+  (body
+    (if (eq32 (get sp len) 0) (then (return (StrSpan 0 0))))
+    (let (1 t) (dbuf_new U8 32))
+    (buf_push_span (inout t) (read b) sp)
+    (let (w s) (proj_intern_buf (inout p) (read t)))
+    (dbuf_free t)
+    (return s)))
+
+; ---- Symbol -----------------------------------------------------------------
+
+; A pin of the symbol: `P~...^^...^^...` where part 3 holds its name and part 4 its number.
+(fn ee_pin (params (read b (DynBuf U8)) (inout p Project) (w li U32)) (ret Unit)
+  (body
+    (if (notb (buf_starts_with_str (read b) "P~")) (then (return)))
+    (let (1 seg) (dbuf_new StrSpan 8))
+    (let (1 f) (dbuf_new StrSpan 16))
+    (defer (dbuf_free seg) (dbuf_free f))
+    (var from U32 0)
+    (var i U32 0)
+    (while (lt32 (add32 i 1) (dbuf_len b))
+      (if (andb (eq8 (dbuf_get b i) '^') (eq8 (dbuf_get b (add32 i 1)) '^'))
+        (then
+          (dbuf_push seg (StrSpan from (sub32 i from)))
+          (assign i (add32 i 2))
+          (assign from i))
+        (else (assign i (add32 i 1)))))
+    (dbuf_push seg (StrSpan from (sub32 (dbuf_len b) from)))
+    (split_span (read b) (dbuf_get seg 0) '~' (inout f))
+    (if (lt32 (dbuf_len f) 7) (then (return)))
+    (var role U32 ROLE_PASSIVE)
+    (if (fld_is (read b) (read f) 2 "1") (then (assign role ROLE_INPUT)))
+    (if (fld_is (read b) (read f) 2 "2") (then (assign role ROLE_OUTPUT)))
+    (if (fld_is (read b) (read f) 2 "3") (then (assign role ROLE_BIDIR)))
+    (if (fld_is (read b) (read f) 2 "4") (then (assign role ROLE_POWER_IN)))
+    (var num StrSpan (buf_trim_span (read b) (fld (read f) 3)))
+    (if (gt32 (dbuf_len seg) 4)
+      (then
+        (split_span (read b) (dbuf_get seg 4) '~' (inout f))
+        (let (w t) (buf_trim_span (read b) (fld (read f) 4)))
+        (if (gt32 (get t len) 0) (then (assign num t)))))
+    (var name StrSpan (StrSpan 0 0))
+    (if (gt32 (dbuf_len seg) 3)
+      (then
+        (split_span (read b) (dbuf_get seg 3) '~' (inout f))
+        (assign name (buf_trim_span (read b) (fld (read f) 4)))))
+    (if (eq32 (get name len) 1) (then (if (eq8 (dbuf_get b (get name off)) '~') (then (assign name (StrSpan 0 0))))))
+    (if (eq32 (get num len) 0) (then (return)))
+    (let (w ns) (proj_intern_span (inout p) (read b) num))
+    (let (w ms) (proj_intern_span (inout p) (read b) name))
+    (let (w _n) (pb_name_pin (inout p) li ns ms role))))
+
+; ---- The whole part ---------------------------------------------------------
+
+(fn js_trim_text (params (read doc JsonDoc) (w e U32) (w key Str) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear out)
+    (if (eq32 e FRAGUA_NONE) (then (return false)))
+    (let (w v) (jget_child (read doc) e key))
+    (if (eq32 v FRAGUA_NONE) (then (return false)))
+    (if (notb (json_is_str (read doc) v)) (then (return false)))
+    (let (w _ok) (json_str_push (read doc) v (inout out)))
+    (let (w t) (buf_trim_span (read out) (StrSpan 0 (dbuf_len out))))
+    (if (gt32 (get t off) 0)
+      (then (for (i 0.. (get t len)) (dbuf_set out i (dbuf_get out (add32 (get t off) i))))))
+    (dbuf_trunc out (get t len))
+    (return (gt32 (get t len) 0))))
+
+; First of two texts that is not empty, kept in the project.
+(fn js_intern2 (params (read doc JsonDoc) (w e1 U32) (w k1 Str) (w e2 U32) (w k2 Str) (inout p Project)) (ret StrSpan)
+  (body
+    (let (1 t) (dbuf_new U8 64))
+    (var got Bool (js_trim_text (read doc) e1 k1 (inout t)))
+    (if (notb got) (then (assign got (js_trim_text (read doc) e2 k2 (inout t)))))
+    (var s StrSpan (StrSpan 0 0))
+    (if got (then (assign s (proj_intern_buf (inout p) (read t)))))
+    (dbuf_free t)
+    (return s)))
+
+(fn push_json_field (params (w key Str) (read v (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (eq32 (dbuf_len v) 0) (then (return)))
+    (buf_push_str (inout out) ",\"")
+    (buf_push_str (inout out) key)
+    (buf_push_str (inout out) "\":")
+    (json_push_escaped_buf (read v) (inout out))))
+
+; Reads the answer of EasyEDA as library entry `key`. `prefix` receives the letter of its
+; reference and `extra` the fields that only the library on disk keeps. FRAGUA_NONE, with
+; the reason in `out`, when it describes no footprint.
+(fn easyeda_read (params (inout p Project) (read raw (DynBuf U8)) (w key StrSpan) (inout prefix (DynBuf U8)) (inout extra (DynBuf U8)) (inout out (DynBuf U8))) (ret U32)
+  (body
+    (match (json_parse_buf (read raw))
+      ((OkJson doc)
+        (let (w li) (easyeda_read_doc (read doc) (inout p) key (inout prefix) (inout extra) (inout out)))
+        (json_doc_free doc)
+        (return li))
+      ((ErrJson _ _)
+        (buf_push_str (inout out) "EasyEDA answered something that is not JSON")
+        (return FRAGUA_NONE)))))
+
+(fn easyeda_read_doc (params (read doc JsonDoc) (inout p Project) (w key StrSpan) (inout prefix (DynBuf U8)) (inout extra (DynBuf U8)) (inout out (DynBuf U8))) (ret U32)
+  (body
+    (let (w r) (jget_child (read doc) (json_doc_root (read doc)) "result"))
+    (var fine Bool (ne32 r FRAGUA_NONE))
+    (if fine (then (assign fine (json_is_obj (read doc) r))))
+    (if (notb fine)
+      (then
+        (buf_push_str (inout out) "EasyEDA does not know this part")
+        (return FRAGUA_NONE)))
+    (let (w pkg) (jget_child (read doc) r "packageDetail"))
+    (var pdata U32 FRAGUA_NONE)
+    (if (ne32 pkg FRAGUA_NONE) (then (if (json_is_obj (read doc) pkg) (then (assign pdata (jget_child (read doc) pkg "dataStr"))))))
+    (if (eq32 pdata FRAGUA_NONE)
+      (then
+        (buf_push_str (inout out) "EasyEDA has no footprint for this part")
+        (return FRAGUA_NONE)))
+    (let (w phead) (jget_child (read doc) pdata "head"))
+    (let (w sdata) (jget_child (read doc) r "dataStr"))
+    (var ppara U32 FRAGUA_NONE)
+    (var spara U32 FRAGUA_NONE)
+    (var o PtF (PtF 0.0 0.0))
+    (if (ne32 phead FRAGUA_NONE)
+      (then
+        (assign ppara (jget_child (read doc) phead "c_para"))
+        (assign o (PtF (jget_f64_def (read doc) phead "x" 0.0) (jget_f64_def (read doc) phead "y" 0.0)))))
+    (if (ne32 sdata FRAGUA_NONE)
+      (then
+        (let (w shead) (jget_child (read doc) sdata "head"))
+        (if (ne32 shead FRAGUA_NONE) (then (assign spara (jget_child (read doc) shead "c_para"))))))
+    (let (w li) (pb_begin (inout p) key))
+    (let (1 b) (dbuf_new U8 512))
+    (let (1 f) (dbuf_new StrSpan 16))
+    (defer (dbuf_free b) (dbuf_free f))
+    (var body BoxF (boxf_empty))
+    (var model StrSpan (StrSpan 0 0))
+    (let (w sh) (jget_child (read doc) pdata "shape"))
+    (for (i 0.. (jarr_len (read doc) sh))
+      (let (w v) (jarr_at (read doc) sh i))
+      (if (notb (json_is_str (read doc) v)) (then (continue)))
+      (dbuf_clear b)
+      (let (w _ok) (json_str_push (read doc) v (inout b)))
+      (if (buf_starts_with_str (read b) "SVGNODE~")
+        (then
+          (if (eq32 (get model len) 0) (then (assign model (ee_model (read b) o (inout p)))))
+          (continue)))
+      (split_span (read b) (StrSpan 0 (dbuf_len b)) '~' (inout f))
+      (assign body (boxf_add_box body (ee_shape (read b) (read f) o (inout p) li))))
+    (if (eq32 (lib_pad_count (read p) li) 0)
+      (then
+        (lib_remove_entry (inout p) li)
+        (buf_push_str (inout out) "the EasyEDA footprint has no pads")
+        (return FRAGUA_NONE)))
+    (assign body (boxf_add_box body (pb_pad_box (read p) li)))
+    (pb_body (inout p) li (boxf_add_box body (pb_silk_box (read p) li)))
+    (if (ne32 sdata FRAGUA_NONE)
+      (then
+        (let (w ss) (jget_child (read doc) sdata "shape"))
+        (for (i 0.. (jarr_len (read doc) ss))
+          (let (w v) (jarr_at (read doc) ss i))
+          (if (notb (json_is_str (read doc) v)) (then (continue)))
+          (dbuf_clear b)
+          (let (w _ok) (json_str_push (read doc) v (inout b)))
+          (ee_pin (read b) (inout p) li))))
+    (ee_identity (read doc) r pkg ppara spara (inout p) li model (inout prefix) (inout extra))
+    (return (pb_finish (inout p) li))))
+
+; Name, value, maker, order code and kind of the part.
+(fn ee_identity (params (read doc JsonDoc) (w r U32) (w pkg U32) (w ppara U32) (w spara U32) (inout p Project) (w li U32) (w model StrSpan) (inout prefix (DynBuf U8)) (inout extra (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 t) (dbuf_new U8 64))
+    (let (1 desc) (dbuf_new U8 128))
+    (let (1 hint) (dbuf_new U8 128))
+    (defer (dbuf_free t) (dbuf_free desc) (dbuf_free hint))
+    (if (js_trim_text (read doc) r "title" (inout t))
+      (then
+        (buf_push_buf (inout desc) (read t))
+        (buf_push_buf (inout hint) (read t))))
+    (if (js_trim_text (read doc) r "description" (inout t))
+      (then
+        (dbuf_push desc ' ')
+        (buf_push_buf (inout desc) (read t))))
+    (var has_pkg Bool (js_trim_text (read doc) pkg "title" (inout t)))
+    (if (notb has_pkg) (then (assign has_pkg (js_trim_text (read doc) ppara "package" (inout t)))))
+    (if has_pkg
+      (then
+        (dbuf_push desc ' ')
+        (buf_push_buf (inout desc) (read t))))
+    (let (w tags) (jget_child (read doc) r "tags"))
+    (for (i 0.. (jarr_len (read doc) tags))
+      (let (w v) (jarr_at (read doc) tags i))
+      (dbuf_push hint ' ')
+      (if (json_is_str (read doc) v) (then (let (w _ok) (json_str_push (read doc) v (inout hint))))))
+    (let (w ds) (proj_intern_buf (inout p) (read desc)))
+    (let (w kind) (pb_infer_kind (read p) li (read hint)))
+    (let (w value) (js_intern2 (read doc) spara "Value" r "title" (inout p)))
+    (let (w sz) (jget_child (read doc) r "szlcsc"))
+    (let (w lcsc) (js_intern2 (read doc) sz "number" spara "Supplier Part" (inout p)))
+    (let (w mpn) (js_intern2 (read doc) spara "Manufacturer Part" r "title" (inout p)))
+    (let (w mfr) (js_intern2 (read doc) spara "Manufacturer" FRAGUA_NONE "" (inout p)))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (let (w e1) (setf (setf (setf (setf e ref ds) kind kind) value value) lcsc lcsc))
+    (dbuf_set (field p lib_fps) li (setf (setf (setf e1 mpn mpn) mfr mfr) model model))
+    (dbuf_clear prefix)
+    (if (js_trim_text (read doc) spara "pre" (inout t)) (then (pb_prefix_clean (read t) (StrSpan 0 (dbuf_len t)) (inout prefix))))
+    (if (eq32 (dbuf_len prefix) 0) (then (pb_kind_prefix kind (inout prefix))))
+    (dbuf_clear extra)
+    (var has_link Bool (js_trim_text (read doc) ppara "link" (inout t)))
+    (if (notb has_link) (then (assign has_link (js_trim_text (read doc) sz "url" (inout t)))))
+    (if has_link (then (push_json_field "datasheet" (read t) (inout extra))))
+    (if (js_trim_text (read doc) spara "JLCPCB Part Class" (inout t)) (then (push_json_field "jlc_class" (read t) (inout extra))))))
+
+; The 3D model of a footprint, as `easyeda:UUID:rx,ry,rz:x,y,z`: degrees, and millimetres
+; from the origin of the footprint.
+(fn ee_model (params (read b (DynBuf U8)) (w o PtF) (inout p Project)) (ret StrSpan)
+  (body
+    (let (1 js) (dbuf_new U8 512))
+    (defer (dbuf_free js))
+    (buf_push_range (inout js) (read b) 8 (dbuf_len b))
+    (var s StrSpan (StrSpan 0 0))
+    (match (json_parse_buf (read js))
+      ((OkJson doc)
+        (let (w at) (jget_child (read doc) (json_doc_root (read doc)) "attrs"))
+        (if (ne32 at FRAGUA_NONE) (then (assign s (ee_model_attrs (read doc) at o (inout p)))))
+        (json_doc_free doc))
+      ((ErrJson _ _)))
+    (return s)))
+
+(fn all_alnum (params (read b (DynBuf U8))) (ret Bool)
+  (body
+    (for (i 0.. (dbuf_len b))
+      (let (w c) (ascii_lower (dbuf_get b i)))
+      (if (notb (orb (andb (ge8 c '0') (le8 c '9')) (andb (ge8 c 'a') (le8 c 'z')))) (then (return false))))
+    (return true)))
+
+(fn ee_model_attrs (params (read doc JsonDoc) (w at U32) (w o PtF) (inout p Project)) (ret StrSpan)
+  (body
+    (let (1 t) (dbuf_new U8 64))
+    (let (1 m) (dbuf_new U8 96))
+    (let (1 xy) (dbuf_new F64 4))
+    (defer (dbuf_free t) (dbuf_free m) (dbuf_free xy))
+    (var fine Bool (js_trim_text (read doc) at "c_etype" (inout t)))
+    (if fine (then (assign fine (buf_eq_str (read t) "outline3D"))))
+    (if fine (then (assign fine (js_trim_text (read doc) at "uuid" (inout t)))))
+    (if (notb fine) (then (return (StrSpan 0 0))))
+    ; The code ends in an address: only letters and digits may get there.
+    (if (notb (all_alnum (read t))) (then (return (StrSpan 0 0))))
+    (buf_push_str (inout m) "easyeda:")
+    (buf_push_buf (inout m) (read t))
+    (dbuf_push m ':')
+    (if (notb (js_trim_text (read doc) at "c_rotation" (inout t))) (then (buf_push_str (inout t) "0,0,0")))
+    (buf_push_buf (inout m) (read t))
+    (dbuf_push m ':')
+    (let (w _o) (js_trim_text (read doc) at "c_origin" (inout t)))
+    (path_nums (read t) 0 (dbuf_len t) (inout xy))
+    (if (lt32 (dbuf_len xy) 2)
+      (then
+        (dbuf_clear xy)
+        (dbuf_push xy (get o x))
+        (dbuf_push xy (get o y))))
+    (buf_push_nm_mm (inout m) (mm_to_nm (mulf64 (subf64 (dbuf_get xy 0) (get o x)) EE_UNIT)) 4)
+    (dbuf_push m ',')
+    (buf_push_nm_mm (inout m) (mm_to_nm (mulf64 (subf64 (get o y) (dbuf_get xy 1)) EE_UNIT)) 4)
+    (dbuf_push m ',')
+    (let (w _z) (js_trim_text (read doc) at "z" (inout t)))
+    (buf_push_nm_mm (inout m) (mm_to_nm (mulf64 (span_num (read t) (StrSpan 0 (dbuf_len t))) EE_UNIT)) 4)
+    (return (proj_intern_buf (inout p) (read m)))))
+
+; ---- Fetching ---------------------------------------------------------------
+
+; `C2040`, `c2040` or `LCSC:C2040` as `C2040`; false for anything else.
+(fn lcsc_id (params (read b (DynBuf U8)) (w sp StrSpan) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear out)
+    (var from U32 (get sp off))
+    (var n U32 (get sp len))
+    (if (gt32 n 5)
+      (then
+        (let (1 h) (dbuf_new U8 8))
+        (buf_push_span (inout h) (read b) (StrSpan from 5))
+        (buf_to_lower_inplace (inout h))
+        (if (buf_eq_str (read h) "lcsc:")
+          (then
+            (assign from (add32 from 5))
+            (assign n (sub32 n 5))))
+        (dbuf_free h)))
+    (if (orb (lt32 n 2) (gt32 n 16)) (then (return false)))
+    (if (ne8 (ascii_lower (dbuf_get b from)) 'c') (then (return false)))
+    (dbuf_push out 'C')
+    (for (i 1..n)
+      (let (w c) (dbuf_get b (add32 from i)))
+      (if (orb (lt8 c '0') (gt8 c '9')) (then (return false)))
+      (dbuf_push out c))
+    (return true)))
+
+(fn arg_add (params (inout argv (DynBuf U8)) (w s Str)) (ret Unit)
+  (body
+    (buf_push_str (inout argv) s)
+    (dbuf_push argv 0)))
+
+; Downloads `url` into `out` with the curl of the system; the reason goes to `why`.
+(fn web_get (params (read url (DynBuf U8)) (w accept Str) (inout out (DynBuf U8)) (inout why (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 argv) (dbuf_new U8 512))
+    (let (1 cwd) (dbuf_new U8 1))
+    (let (1 err) (dbuf_new U8 256))
+    (defer (dbuf_free argv) (dbuf_free cwd) (dbuf_free err))
+    (arg_add (inout argv) "curl")
+    (arg_add (inout argv) "-sSfL")
+    (arg_add (inout argv) "--compressed")
+    (arg_add (inout argv) "--proto")
+    (arg_add (inout argv) "=https")
+    (arg_add (inout argv) "--max-time")
+    (arg_add (inout argv) "45")
+    (arg_add (inout argv) "--max-filesize")
+    (arg_add (inout argv) "33554432")
+    (arg_add (inout argv) "-A")
+    (arg_add (inout argv) "Mozilla/5.0 (compatible; fragua)")
+    (arg_add (inout argv) "-H")
+    (arg_add (inout argv) accept)
+    (arg_add (inout argv) "-e")
+    (arg_add (inout argv) "https://easyeda.com/")
+    (arg_add (inout argv) "--")
+    (buf_push_buf (inout argv) (read url))
+    (dbuf_push argv 0)
+    (dbuf_clear out)
+    (let (w rc) (os_exec argv cwd out err))
+    (if (eq32 rc 0) (then (return true)))
+    (let (w t) (buf_trim_span (read err) (StrSpan 0 (dbuf_len err))))
+    (if (eq32 (get t len) 0)
+      (then (buf_push_str (inout why) "curl could not run"))
+      (else (buf_push_span (inout why) (read err) t)))
+    (return false)))
+
+; $FRAGUA_EASYEDA_DIR/C1234.json, an answer saved earlier; false if there is none.
+(fn easyeda_saved_path (params (read id (DynBuf U8)) (inout path (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 dir) (env_get_or "FRAGUA_EASYEDA_DIR" ""))
+    (defer (dbuf_free dir))
+    (if (eq32 (dbuf_len dir) 0) (then (return false)))
+    (buf_push_buf (inout path) (read dir))
+    (dbuf_push path '/')
+    (buf_push_buf (inout path) (read id))
+    (buf_push_str (inout path) ".json")
+    (return (fs_exists_buf (read path)))))
+
+(fn easyeda_fetch (params (read id (DynBuf U8)) (inout out (DynBuf U8)) (inout why (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 url) (dbuf_new U8 128))
+    (if (easyeda_saved_path (read id) (inout url))
+      (then
+        (let (w got) (fs_read_file_into (read url) (inout out)))
+        (dbuf_free url)
+        (return got)))
+    (dbuf_clear url)
+    (if (env_get_bool "FRAGUA_OFFLINE" false)
+      (then
+        (dbuf_free url)
+        (buf_push_buf (inout why) (read id))
+        (buf_push_str (inout why) " is not in the library and FRAGUA_OFFLINE is set; fetch it once with the network on")
+        (return false)))
+    (buf_push_str (inout url) "https://easyeda.com/api/products/")
+    (buf_push_buf (inout url) (read id))
+    (buf_push_str (inout url) "/components?version=6.4.19.5")
+    (let (w ok) (web_get (read url) "Accept: application/json" (inout out) (inout why)))
+    (dbuf_free url)
+    (return ok)))

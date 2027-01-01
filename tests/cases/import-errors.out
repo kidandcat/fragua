@@ -1,0 +1,12 @@
+error part: C99 is not in the library and FRAGUA_OFFLINE is set; fetch it once with the network on
+  at line 1: part C99
+error part: no KiCad library has the footprint Nada (FRAGUA_KICAD_LIBS adds folders)
+  at line 1: part kicad:Nope:Nada
+error lib-import: it takes a .kicad_mod, a .kicad_sym or a folder of footprints
+  at line 1: lib-import kicad /etc/hosts
+error lib-gen: the families are chip, sot23, sot23-5, sot23-6, sot223, sot89, soic, tssop, ssop, msop, qfn, dfn, qfp, lqfp, wlp, dip and header
+  at line 1: lib-gen X family=foo
+error lib-gen: with these dimensions the lands would touch
+  at line 1: lib-gen Q family=qfn pins=48 pitch=0.5 body=3
+error part: side is top or bottom
+  at line 1: part C1525 as=C1 side=up

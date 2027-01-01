@@ -1130,7 +1130,12 @@
       (let (w mx) (divi64 (addi64 (get ta x1_nm) (get ta x2_nm)) 2))
       (let (w my) (divi64 (addi64 (get ta y1_nm) (get ta y2_nm)) 2))
 
-      (if (lti64 (get ta width_nm) min_tw)
+      ; An area with its own track width sets the minimum for what lies inside it.
+      (let (w wl) (proj_resolve_layer (read p) (get ta layer)))
+      (let (w w1) (proj_rule_at (read p) min_tw (get ta x1_nm) (get ta y1_nm) wl RULE_WIDTH))
+      (let (w w2) (proj_rule_at (read p) min_tw (get ta x2_nm) (get ta y2_nm) wl RULE_WIDTH))
+      (let (w w3) (proj_rule_at (read p) min_tw mx my wl RULE_WIDTH))
+      (if (lti64 (get ta width_nm) (i64_max w1 (i64_max w2 w3)))
         (then
           (dbuf_clear msg)
           (buf_push_str (inout msg) "Trace narrower than min width on ")

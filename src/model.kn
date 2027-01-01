@@ -943,6 +943,12 @@
     (let (w hh) (divi64 bh 2))
     (return (RectNm (subi64 cx hw) (subi64 cy hh) (addi64 cx hw) (addi64 cy hh)))))
 
+;; A locating hole that came with a footprint: drilled, no copper, no number.
+(fn pad_is_npth (params (w pad Pad)) (ret Bool)
+  (body
+    (if (orb (lei64 (get pad drill_nm) 0) (ne32 (get (get pad num) len) 0)) (then (return false)))
+    (return (andb (lei64 (get pad w_nm) (get pad drill_nm)) (lei64 (get pad h_nm) (get pad drill_nm))))))
+
 (fn pad_occupies_layer (params (read p Project) (w pad Pad) (w layer U32)) (ret Bool)
   (body
     (if (gti64 (get pad drill_nm) 0) (then (return true)))
@@ -1530,19 +1536,40 @@
 (fn json_push_escaped_span (params (read p Project) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
   (body
     (dbuf_push out '"')
-    (let (w n) (get sp len))
-    (for (i 0..n)
-      (let (w ch) (dbuf_get (field p pool) (add32 (get sp off) i)))
-      (if (eq8 ch '"')
-        (then (buf_push_str (inout out) "\\\""))
-        (else
-          (if (eq8 ch '\\')
-            (then (buf_push_str (inout out) "\\\\"))
-            (else
-              (if (eq8 ch '\n')
-                (then (buf_push_str (inout out) "\\n"))
-                (else (dbuf_push out ch))))))))
+    (for (i 0.. (get sp len)) (json_push_char (dbuf_get (field p pool) (add32 (get sp off) i)) (inout out)))
     (dbuf_push out '"')))
+
+(fn json_push_escaped_buf (params (read b (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_push out '"')
+    (for (i 0.. (dbuf_len b)) (json_push_char (dbuf_get b i) (inout out)))
+    (dbuf_push out '"')))
+
+(fn hex_digit (params (w v U32)) (ret U8)
+  (body
+    (if (lt32 v 10) (then (return (cast U8 (add32 48 v)))))
+    (return (cast U8 (add32 87 v)))))
+
+; One byte of a JSON string, escaped when JSON asks for it.
+(fn json_push_char (params (w ch U8) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (orb (eq8 ch '"') (eq8 ch '\\'))
+      (then
+        (dbuf_push out '\\')
+        (dbuf_push out ch)
+        (return)))
+    (if (eq8 ch '\n')
+      (then
+        (buf_push_str (inout out) "\\n")
+        (return)))
+    (if (lt8 ch 32)
+      (then
+        (buf_push_str (inout out) "\\u00")
+        (let (w v) (cast U32 ch))
+        (dbuf_push out (hex_digit (div32 v 16)))
+        (dbuf_push out (hex_digit (mod32 v 16)))
+        (return)))
+    (dbuf_push out ch)))
 
 (fn jw_key (params (inout out (DynBuf U8)) (w key Str)) (ret Unit)
   (body

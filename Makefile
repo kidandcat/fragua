@@ -11,7 +11,7 @@ TEST_BIN := $(BUILD_DIR)/fragua_test
 
 SRC_KN := $(wildcard src/*.kn)
 
-.PHONY: all cli test check fmt clean
+.PHONY: all cli test cases check fmt clean
 
 all: cli
 
@@ -26,8 +26,13 @@ $(CLI_C): $(SRC_KN) kern.mod | $(BUILD_DIR)
 $(CLI_BIN): $(CLI_C)
 	$(CC) $(CFLAGS) $(CLI_C) -lm -o $(CLI_BIN)
 
-test: $(TEST_BIN)
+test: $(TEST_BIN) $(CLI_BIN)
 	$(TEST_BIN)
+	tests/run_cases.sh $(CLI_BIN)
+
+# Rewrites the expected output of the command tests: read the diff before committing it.
+cases: $(CLI_BIN)
+	tests/run_cases.sh $(CLI_BIN) --update
 
 $(TEST_C): tests/fragua_test.kn $(SRC_KN) kern.mod | $(BUILD_DIR)
 	$(KERN) test tests/fragua_test.kn -o $(TEST_C)

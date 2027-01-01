@@ -1,0 +1,30 @@
+ok outline: 30.00 x 20.00 mm
+ok lib: MY_IC (3 pads)
+ok sym: U1 (3 pins)
+ok palette: U1 from MY_IC
+ok place: U1 at 10,10 rot=90
+ok part: U2 MY_IC
+ok net: N (2 pins)
+ok trace: T0 on F.Cu (N)
+ok trace: T1 on F.Cu (N)
+ok teardrop: on
+ok silk-text: "{REF} {REV}"
+ok silk-text: "abajo"
+ok fiducial: FID1 at 27,3 rot=0
+ok list-lib: 1 entries
+  MY_IC  src=manual pads=3 pins=3
+ok status: project=script-board layers=2L outline=30.0x20.0mm parts=3 nets=1/1 traces=12 vias=0 stitch=0 pours=0 drc_err=0 drc_warn=0
+ok save: b.fragua
+ok move: U1 at 11,10 rot=90
+ok unplace: 1 part(s) off the board, still in the schematic
+ok delete: deleted 1 part(s)
+ok status: project=b layers=2L outline=30.0x20.0mm parts=2 nets=1/1 traces=2 vias=0 stitch=0 pours=0 drc_err=0 drc_warn=0
+error: unknown verb frobnicate (see help)
+  at line 28: frobnicate 1
+327N/C            U1    -1     A01X+003543Y+003150X0394Y0197R090S0
+327N/C            U1    -2     A01X+004331Y+003150X0394Y0197R090S0
+317N              U1    -3    D0315PA00X+003937Y+004724X0630Y0630R090S0
+327N/C            U2    -1     A02X+009449Y+004331X0394Y0197R000S0
+327N/C            U2    -2     A02X+009449Y+003543X0394Y0197R000S0
+317N              U2    -3    D0315PA00X+007874Y+003937X0630Y0630R000S0
+327N/C            FID1  -1     A01X+010630Y+001181X0394Y0394R000S0

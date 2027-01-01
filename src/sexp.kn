@@ -1,0 +1,202 @@
+; Fragua — reader for the S-expressions KiCad writes. A document is a flat list of nodes;
+; node 0 is a list that holds everything at the top level.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "github.com/kidandcat/kernite/std/float.kn")
+
+(import "model.kn")
+
+(struct SxNode
+  (is_list Bool)
+  (text StrSpan)
+  (first U32)
+  (next U32))
+
+(struct SxDoc linear
+  (nodes (DynBuf SxNode))
+  (text (DynBuf U8))
+  (ok Bool))
+
+(fn sx_free (params (1 d SxDoc)) (ret Unit)
+  (body
+    (unpack d (:nodes nodes :text text))
+    (dbuf_free nodes)
+    (dbuf_free text)))
+
+(struct SxOpen
+  (node U32)
+  (last U32))
+
+(struct SxAt
+  (i U32)
+  (sp StrSpan))
+
+(fn sx_space (params (w c U8)) (ret Bool)
+  (body (return (orb (eq8 c ' ') (orb (eq8 c '\n') (orb (eq8 c '\t') (eq8 c '\r')))))))
+
+; Appends a node and hangs it from the innermost open list.
+(fn sx_add (params (inout d SxDoc) (inout open (DynBuf SxOpen)) (w n SxNode)) (ret U32)
+  (body
+    (let (w id) (dbuf_len (field d nodes)))
+    (dbuf_push (field d nodes) n)
+    (let (w ti) (sub32 (dbuf_len open) 1))
+    (let (w t) (dbuf_get open ti))
+    (if (eq32 (get t last) FRAGUA_NONE)
+      (then (dbuf_set (field d nodes) (get t node) (setf (dbuf_get (field d nodes) (get t node)) first id)))
+      (else (dbuf_set (field d nodes) (get t last) (setf (dbuf_get (field d nodes) (get t last)) next id))))
+    (dbuf_set open ti (setf t last id))
+    (return id)))
+
+; A quoted atom that starts at `i0`; returns the position after it.
+(fn sx_quoted (params (read src (DynBuf U8)) (w i0 U32) (inout text (DynBuf U8))) (ret SxAt)
+  (body
+    (let (w n) (dbuf_len src))
+    (let (w off) (dbuf_len text))
+    (var i U32 (add32 i0 1))
+    (while (lt32 i n)
+      (let (w c) (dbuf_get src i))
+      (if (eq8 c '"') (then (assign i (add32 i 1)) (break)))
+      (if (andb (eq8 c '\\') (lt32 (add32 i 1) n))
+        (then
+          (let (w e) (dbuf_get src (add32 i 1)))
+          (var o U8 e)
+          (if (eq8 e 'n') (then (assign o '\n')))
+          (if (eq8 e 't') (then (assign o '\t')))
+          (dbuf_push text o)
+          (assign i (add32 i 2))
+          (continue)))
+      (dbuf_push text c)
+      (assign i (add32 i 1)))
+    (return (SxAt i (StrSpan off (sub32 (dbuf_len text) off))))))
+
+(fn sx_bare (params (read src (DynBuf U8)) (w i0 U32) (inout text (DynBuf U8))) (ret SxAt)
+  (body
+    (let (w n) (dbuf_len src))
+    (let (w off) (dbuf_len text))
+    (var i U32 i0)
+    (while (lt32 i n)
+      (let (w c) (dbuf_get src i))
+      (if (orb (sx_space c) (orb (eq8 c '(') (eq8 c ')'))) (then (break)))
+      (dbuf_push text c)
+      (assign i (add32 i 1)))
+    (return (SxAt i (StrSpan off (sub32 (dbuf_len text) off))))))
+
+; Reads `src`; `ok` is false when its parentheses do not match.
+(fn sx_parse (params (read src (DynBuf U8))) (ret SxDoc)
+  (body
+    (let (w n) (dbuf_len src))
+    (let (w none) (StrSpan 0 0))
+    (let (1 nodes) (dbuf_new SxNode 256))
+    (let (1 text) (dbuf_new U8 1024))
+    (let (1 d) (SxDoc nodes text true))
+    (let (1 open) (dbuf_new SxOpen 32))
+    (dbuf_push (field d nodes) (SxNode true none FRAGUA_NONE FRAGUA_NONE))
+    (dbuf_push open (SxOpen 0 FRAGUA_NONE))
+    (var i U32 0)
+    (while (lt32 i n)
+      (let (w c) (dbuf_get src i))
+      (if (sx_space c) (then (assign i (add32 i 1)) (continue)))
+      (if (eq8 c '(')
+        (then
+          (let (w id) (sx_add (inout d) (inout open) (SxNode true none FRAGUA_NONE FRAGUA_NONE)))
+          (dbuf_push open (SxOpen id FRAGUA_NONE))
+          (assign i (add32 i 1))
+          (continue)))
+      (if (eq8 c ')')
+        (then
+          (if (eq32 (dbuf_len open) 1) (then (set! d ok false) (break)))
+          (let (w _o) (dbuf_pop open))
+          (assign i (add32 i 1))
+          (continue)))
+      (var at SxAt (SxAt i none))
+      (if (eq8 c '"')
+        (then (assign at (sx_quoted (read src) i (inout (field d text)))))
+        (else (assign at (sx_bare (read src) i (inout (field d text))))))
+      (let (w _a) (sx_add (inout d) (inout open) (SxNode false (get at sp) FRAGUA_NONE FRAGUA_NONE)))
+      (assign i (get at i)))
+    (if (ne32 (dbuf_len open) 1) (then (set! d ok false)))
+    (dbuf_free open)
+    (return d)))
+
+; ---- Reading ----------------------------------------------------------------
+
+(fn sx_span_is (params (read d SxDoc) (w sp StrSpan) (w s Str)) (ret Bool)
+  (body
+    (if (eq32 (get sp off) FRAGUA_NONE) (then (return false)))
+    (if (ne32 (get sp len) (str_len s)) (then (return false)))
+    (for (i 0.. (get sp len))
+      (if (ne8 (dbuf_get (field d text) (add32 (get sp off) i)) (str_get s i)) (then (return false))))
+    (return true)))
+
+; True when node `n` is the list `(name ...)`.
+(fn sx_is (params (read d SxDoc) (w n U32) (w name Str)) (ret Bool)
+  (body
+    (if (eq32 n FRAGUA_NONE) (then (return false)))
+    (let (w q) (dbuf_get (field d nodes) n))
+    (if (orb (notb (get q is_list)) (eq32 (get q first) FRAGUA_NONE)) (then (return false)))
+    (let (w h) (dbuf_get (field d nodes) (get q first)))
+    (if (get h is_list) (then (return false)))
+    (return (sx_span_is (read d) (get h text) name))))
+
+(fn sx_first (params (read d SxDoc) (w n U32)) (ret U32)
+  (body
+    (if (eq32 n FRAGUA_NONE) (then (return FRAGUA_NONE)))
+    (return (get (dbuf_get (field d nodes) n) first))))
+
+(fn sx_next (params (read d SxDoc) (w n U32)) (ret U32)
+  (body (return (get (dbuf_get (field d nodes) n) next))))
+
+; First child list of `n` with this name, or FRAGUA_NONE.
+(fn sx_child (params (read d SxDoc) (w n U32) (w name Str)) (ret U32)
+  (body
+    (var c U32 (sx_first (read d) n))
+    (while (ne32 c FRAGUA_NONE)
+      (if (sx_is (read d) c name) (then (return c)))
+      (assign c (sx_next (read d) c)))
+    (return FRAGUA_NONE)))
+
+; The `i`-th atom after the name of list `n`; its offset is FRAGUA_NONE when missing.
+(fn sx_arg (params (read d SxDoc) (w n U32) (w i U32)) (ret StrSpan)
+  (body
+    (var c U32 (sx_first (read d) n))
+    (if (eq32 c FRAGUA_NONE) (then (return (StrSpan FRAGUA_NONE 0))))
+    (assign c (sx_next (read d) c))
+    (var k U32 0)
+    (while (ne32 c FRAGUA_NONE)
+      (let (w q) (dbuf_get (field d nodes) c))
+      (if (notb (get q is_list))
+        (then
+          (if (eq32 k i) (then (return (get q text))))
+          (assign k (add32 k 1))))
+      (assign c (get q next)))
+    (return (StrSpan FRAGUA_NONE 0))))
+
+; Appends the text of a span of the document.
+(fn sx_text_to (params (read d SxDoc) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body (for (i 0.. (get sp len)) (dbuf_push out (dbuf_get (field d text) (add32 (get sp off) i))))))
+
+(fn sx_has_arg (params (read d SxDoc) (w n U32) (w i U32)) (ret Bool)
+  (body (return (ne32 (get (sx_arg (read d) n i) off) FRAGUA_NONE))))
+
+(fn sx_arg_is (params (read d SxDoc) (w n U32) (w i U32) (w s Str)) (ret Bool)
+  (body (return (sx_span_is (read d) (sx_arg (read d) n i) s))))
+
+; The `i`-th atom as a number, 0 when it is missing or is not one.
+(fn sx_num (params (read d SxDoc) (w n U32) (w i U32)) (ret F64)
+  (body
+    (let (w a) (sx_arg (read d) n i))
+    (if (eq32 (get a off) FRAGUA_NONE) (then (return 0.0)))
+    (match (span_parse_f64 (read (field d text)) a)
+      ((Ok v) (return v))
+      ((Err _) (return 0.0)))))
+
+; Copies an atom into the text pool of a project.
+(fn sx_intern (params (read d SxDoc) (w sp StrSpan) (inout p Project)) (ret StrSpan)
+  (body
+    (if (orb (eq32 (get sp off) FRAGUA_NONE) (eq32 (get sp len) 0)) (then (return (StrSpan 0 0))))
+    (let (1 b) (dbuf_new U8 32))
+    (for (i 0.. (get sp len)) (dbuf_push b (dbuf_get (field d text) (add32 (get sp off) i))))
+    (let (w s) (proj_intern_buf (inout p) (read b)))
+    (dbuf_free b)
+    (return s)))

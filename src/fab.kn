@@ -415,7 +415,7 @@
 
     (for (i 0..npads)
       (let (w pd) (dbuf_get (field p pads) i))
-      (if (pad_occupies_layer (read p) pd layer)
+      (if (andb (pad_occupies_layer (read p) pd layer) (notb (pad_is_npth pd)))
         (then
           (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
           (let (w r) (pad_world_rect fp pd))
@@ -671,20 +671,18 @@
         (let (w nvi) (dbuf_len (field p vias)))
         (for (i 0..nvi)
           (let (w v) (dbuf_get (field p vias) i))
-          (dbuf_push pts (DrillPt (get v drill_nm) (get v x_nm) (get v y_nm))))
-        (let (w npads) (dbuf_len (field p pads)))
-        (for (i 0..npads)
-          (let (w pd) (dbuf_get (field p pads) i))
-          (if (gti64 (get pd drill_nm) 0)
-            (then
-              (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
-              (let (w c) (pad_world_center fp pd))
-              (dbuf_push pts (DrillPt (get pd drill_nm) (get c x) (get c y)))))))
+          (dbuf_push pts (DrillPt (get v drill_nm) (get v x_nm) (get v y_nm)))))
       (else
         (let (w nho) (dbuf_len (field p holes)))
         (for (i 0..nho)
           (let (w h) (dbuf_get (field p holes) i))
           (dbuf_push pts (DrillPt (get h diam_nm) (get h x_nm) (get h y_nm))))))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (andb (gti64 (get pd drill_nm) 0) (orb (andb plated (notb (pad_is_npth pd))) (andb (notb plated) (pad_is_npth pd))))
+        (then
+          (let (w c) (pad_world_center (dbuf_get (field p footprints) (get pd fp_idx)) pd))
+          (dbuf_push pts (DrillPt (get pd drill_nm) (get c x) (get c y))))))
 
     (let (w npts) (dbuf_len pts))
     (for (i 0..npts)
@@ -987,6 +985,7 @@
     (buf_push_str (inout out) "\nP  VER   IPC-D-356A\nP  CODE 00\nP  UNITS CUST 0\nP  arrayDim N\n")
     (for (i 0.. (dbuf_len (field p pads)))
       (let (w pd) (dbuf_get (field p pads) i))
+      (if (pad_is_npth pd) (then (continue)))
       (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
       (let (w hole) (gti64 (get pd drill_nm) 0))
       (if hole (then (buf_push_str (inout out) "317")) (else (buf_push_str (inout out) "327")))

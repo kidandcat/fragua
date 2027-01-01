@@ -1,0 +1,26 @@
+ok outline-poly: 6 pts  40x30 mm
+ok cutout: slot (4 pts)
+ok hole: H d=3
+ok part: R1 custom
+ok pad
+ok pad
+ok part: R2 custom
+ok pad
+ok pad
+ok net: GND (2 pins)
+ok trace: T0 on F.Cu (GND)
+ok pour: GND on F.Cu
+ok drc: drc: 4 errors, 0 warnings | erc: 0 errors, 2 warnings
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin R1.2
+  WARN  erc_unconnected_pin @0.00,0.00: Unconnected pin R2.2
+  ERROR edge_clearance net=GND @29.20,19.90: Pad too close to board edge: R1.1
+  ERROR edge_clearance @30.80,19.90: Pad too close to board edge: R1.2
+  ERROR edge_clearance net=GND @10.00,10.00: Trace violates edge clearance on GND
+  ERROR unconnected_pad net=GND @29.20,10.00: Unrouted / split net GND at R2.1
+ok pack: b.zip (4581 bytes, 17 fab files)
+ok save: b.fragua
+error outline-poly: vertices cannot be negative: the board starts at 0,0
+  at line 18: outline-poly -5 0 10 0 10 10
+10
+24
+b.png

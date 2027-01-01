@@ -15,6 +15,8 @@
 
 (import "parts_verbs.kn")
 
+(import "import_verbs.kn")
+
 (import "help.kn")
 
 (import "tear.kn")
@@ -345,6 +347,10 @@
     (if (verb_is (read line) (read toks) "silk-line") (then (return (v_silk_line (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "silk-text") (then (return (v_silk_text (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "clear-silk") (then (return (v_clear_silk (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "lib-gen|lib_gen") (then (return (v_lib_gen (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "lib-import|lib_import") (then (return (v_lib_import (inout p) (read line) (read toks) (inout out)))))
+    (if (verb_is (read line) (read toks) "part")
+      (then (if (part_is_import (read line) (read toks)) (then (return (v_part_import (inout p) (read line) (read toks) (inout out)))))))
     (if (verb_is (read line) (read toks) "part") (then (return (v_part (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "pad") (then (return (v_pad (inout p) (read line) (read toks) (inout out)))))
     (if (verb_is (read line) (read toks) "sym|symbol") (then (return (v_sym (inout p) (read line) (read toks) (read block) (inout out)))))

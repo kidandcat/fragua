@@ -1,0 +1,16 @@
+ok outline: 50.00 x 20.00 mm
+ok layer: 4L stackup (F.Cu, In1.Cu, In2.Cu, B.Cu)
+ok part: J1 custom
+ok pad
+ok pad
+ok net: USB_P (1 pins)
+ok net: USB_N (1 pins)
+ok diff: USB_P USB_N
+ok trace: T0 on F.Cu (USB_P)
+ok trace: T1 on F.Cu (USB_N)
+  USB_P: microstrip F.Cu H=0.210 mm Er=4.40 T=0.035 mm width=0.200 mm Z0=65.4 ohm (pair: single-ended Z0 only)
+si: 3 errors, 0 warnings
+  reference_plane_gap error net=USB_P  references In1.Cu, which has no pour
+  diff_pair_skew error net=USB_P  pair with USB_N: skew 5.000 mm > 1.000 mm (40.000 / 35.000 mm)
+  reference_plane_gap error net=USB_N  references In1.Cu, which has no pour
+ok si-check: 3 error(s)

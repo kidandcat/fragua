@@ -1,0 +1,33 @@
+ok outline: 40.00 x 30.00 mm
+ok lib-import: kicad 4 footprint(s)
+ok lib-import: kicad 1 footprint(s) key=MY_SOT pads=3 pins=3
+ok lib-import: kicad 1 symbol(s), 2 pads named in 1 footprint(s)
+ok part: R1 R_0603_1608Metric
+ok part: J1 PinHeader_1x04_P2.54mm_Vertical
+ok part: Q1 MY_SOT
+ok list-lib: 24 entries
+  r_0603  built-in
+  c_0603  built-in
+  led_0603  built-in
+  r_0805  built-in
+  c_0805  built-in
+  r_1206  built-in
+  sot23  built-in
+  soic8  built-in
+  qfn16  built-in
+  header_1x04_2.54mm  built-in
+  header_1x06_2.54mm  built-in
+  screw_term_5mm  built-in
+  esp32_s3_zero  built-in
+  lora_sx1262  built-in
+  PinHeader_1x04_P2.54mm_Vertical  pads=4  in this project
+  R_0603_1608Metric  pads=2  in this project
+  SOT-23  pads=3  in this project
+  SOT-23_v9  pads=3  in this project
+  MY_SOT  pads=3  in this project
+  PinHeader_1x04_P2.54mm_Vertical  src=kicad pads=4 pins=4  Through hole straight pin header, 1x04, 2.54mm pitch, single row
+  R_0603_1608Metric  src=kicad pads=2 pins=2  Resistor SMD 0603 (1608 Metric), square (rectangular) end terminal, IPC_7351 nominal, (Body size source: IPC-SM-782 page 72, https://www.pcb-3d.com/wordpress/wp-content/uploads/ipc-sm-782a_amendment_1_and_2.pdf), generated with kicad-footprint-generator
+  SOT-23  src=kicad pads=3 pins=3  SOT-23, Standard
+  SOT-23_v9  src=kicad pads=3 pins=3  SOT, 3 Pin (JEDEC TO-236 Var AB https://www.jedec.org/document_search?search_api_views_fulltext=TO-236)
+  MY_SOT  src=kicad pads=3 pins=3  SOT-23, Standard
+ok save: b.fragua

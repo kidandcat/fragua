@@ -1,0 +1,609 @@
+; Fragua — parts from KiCad: footprints (.kicad_mod), pin names and roles (.kicad_sym) and
+; where KiCad keeps its libraries.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "github.com/kidandcat/kernite/std/env.kn")
+
+(import "model.kn")
+
+(import "tok.kn")
+
+(import "partlib.kn")
+
+(import "partbuild.kn")
+
+(import "sexp.kn")
+
+; ---- Footprints -------------------------------------------------------------
+
+; Reads the footprint in `src` as library entry `key` (its own name when `key` is empty).
+; FRAGUA_NONE, with the reason in `out`, when there is none to read.
+(fn kicad_read_mod (params (inout p Project) (read src (DynBuf U8)) (w key StrSpan) (inout out (DynBuf U8))) (ret U32)
+  (body
+    (let (1 d) (sx_parse (read src)))
+    (defer (sx_free d))
+    (if (notb (get d ok))
+      (then
+        (buf_push_str (inout out) "the file is cut short or its parentheses do not match")
+        (return FRAGUA_NONE)))
+    (var root U32 (sx_child (read d) 0 "footprint"))
+    (if (eq32 root FRAGUA_NONE) (then (assign root (sx_child (read d) 0 "module"))))
+    (if (eq32 root FRAGUA_NONE)
+      (then
+        (buf_push_str (inout out) "not a KiCad footprint")
+        (return FRAGUA_NONE)))
+    (let (w name) (sx_intern (read d) (sx_arg (read d) root 0) (inout p)))
+    (var k StrSpan key)
+    (if (eq32 (get k len) 0) (then (assign k (kicad_short_name (read p) name))))
+    (let (w li) (pb_begin (inout p) k))
+    (var yard BoxF (boxf_empty))
+    (var body BoxF (boxf_empty))
+    (var c U32 (sx_first (read d) root))
+    (while (ne32 c FRAGUA_NONE)
+      (if (sx_is (read d) c "pad")
+        (then (kicad_pad (read d) c (inout p) li))
+        (else
+          (let (w what) (kicad_art (read d) c (inout p) li))
+          (if (eq32 (get what kind) ART_YARD) (then (assign yard (boxf_add_box yard (get what box)))))
+          (if (eq32 (get what kind) ART_BODY) (then (assign body (boxf_add_box body (get what box)))))))
+      (assign c (sx_next (read d) c)))
+    (if (eq32 (lib_pad_count (read p) li) 0)
+      (then
+        (lib_remove_entry (inout p) li)
+        (buf_push_str (inout out) "footprint ")
+        (proj_span_push (read p) name (inout out))
+        (buf_push_str (inout out) " has no copper pads")
+        (return FRAGUA_NONE)))
+    (if (notb (get yard any)) (then (assign yard body)))
+    (pb_body (inout p) li (boxf_add_box yard (pb_pad_box (read p) li)))
+    (var desc StrSpan (sx_intern (read d) (sx_arg (read d) (sx_child (read d) root "descr") 0) (inout p)))
+    (if (eq32 (get desc len) 0) (then (assign desc name)))
+    (let (1 hint) (dbuf_new U8 64))
+    (defer (dbuf_free hint))
+    (let (w tags) (sx_intern (read d) (sx_arg (read d) (sx_child (read d) root "tags") 0) (inout p)))
+    (proj_span_push (read p) tags (inout hint))
+    (dbuf_push hint ' ')
+    (proj_span_push (read p) name (inout hint))
+    (let (w kind) (pb_infer_kind (read p) li (read hint)))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (dbuf_set (field p lib_fps) li (setf (setf e ref desc) kind kind))
+    (return (pb_finish (inout p) li))))
+
+; `Library:Name` without the library.
+(fn kicad_short_name (params (read p Project) (w sp StrSpan)) (ret StrSpan)
+  (body
+    (for (i 0.. (get sp len))
+      (if (eq8 (dbuf_get (field p pool) (add32 (get sp off) i)) ':')
+        (then (return (StrSpan (add32 (get sp off) (add32 i 1)) (sub32 (get sp len) (add32 i 1)))))))
+    (return sp)))
+
+(const COPPER_NONE U32 0)
+
+(const COPPER_TOP U32 1)
+
+(const COPPER_BOTTOM U32 2)
+
+(const COPPER_ALL U32 3)
+
+; Copper layers named by a `(layers ...)` list; a missing list means both.
+(fn kicad_copper (params (read d SxDoc) (w pad U32)) (ret U32)
+  (body
+    (let (w ly) (sx_child (read d) pad "layers"))
+    (if (eq32 ly FRAGUA_NONE) (then (return COPPER_ALL)))
+    (var got U32 COPPER_NONE)
+    (var i U32 0)
+    (while (sx_has_arg (read d) ly i)
+      (if (orb (sx_arg_is (read d) ly i "*.Cu") (sx_arg_is (read d) ly i "F&B.Cu")) (then (return COPPER_ALL)))
+      (if (sx_arg_is (read d) ly i "F.Cu") (then (assign got (or32 got COPPER_TOP))))
+      (if (sx_arg_is (read d) ly i "B.Cu") (then (assign got (or32 got COPPER_BOTTOM))))
+      (assign i (add32 i 1)))
+    (return got)))
+
+; A pad becomes an upright rectangle around its copper. Pads with the same number are one
+; pin, as in KiCad. A hole without copper keeps its place as an unnumbered pad, all hole.
+(fn kicad_pad (params (read d SxDoc) (w n U32) (inout p Project) (w li U32)) (ret Unit)
+  (body
+    (let (w at) (sx_child (read d) n "at"))
+    (let (w size) (sx_child (read d) n "size"))
+    (if (orb (eq32 at FRAGUA_NONE) (eq32 size FRAGUA_NONE)) (then (return)))
+    (var x F64 (sx_num (read d) at 0))
+    (var y F64 (subf64 0.0 (sx_num (read d) at 1)))
+    (let (w rot) (sx_num (read d) at 2))
+    (let (w sw) (sx_num (read d) size 0))
+    (let (w sh) (sx_num (read d) size 1))
+    (let (w drill) (kicad_drill (read d) (sx_child (read d) n "drill")))
+    (let (w none) (StrSpan 0 0))
+    (if (sx_arg_is (read d) n 1 "np_thru_hole")
+      (then
+        (if (gtf64 drill 0.0) (then (pb_pad (inout p) li none none x y drill drill drill LAYER_BOTH)))
+        (return)))
+    (let (w num) (sx_arg (read d) n 0))
+    (let (w cu) (kicad_copper (read d) n))
+    (if (orb (eq32 (get num len) 0) (orb (eq32 (get num off) FRAGUA_NONE) (eq32 cu COPPER_NONE))) (then (return)))
+    (if (orb (lef64 sw 0.0) (lef64 sh 0.0)) (then (return)))
+    (var b BoxF (boxf_add (boxf_empty) (subf64 0.0 (divf64 sw 2.0)) (subf64 0.0 (divf64 sh 2.0))))
+    (assign b (boxf_add b (divf64 sw 2.0) (divf64 sh 2.0)))
+    (if (sx_arg_is (read d) n 2 "custom")
+      (then (assign b (kicad_primitives (read d) (sx_child (read d) n "primitives") b))))
+    (let (w ext) (turned_extent (subf64 (get b x1) (get b x0)) (subf64 (get b y1) (get b y0)) rot))
+    ; The centre of a custom shape can be away from its anchor, which turns with the pad.
+    (let (w cx) (divf64 (addf64 (get b x0) (get b x1)) 2.0))
+    (let (w cy) (divf64 (addf64 (get b y0) (get b y1)) 2.0))
+    (let (w t) (divf64 (mulf64 rot PI_F) 180.0))
+    (assign x (addf64 x (addf64 (mulf64 cx (cosf64 t)) (mulf64 cy (sinf64 t)))))
+    (assign y (addf64 y (subf64 (mulf64 cx (sinf64 t)) (mulf64 cy (cosf64 t)))))
+    (var layer U32 LAYER_FCU)
+    (if (eq32 cu COPPER_BOTTOM) (then (assign layer LAYER_BOTTOM_SIDE)))
+    (var dr F64 drill)
+    (if (gtf64 dr (minf64 (get ext x) (get ext y))) (then (assign dr (minf64 (get ext x) (get ext y)))))
+    (let (w ns) (sx_intern (read d) num (inout p)))
+    (pb_pad (inout p) li ns none x y (get ext x) (get ext y) dr layer)))
+
+; Diameter of a round hole, or the narrow side of a slot.
+(fn kicad_drill (params (read d SxDoc) (w n U32)) (ret F64)
+  (body
+    (if (eq32 n FRAGUA_NONE) (then (return 0.0)))
+    (if (sx_arg_is (read d) n 0 "oval")
+      (then
+        (let (w a) (sx_num (read d) n 1))
+        (let (w b) (sx_num (read d) n 2))
+        (if (lef64 b 0.0) (then (return a)))
+        (return (minf64 a b))))
+    (return (sx_num (read d) n 0))))
+
+(fn kicad_primitives (params (read d SxDoc) (w n U32) (w b0 BoxF)) (ret BoxF)
+  (body
+    (var b BoxF b0)
+    (let (1 pts) (dbuf_new PtF 32))
+    (defer (dbuf_free pts))
+    (var c U32 (sx_first (read d) n))
+    (while (ne32 c FRAGUA_NONE)
+      (dbuf_clear pts)
+      (kicad_points (read d) c (inout pts))
+      (let (w hw) (divf64 (kicad_width (read d) c 0.0) 2.0))
+      (for (i 0.. (dbuf_len pts))
+        (let (w q) (dbuf_get pts i))
+        (assign b (boxf_add b (subf64 (get q x) hw) (subf64 (get q y) hw)))
+        (assign b (boxf_add b (addf64 (get q x) hw) (addf64 (get q y) hw))))
+      (assign c (sx_next (read d) c)))
+    (return b)))
+
+; ---- Artwork ----------------------------------------------------------------
+
+(const ART_NONE U32 0)
+
+(const ART_YARD U32 1)
+
+(const ART_BODY U32 2)
+
+(struct ArtF
+  (kind U32)
+  (box BoxF))
+
+; Silkscreen lines go to the entry; the courtyard and the drawn body come back as boxes.
+(fn kicad_art (params (read d SxDoc) (w n U32) (inout p Project) (w li U32)) (ret ArtF)
+  (body
+    (let (w nothing) (ArtF ART_NONE (boxf_empty)))
+    (var ly U32 (sx_child (read d) n "layer"))
+    (if (eq32 ly FRAGUA_NONE) (then (assign ly (sx_child (read d) n "layers"))))
+    (if (eq32 ly FRAGUA_NONE) (then (return nothing)))
+    (let (w silk) (sx_arg_is (read d) ly 0 "F.SilkS"))
+    (let (w yard) (orb (sx_arg_is (read d) ly 0 "F.CrtYd") (sx_arg_is (read d) ly 0 "B.CrtYd")))
+    (let (w fab) (sx_arg_is (read d) ly 0 "F.Fab"))
+    (if (notb (orb silk (orb yard fab))) (then (return nothing)))
+    (let (1 pts) (dbuf_new PtF 32))
+    (defer (dbuf_free pts))
+    (kicad_points (read d) n (inout pts))
+    (if (lt32 (dbuf_len pts) 2) (then (return nothing)))
+    (for (i 0.. (dbuf_len pts))
+      (let (w q) (dbuf_get pts i))
+      (dbuf_set pts i (PtF (get q x) (subf64 0.0 (get q y)))))
+    (if silk
+      (then
+        (pb_polyline (inout p) li (read pts) (kicad_width (read d) n 0.12))
+        (return nothing)))
+    (var b BoxF (boxf_empty))
+    (for (i 0.. (dbuf_len pts))
+      (let (w q) (dbuf_get pts i))
+      (assign b (boxf_add b (get q x) (get q y))))
+    (if yard (then (return (ArtF ART_YARD b))))
+    (return (ArtF ART_BODY b))))
+
+(fn kicad_width (params (read d SxDoc) (w n U32) (w dflt F64)) (ret F64)
+  (body
+    (let (w s) (sx_child (read d) n "stroke"))
+    (if (ne32 s FRAGUA_NONE)
+      (then
+        (let (w sw) (sx_child (read d) s "width"))
+        (if (ne32 sw FRAGUA_NONE) (then (return (sx_num (read d) sw 0))))))
+    (let (w wd) (sx_child (read d) n "width"))
+    (if (ne32 wd FRAGUA_NONE) (then (return (sx_num (read d) wd 0))))
+    (return dflt)))
+
+(fn kicad_xy (params (read d SxDoc) (w n U32)) (ret PtF)
+  (body (return (PtF (sx_num (read d) n 0) (sx_num (read d) n 1)))))
+
+(fn kicad_kind_is (params (read d SxDoc) (w n U32) (w a Str) (w b Str)) (ret Bool)
+  (body (return (orb (sx_is (read d) n a) (sx_is (read d) n b)))))
+
+; Outline of a line, rectangle, circle, arc or polygon, in KiCad coordinates.
+(fn kicad_points (params (read d SxDoc) (w n U32) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (if (kicad_kind_is (read d) n "fp_poly" "gr_poly")
+      (then
+        (let (w pn) (sx_child (read d) n "pts"))
+        (var c U32 (sx_first (read d) pn))
+        (while (ne32 c FRAGUA_NONE)
+          (if (sx_is (read d) c "xy") (then (dbuf_push pts (kicad_xy (read d) c))))
+          (assign c (sx_next (read d) c)))
+        (if (gt32 (dbuf_len pts) 2)
+          (then
+            (let (w f) (dbuf_get pts 0))
+            (dbuf_push pts f)))
+        (return)))
+    (let (w en) (sx_child (read d) n "end"))
+    (if (eq32 en FRAGUA_NONE) (then (return)))
+    (let (w e) (kicad_xy (read d) en))
+    (if (kicad_kind_is (read d) n "fp_circle" "gr_circle")
+      (then
+        (let (w c) (kicad_xy (read d) (sx_child (read d) n "center")))
+        (let (w dx) (subf64 (get e x) (get c x)))
+        (let (w dy) (subf64 (get e y) (get c y)))
+        (pts_circle (get c x) (get c y) (sqrtf64 (addf64 (mulf64 dx dx) (mulf64 dy dy))) (inout pts))
+        (return)))
+    (let (w sn) (sx_child (read d) n "start"))
+    (if (eq32 sn FRAGUA_NONE) (then (return)))
+    (let (w s) (kicad_xy (read d) sn))
+    (if (kicad_kind_is (read d) n "fp_line" "gr_line")
+      (then
+        (dbuf_push pts s)
+        (dbuf_push pts e)))
+    (if (kicad_kind_is (read d) n "fp_rect" "gr_rect")
+      (then
+        (dbuf_push pts s)
+        (dbuf_push pts (PtF (get e x) (get s y)))
+        (dbuf_push pts e)
+        (dbuf_push pts (PtF (get s x) (get e y)))
+        (dbuf_push pts s)))
+    (if (kicad_kind_is (read d) n "fp_arc" "gr_arc")
+      (then
+        (let (w mn) (sx_child (read d) n "mid"))
+        (let (w an) (sx_child (read d) n "angle"))
+        (if (ne32 mn FRAGUA_NONE)
+          (then (pts_arc_through s (kicad_xy (read d) mn) e (inout pts)))
+          (else
+            (if (ne32 an FRAGUA_NONE)
+              (then
+                ; The old form: centre, one end and the angle it sweeps.
+                (let (w dx) (subf64 (get e x) (get s x)))
+                (let (w dy) (subf64 (get e y) (get s y)))
+                (let (w a0) (atan2f64 dy dx))
+                (let (w sweep) (divf64 (mulf64 (sx_num (read d) an 0) PI_F) 180.0))
+                (pts_arc (get s x) (get s y) (sqrtf64 (addf64 (mulf64 dx dx) (mulf64 dy dy))) a0 (addf64 a0 sweep) 12 (inout pts)))
+              (else
+                (dbuf_push pts s)
+                (dbuf_push pts e)))))))))
+
+(fn norm_tau (params (w a F64)) (ret F64)
+  (body
+    (let (w tau) (mulf64 2.0 PI_F))
+    (return (subf64 a (mulf64 tau (floorf64 (divf64 a tau)))))))
+
+; Chords of the arc from `a` to `b` that goes through `m`.
+(fn pts_arc_through (params (w a PtF) (w m PtF) (w b PtF) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (let (w d) (mulf64 2.0 (addf64 (mulf64 (get a x) (subf64 (get m y) (get b y))) (addf64 (mulf64 (get m x) (subf64 (get b y) (get a y))) (mulf64 (get b x) (subf64 (get a y) (get m y)))))))
+    (if (ltf64 (f64_abs_v d) 0.000000000001)
+      (then
+        (dbuf_push pts a)
+        (dbuf_push pts m)
+        (dbuf_push pts b)
+        (return)))
+    (let (w s1) (addf64 (mulf64 (get a x) (get a x)) (mulf64 (get a y) (get a y))))
+    (let (w s2) (addf64 (mulf64 (get m x) (get m x)) (mulf64 (get m y) (get m y))))
+    (let (w s3) (addf64 (mulf64 (get b x) (get b x)) (mulf64 (get b y) (get b y))))
+    (let (w cx) (divf64 (addf64 (mulf64 s1 (subf64 (get m y) (get b y))) (addf64 (mulf64 s2 (subf64 (get b y) (get a y))) (mulf64 s3 (subf64 (get a y) (get m y))))) d))
+    (let (w cy) (divf64 (addf64 (mulf64 s1 (subf64 (get b x) (get m x))) (addf64 (mulf64 s2 (subf64 (get a x) (get b x))) (mulf64 s3 (subf64 (get m x) (get a x))))) d))
+    (let (w dx) (subf64 (get a x) cx))
+    (let (w dy) (subf64 (get a y) cy))
+    (let (w r) (sqrtf64 (addf64 (mulf64 dx dx) (mulf64 dy dy))))
+    (let (w a0) (atan2f64 dy dx))
+    (let (w am) (norm_tau (subf64 (atan2f64 (subf64 (get m y) cy) (subf64 (get m x) cx)) a0)))
+    (let (w a1) (norm_tau (subf64 (atan2f64 (subf64 (get b y) cy) (subf64 (get b x) cx)) a0)))
+    (var sweep F64 a1)
+    (if (gtf64 am a1) (then (assign sweep (subf64 a1 (mulf64 2.0 PI_F)))))
+    (pts_arc cx cy r a0 (addf64 a0 sweep) 12 (inout pts))))
+
+; ---- Symbols ----------------------------------------------------------------
+
+(fn kicad_role (params (read d SxDoc) (w pin U32)) (ret U32)
+  (body
+    (if (sx_arg_is (read d) pin 0 "input") (then (return ROLE_INPUT)))
+    (if (sx_arg_is (read d) pin 0 "output") (then (return ROLE_OUTPUT)))
+    (if (orb (sx_arg_is (read d) pin 0 "bidirectional") (sx_arg_is (read d) pin 0 "tri_state")) (then (return ROLE_BIDIR)))
+    (if (sx_arg_is (read d) pin 0 "power_in") (then (return ROLE_POWER_IN)))
+    (if (sx_arg_is (read d) pin 0 "power_out") (then (return ROLE_POWER_OUT)))
+    (if (orb (sx_arg_is (read d) pin 0 "no_connect") (sx_arg_is (read d) pin 0 "unconnected")) (then (return ROLE_NC)))
+    (return ROLE_PASSIVE)))
+
+; Gives entry `li` the pin names and roles of the symbol at node `n`, by pin number. Units
+; of the same symbol are lists inside it. Returns how many of its pins were found.
+(fn kicad_apply_symbol (params (read d SxDoc) (w n U32) (inout p Project) (w li U32)) (ret U32)
+  (body
+    (var got U32 0)
+    (var c U32 (sx_first (read d) n))
+    (while (ne32 c FRAGUA_NONE)
+      (if (sx_is (read d) c "symbol") (then (assign got (add32 got (kicad_apply_symbol (read d) c (inout p) li)))))
+      (if (sx_is (read d) c "pin")
+        (then
+          (let (w num) (sx_intern (read d) (sx_arg (read d) (sx_child (read d) c "number") 0) (inout p)))
+          (let (w ns) (sx_arg (read d) (sx_child (read d) c "name") 0))
+          (var name StrSpan (StrSpan 0 0))
+          (if (notb (sx_span_is (read d) ns "~")) (then (assign name (sx_intern (read d) ns (inout p)))))
+          (if (gt32 (get num len) 0)
+            (then
+              (if (gt32 (pb_name_pin (inout p) li num name (kicad_role (read d) c)) 0)
+                (then (assign got (add32 got 1))))))))
+      (assign c (sx_next (read d) c)))
+    (return got)))
+
+; Node that holds the symbols of a library file: `(kicad_symbol_lib ...)` or the file.
+(fn kicad_sym_root (params (read d SxDoc)) (ret U32)
+  (body
+    (let (w r) (sx_child (read d) 0 "kicad_symbol_lib"))
+    (if (eq32 r FRAGUA_NONE) (then (return 0)))
+    (return r)))
+
+(fn sx_eq_nocase (params (read d SxDoc) (w sp StrSpan) (read b (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 (get sp off) FRAGUA_NONE) (then (return false)))
+    (if (ne32 (get sp len) (dbuf_len b)) (then (return false)))
+    (for (i 0.. (get sp len))
+      (if (ne8 (ascii_lower (dbuf_get (field d text) (add32 (get sp off) i))) (ascii_lower (dbuf_get b i))) (then (return false))))
+    (return true)))
+
+; Symbol called `name`, or the first one when `name` is empty.
+(fn kicad_sym_find (params (read d SxDoc) (read name (DynBuf U8))) (ret U32)
+  (body
+    (var c U32 (sx_first (read d) (kicad_sym_root (read d))))
+    (while (ne32 c FRAGUA_NONE)
+      (if (sx_is (read d) c "symbol")
+        (then
+          (if (eq32 (dbuf_len name) 0) (then (return c)))
+          (if (sx_eq_nocase (read d) (sx_arg (read d) c 0) (read name)) (then (return c)))))
+      (assign c (sx_next (read d) c)))
+    (return FRAGUA_NONE)))
+
+; Text of a property of a symbol, such as Reference; empty when it has none.
+(fn kicad_property (params (read d SxDoc) (w n U32) (w key Str)) (ret StrSpan)
+  (body
+    (var c U32 (sx_first (read d) n))
+    (while (ne32 c FRAGUA_NONE)
+      (if (sx_is (read d) c "property")
+        (then (if (sx_arg_is (read d) c 0 key) (then (return (sx_arg (read d) c 1))))))
+      (assign c (sx_next (read d) c)))
+    (return (StrSpan FRAGUA_NONE 0))))
+
+; ---- Where KiCad keeps its libraries ----------------------------------------
+
+(fn kicad_push_root (params (read base (DynBuf U8)) (w from U32) (w to U32) (w kind Str) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w t) (buf_trim_span (read base) (StrSpan from (sub32 to from))))
+    (if (eq32 (get t len) 0) (then (return)))
+    (buf_push_span (inout out) (read base) t)
+    (if (gt32 (str_len kind) 0)
+      (then
+        (dbuf_push out '/')
+        (buf_push_str (inout out) kind)))
+    (dbuf_push out '\n')))
+
+; Folders to search for `footprints` or `symbols`, one per line: those in FRAGUA_KICAD_LIBS
+; (separated by `:`), then where KiCad installs itself.
+(fn kicad_roots (params (w kind Str) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 v) (env_get_or "FRAGUA_KICAD_LIBS" ""))
+    (defer (dbuf_free v))
+    (var from U32 0)
+    (for (i 0.. (add32 (dbuf_len v) 1))
+      (var cut Bool (eq32 i (dbuf_len v)))
+      (if (notb cut) (then (assign cut (eq8 (dbuf_get v i) ':'))))
+      (if cut
+        (then
+          (kicad_push_root (read v) from i "" (inout out))
+          (kicad_push_root (read v) from i kind (inout out))
+          (assign from (add32 i 1)))))
+    (let (1 b) (buf_from_str "/Applications/KiCad/KiCad.app/Contents/SharedSupport"))
+    (kicad_push_root (read b) 0 (dbuf_len b) kind (inout out))
+    (dbuf_clear b)
+    (buf_push_str (inout b) "/usr/share/kicad")
+    (kicad_push_root (read b) 0 (dbuf_len b) kind (inout out))
+    (dbuf_clear b)
+    (buf_push_str (inout b) "/usr/local/share/kicad")
+    (kicad_push_root (read b) 0 (dbuf_len b) kind (inout out))
+    (dbuf_free b)))
+
+(fn path_has_ext (params (read path (DynBuf U8)) (w ext Str)) (ret Bool)
+  (body
+    (let (w n) (dbuf_len path))
+    (let (w k) (str_len ext))
+    (if (lt32 n k) (then (return false)))
+    (for (i 0..k)
+      (if (ne8 (ascii_lower (dbuf_get path (add32 (sub32 n k) i))) (str_get ext i)) (then (return false))))
+    (return true)))
+
+(fn buf_push_range (params (inout out (DynBuf U8)) (read b (DynBuf U8)) (w from U32) (w to U32)) (ret Unit)
+  (body (for (i from .. to) (dbuf_push out (dbuf_get b i)))))
+
+(fn buf_push_no_ext (params (inout out (DynBuf U8)) (read b (DynBuf U8)) (w ext Str)) (ret Unit)
+  (body
+    (var n U32 (dbuf_len b))
+    (if (path_has_ext (read b) ext) (then (assign n (sub32 n (str_len ext)))))
+    (buf_push_range (inout out) (read b) 0 n)))
+
+; Path of a footprint. Without a library, every .pretty folder is searched in order.
+(fn kicad_find_mod (params (read library (DynBuf U8)) (read name (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 roots) (dbuf_new U8 256))
+    (defer (dbuf_free roots))
+    (kicad_roots "footprints" (inout roots))
+    (var hit Bool false)
+    (var from U32 0)
+    (for (i 0.. (dbuf_len roots))
+      (if (ne8 (dbuf_get roots i) '\n') (then (continue)))
+      (dbuf_clear out)
+      (buf_push_range (inout out) (read roots) from i)
+      (assign from (add32 i 1))
+      (if (gt32 (dbuf_len library) 0)
+        (then
+          (dbuf_push out '/')
+          (buf_push_no_ext (inout out) (read library) ".pretty")
+          (buf_push_str (inout out) ".pretty/")
+          (buf_push_no_ext (inout out) (read name) ".kicad_mod")
+          (buf_push_str (inout out) ".kicad_mod")
+          (assign hit (eq32 (os_stat_kind out) 1)))
+        (else (assign hit (kicad_scan_root (read name) (inout out)))))
+      (if hit (then (break))))
+    (return hit)))
+
+; Looks for the footprint in every .pretty folder of the root in `out`.
+(fn kicad_scan_root (params (read name (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 root) (dbuf_new U8 128))
+    (let (1 ls) (dbuf_new U8 4096))
+    (let (1 dir) (dbuf_new U8 64))
+    (defer (dbuf_free root) (dbuf_free ls) (dbuf_free dir))
+    (buf_push_buf (inout root) (read out))
+    (if (notb (os_list_dir root ls)) (then (return false)))
+    (let (1 best) (dbuf_new U8 64))
+    (defer (dbuf_free best))
+    (var from U32 0)
+    (for (i 0.. (dbuf_len ls))
+      (if (ne8 (dbuf_get ls i) '\n') (then (continue)))
+      (dbuf_clear dir)
+      (if (gt32 i (add32 from 2)) (then (buf_push_range (inout dir) (read ls) (add32 from 2) i)))
+      (assign from (add32 i 1))
+      (if (notb (path_has_ext (read dir) ".pretty")) (then (continue)))
+      (dbuf_clear out)
+      (buf_push_buf (inout out) (read root))
+      (dbuf_push out '/')
+      (buf_push_buf (inout out) (read dir))
+      (dbuf_push out '/')
+      (buf_push_no_ext (inout out) (read name) ".kicad_mod")
+      (buf_push_str (inout out) ".kicad_mod")
+      (if (ne32 (os_stat_kind out) 1) (then (continue)))
+      ; The listing has no order: the first folder by name wins.
+      (if (orb (eq32 (dbuf_len best) 0) (buf_before (read out) (read best)))
+        (then
+          (dbuf_clear best)
+          (buf_push_buf (inout best) (read out)))))
+    (if (eq32 (dbuf_len best) 0) (then (return false)))
+    (dbuf_clear out)
+    (buf_push_buf (inout out) (read best))
+    (return true)))
+
+(fn buf_before (params (read a (DynBuf U8)) (read b (DynBuf U8))) (ret Bool)
+  (body
+    (for (i 0.. (u32_min (dbuf_len a) (dbuf_len b)))
+      (let (w x) (dbuf_get a i))
+      (let (w y) (dbuf_get b i))
+      (if (ne8 x y) (then (return (lt8 x y)))))
+    (return (lt32 (dbuf_len a) (dbuf_len b)))))
+
+(fn u32_min (params (w a U32) (w b U32)) (ret U32)
+  (body
+    (if (lt32 a b) (then (return a)))
+    (return b)))
+
+; Path of a symbol library: one file, or since KiCad 10 a folder with a file per symbol.
+(fn kicad_find_sym (params (read library (DynBuf U8)) (read symbol (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (let (1 roots) (dbuf_new U8 256))
+    (defer (dbuf_free roots))
+    (kicad_roots "symbols" (inout roots))
+    (var hit Bool false)
+    (var from U32 0)
+    (for (i 0.. (dbuf_len roots))
+      (if (ne8 (dbuf_get roots i) '\n') (then (continue)))
+      (dbuf_clear out)
+      (buf_push_range (inout out) (read roots) from i)
+      (assign from (add32 i 1))
+      (dbuf_push out '/')
+      (buf_push_no_ext (inout out) (read library) ".kicad_sym")
+      (let (w stem) (dbuf_len out))
+      (buf_push_str (inout out) ".kicad_sym")
+      (assign hit (eq32 (os_stat_kind out) 1))
+      (if (andb (notb hit) (gt32 (dbuf_len symbol) 0))
+        (then
+          (dbuf_trunc out stem)
+          (buf_push_str (inout out) ".kicad_symdir/")
+          (buf_push_buf (inout out) (read symbol))
+          (buf_push_str (inout out) ".kicad_sym")
+          (assign hit (eq32 (os_stat_kind out) 1))))
+      (if hit (then (break))))
+    (return hit)))
+
+; Footprint files under `path`, one per line: the file itself, or those in the folder and
+; in its .pretty folders.
+; Sorts the lines of `b`: a directory listing comes in no order.
+(fn lines_sort (params (inout b (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 sp) (dbuf_new StrSpan 64))
+    (var from U32 0)
+    (for (i 0.. (dbuf_len b))
+      (if (eq8 (dbuf_get b i) '\n')
+        (then
+          (dbuf_push sp (StrSpan from (sub32 (add32 i 1) from)))
+          (var j U32 (sub32 (dbuf_len sp) 1))
+          (while (gt32 j 0)
+            (let (w a) (dbuf_get sp (sub32 j 1)))
+            (let (w c) (dbuf_get sp j))
+            (if (notb (span_before (read b) c a)) (then (break)))
+            (dbuf_set sp j a)
+            (dbuf_set sp (sub32 j 1) c)
+            (assign j (sub32 j 1)))
+          (assign from (add32 i 1)))))
+    (let (1 o) (dbuf_new U8 256))
+    (for (i 0.. (dbuf_len sp))
+      (buf_push_span (inout o) (read b) (dbuf_get sp i)))
+    (dbuf_clear b)
+    (buf_push_buf (inout b) (read o))
+    (dbuf_free o)
+    (dbuf_free sp)))
+
+(fn span_before (params (read b (DynBuf U8)) (w a StrSpan) (w c StrSpan)) (ret Bool)
+  (body
+    (for (i 0.. (get a len))
+      (if (ge32 i (get c len)) (then (return false)))
+      (let (w x) (dbuf_get b (add32 (get a off) i)))
+      (let (w y) (dbuf_get b (add32 (get c off) i)))
+      (if (ne8 x y) (then (return (lt8 x y)))))
+    (return (lt32 (get a len) (get c len)))))
+
+(fn kicad_collect_mods (params (read path (DynBuf U8)) (w deep Bool) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (eq32 (os_stat_kind path) 1)
+      (then
+        (buf_push_buf (inout out) (read path))
+        (dbuf_push out '\n')
+        (return)))
+    (let (1 ls) (dbuf_new U8 4096))
+    (let (1 full) (dbuf_new U8 128))
+    (defer (dbuf_free ls) (dbuf_free full))
+    (if (notb (os_list_dir path ls)) (then (return)))
+    (lines_sort (inout ls))
+    (var from U32 0)
+    (for (i 0.. (dbuf_len ls))
+      (if (ne8 (dbuf_get ls i) '\n') (then (continue)))
+      (dbuf_clear full)
+      (buf_push_buf (inout full) (read path))
+      (dbuf_push full '/')
+      (if (gt32 i (add32 from 2)) (then (buf_push_range (inout full) (read ls) (add32 from 2) i)))
+      (assign from (add32 i 1))
+      (if (path_has_ext (read full) ".kicad_mod")
+        (then
+          (buf_push_buf (inout out) (read full))
+          (dbuf_push out '\n'))
+        (else
+          (if (andb deep (path_has_ext (read full) ".pretty"))
+            (then (kicad_collect_mods (read full) false (inout out)))))))))

@@ -1,0 +1,20 @@
+ok outline: 40.00 x 20.00 mm
+ok rules: track=0.2 space=0.2 edge=0.3 via=0.3/0.6 courtyard=0.25 body_gap=0.4 module_gap=1 mm
+ok rule-area: FINE
+ok trace: T0 on F.Cu (A)
+ok trace: T1 on F.Cu (B)
+ok trace: T2 on F.Cu (A)
+ok trace: T3 on F.Cu (B)
+ok drc: drc: 3 errors, 0 warnings | erc: 0 errors, 0 warnings
+  ERROR narrow_trace net=A @30.00,5.00: Trace narrower than min width on A
+  ERROR trace_trace_clearance net=A @30.00,5.00: Trace clearance violation: A <-> B
+  ERROR narrow_trace net=B @30.00,5.25: Trace narrower than min width on B
+ok part: R9 custom
+ok pad
+ok class: fast width=0.3 clearance=0.5
+ok net: B (1 pins)
+ok drc: drc: 3 errors, 0 warnings | erc: 0 errors, 1 warnings
+  WARN  erc_single_pin_net net=B @0.00,0.00: Single-pin net B
+  ERROR narrow_trace net=A @30.00,5.00: Trace narrower than min width on A
+  ERROR trace_trace_clearance net=A @30.00,5.00: Trace clearance violation: A <-> B
+  ERROR narrow_trace net=B @30.00,5.25: Trace narrower than min width on B

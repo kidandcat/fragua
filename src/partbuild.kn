@@ -1,0 +1,233 @@
+; Fragua — building library entries. What every source of parts shares (KiCad files,
+; EasyEDA/LCSC and the IPC generators): an entry under construction at the end of the
+; project library, boxes and polylines in millimetres, and the rules that decide whether a
+; two-pad part is a resistor, a capacitor or just a part.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+
+(import "github.com/kidandcat/kernite/std/float.kn")
+
+(import "model.kn")
+
+(import "tok.kn")
+
+(import "partlib.kn")
+
+(const PI_F F64 3.141592653589793)
+
+; ---- Numbers and boxes in text ----------------------------------------------
+
+; The number at `sp`, or 0 when there is none.
+(fn span_num (params (read b (DynBuf U8)) (w sp StrSpan)) (ret F64)
+  (body
+    (let (w t) (buf_trim_span (read b) sp))
+    (if (eq32 (get t len) 0) (then (return 0.0)))
+    (match (span_parse_f64 (read b) t)
+      ((Ok v) (return v))
+      ((Err _) (return 0.0)))))
+
+(struct PtF
+  (x F64)
+  (y F64))
+
+(struct BoxF
+  (x0 F64)
+  (y0 F64)
+  (x1 F64)
+  (y1 F64)
+  (any Bool))
+
+(fn boxf_empty (params) (ret BoxF)
+  (body (return (BoxF 0.0 0.0 0.0 0.0 false))))
+
+(fn boxf_add (params (w b BoxF) (w x F64) (w y F64)) (ret BoxF)
+  (body
+    (if (notb (get b any)) (then (return (BoxF x y x y true))))
+    (return (BoxF (minf64 (get b x0) x) (minf64 (get b y0) y) (maxf64 (get b x1) x) (maxf64 (get b y1) y) true))))
+
+(fn boxf_add_box (params (w b BoxF) (w c BoxF)) (ret BoxF)
+  (body
+    (if (notb (get c any)) (then (return b)))
+    (let (w d) (boxf_add b (get c x0) (get c y0)))
+    (return (boxf_add d (get c x1) (get c y1)))))
+
+(fn boxf_grow (params (w b BoxF) (w e F64)) (ret BoxF)
+  (body (return (BoxF (subf64 (get b x0) e) (subf64 (get b y0) e) (addf64 (get b x1) e) (addf64 (get b y1) e) (get b any)))))
+
+(fn mod360f (params (w v F64)) (ret F64)
+  (body
+    (let (w q) (floorf64 (divf64 v 360.0)))
+    (return (subf64 v (mulf64 q 360.0)))))
+
+; Size of a w x h rectangle turned `rot` degrees, as an upright box.
+(fn turned_extent (params (w w0 F64) (w h0 F64) (w rot F64)) (ret PtF)
+  (body
+    (let (w r) (mod360f rot))
+    (if (orb (eqf64 r 0.0) (eqf64 r 180.0)) (then (return (PtF w0 h0))))
+    (if (orb (eqf64 r 90.0) (eqf64 r 270.0)) (then (return (PtF h0 w0))))
+    (let (w t) (divf64 (mulf64 r PI_F) 180.0))
+    (let (w s) (f64_abs_v (sinf64 t)))
+    (let (w c) (f64_abs_v (cosf64 t)))
+    (return (PtF (addf64 (mulf64 w0 c) (mulf64 h0 s)) (addf64 (mulf64 w0 s) (mulf64 h0 c))))))
+
+; ---- Polylines --------------------------------------------------------------
+
+; `steps` chords of the arc of centre (cx, cy) and radius r from angle a0 to a1.
+(fn pts_arc (params (w cx F64) (w cy F64) (w r F64) (w a0 F64) (w a1 F64) (w steps U32) (inout pts (DynBuf PtF))) (ret Unit)
+  (body
+    (for (i 0.. (add32 steps 1))
+      (let (w t) (divf64 (cast F64 i) (cast F64 steps)))
+      (let (w a) (addf64 a0 (mulf64 (subf64 a1 a0) t)))
+      (dbuf_push pts (PtF (addf64 cx (mulf64 r (cosf64 a))) (addf64 cy (mulf64 r (sinf64 a))))))))
+
+(fn pts_circle (params (w cx F64) (w cy F64) (w r F64) (inout pts (DynBuf PtF))) (ret Unit)
+  (body (pts_arc cx cy r 0.0 (mulf64 2.0 PI_F) 16 (inout pts))))
+
+; ---- The entry under construction -------------------------------------------
+
+; Starts entry `key` at the end of the project library.
+(fn pb_begin (params (inout p Project) (w key StrSpan)) (ret U32)
+  (body
+    (let (w li) (dbuf_len (field p lib_fps)))
+    (let (w z) (StrSpan 0 0))
+    (dbuf_push (field p lib_fps) (Footprint z z key z z 0 0 0 LAYER_FCU 0 0 0 0 false false 0 HEIGHT_NONE EDGE_NONE false z SYM_IC false (RectNm 0 0 0 0) z))
+    (return li)))
+
+; A pad centred on (x, y), in millimetres. `layer` is LAYER_FCU or LAYER_BOTTOM_SIDE; a
+; drilled pad is on both sides. An empty number with a hole as big as the pad is a plain
+; hole without copper.
+(fn pb_pad (params (inout p Project) (w li U32) (w num StrSpan) (w name StrSpan) (w x F64) (w y F64) (w wd F64) (w ht F64) (w drill F64) (w layer U32)) (ret Unit)
+  (body
+    (var ly U32 layer)
+    (if (gtf64 drill 0.0) (then (assign ly LAYER_BOTH)))
+    (var nm StrSpan name)
+    (if (eq32 (get nm len) 0) (then (assign nm num)))
+    (dbuf_push (field p lib_pads) (Pad li num nm (mm_to_nm x) (mm_to_nm y) (mm_to_nm wd) (mm_to_nm ht) ly (mm_to_nm drill) (StrSpan 0 0)))))
+
+(fn pb_line (params (inout p Project) (w li U32) (w x1 F64) (w y1 F64) (w x2 F64) (w y2 F64) (w wd F64)) (ret Unit)
+  (body
+    (var t F64 wd)
+    (if (lef64 t 0.0) (then (assign t 0.12)))
+    (dbuf_push (field p lib_silk) (PartSilk li (mm_to_nm x1) (mm_to_nm y1) (mm_to_nm x2) (mm_to_nm y2) (mm_to_nm t)))))
+
+(fn pb_polyline (params (inout p Project) (w li U32) (read pts (DynBuf PtF)) (w wd F64)) (ret Unit)
+  (body
+    (for (i 1.. (dbuf_len pts))
+      (let (w a) (dbuf_get pts (sub32 i 1)))
+      (let (w b) (dbuf_get pts i))
+      (pb_line (inout p) li (get a x) (get a y) (get b x) (get b y) wd))))
+
+; Box around the pads of entry `li`.
+(fn pb_pad_box (params (read p Project) (w li U32)) (ret BoxF)
+  (body
+    (var b BoxF (boxf_empty))
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w q) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get q fp_idx) li)
+        (then
+          (let (w x) (nm_to_mm (get q ox_nm)))
+          (let (w y) (nm_to_mm (get q oy_nm)))
+          (let (w hw) (divf64 (nm_to_mm (get q w_nm)) 2.0))
+          (let (w hh) (divf64 (nm_to_mm (get q h_nm)) 2.0))
+          (assign b (boxf_add b (subf64 x hw) (subf64 y hh)))
+          (assign b (boxf_add b (addf64 x hw) (addf64 y hh))))))
+    (return b)))
+
+; Box around the artwork of entry `li`.
+(fn pb_silk_box (params (read p Project) (w li U32)) (ret BoxF)
+  (body
+    (var b BoxF (boxf_empty))
+    (for (i 0.. (dbuf_len (field p lib_silk)))
+      (let (w q) (dbuf_get (field p lib_silk) i))
+      (if (andb (eq32 (get q fp_idx) li) (gti64 (get q width) 0))
+        (then
+          (assign b (boxf_add b (nm_to_mm (get q x1)) (nm_to_mm (get q y1))))
+          (assign b (boxf_add b (nm_to_mm (get q x2)) (nm_to_mm (get q y2)))))))
+    (return b)))
+
+(fn pb_body (params (inout p Project) (w li U32) (w b BoxF)) (ret Unit)
+  (body
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (let (w a) (setf (setf e body_w_nm (mm_to_nm (subf64 (get b x1) (get b x0)))) body_h_nm (mm_to_nm (subf64 (get b y1) (get b y0)))))
+    (dbuf_set (field p lib_fps) li
+      (setf (setf a body_ox_nm (mm_to_nm (divf64 (addf64 (get b x0) (get b x1)) 2.0))) body_oy_nm (mm_to_nm (divf64 (addf64 (get b y0) (get b y1)) 2.0))))))
+
+; The entry is complete: any older one with its key goes. Returns its index.
+(fn pb_finish (params (inout p Project) (w li U32)) (ret U32)
+  (body
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (for (i 0..li)
+      (let (w f) (dbuf_get (field p lib_fps) i))
+      (if (proj_span_eq (read p) (get f key) (get e key))
+        (then
+          (lib_remove_entry (inout p) i)
+          (return (sub32 li 1)))))
+    (return li)))
+
+; ---- What kind of part it is ------------------------------------------------
+
+; Kind of a two-pad part from a hint such as its name or category. Anything else, and any
+; pair of pads that are not numbered 1 and 2, stays an IC, so that its pin numbers hold.
+(fn pb_infer_kind (params (read p Project) (w li U32) (read hint (DynBuf U8))) (ret U32)
+  (body
+    (if (ne32 (lib_pad_count (read p) li) 2) (then (return SYM_IC)))
+    (var ones U32 0)
+    (var twos U32 0)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w q) (dbuf_get (field p lib_pads) i))
+      (if (andb (eq32 (get q fp_idx) li) (eq32 (get (get q num) len) 1))
+        (then
+          (let (w c) (dbuf_get (field p pool) (get (get q num) off)))
+          (if (eq8 c '1') (then (assign ones (add32 ones 1))))
+          (if (eq8 c '2') (then (assign twos (add32 twos 1)))))))
+    (if (notb (andb (eq32 ones 1) (eq32 twos 1))) (then (return SYM_IC)))
+    (let (1 h) (dbuf_new U8 64))
+    (defer (dbuf_free h))
+    (buf_push_buf (inout h) (read hint))
+    (buf_to_lower_inplace (inout h))
+    (if (buf_has_str (read h) "resistor") (then (return SYM_RESISTOR)))
+    (if (orb (buf_has_str (read h) "capacitor") (buf_has_str (read h) "mlcc")) (then (return SYM_CAPACITOR)))
+    (if (orb (buf_has_str (read h) "inductor") (orb (buf_has_str (read h) "ferrite") (buf_has_str (read h) "bead"))) (then (return SYM_INDUCTOR)))
+    (return SYM_IC)))
+
+(fn buf_has_str (params (read hay (DynBuf U8)) (w needle Str)) (ret Bool)
+  (body
+    (match (buf_find_str (read hay) needle 0)
+      ((Some _) (return true))
+      (None (return false)))))
+
+; Reference letter for a kind of part.
+(fn pb_kind_prefix (params (w kind U32) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (eq32 kind SYM_RESISTOR) (then (dbuf_push out 'R') (return)))
+    (if (eq32 kind SYM_CAPACITOR) (then (dbuf_push out 'C') (return)))
+    (if (eq32 kind SYM_INDUCTOR) (then (dbuf_push out 'L') (return)))
+    (if (eq32 kind SYM_LED) (then (dbuf_push out 'D') (return)))
+    (if (eq32 kind SYM_CONNECTOR) (then (dbuf_push out 'J') (return)))
+    (dbuf_push out 'U')))
+
+; Letters of a reference pattern such as `U?`, in capitals.
+(fn pb_prefix_clean (params (read src (DynBuf U8)) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (for (i 0.. (get sp len))
+      (let (w c) (dbuf_get src (add32 (get sp off) i)))
+      (if (andb (ge8 c 'a') (le8 c 'z')) (then (dbuf_push out (sub8 c 32)) (continue)))
+      (if (andb (ge8 c 'A') (le8 c 'Z')) (then (dbuf_push out c))))))
+
+; Gives the pads numbered `num` a pin name and a role; returns how many there were.
+(fn pb_name_pin (params (inout p Project) (w li U32) (w num StrSpan) (w name StrSpan) (w role U32)) (ret U32)
+  (body
+    (let (w rs) (proj_intern_str (inout p) (role_str role)))
+    (var n U32 0)
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w q) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get q fp_idx) li)
+        (then
+          (if (proj_span_eq (read p) (get q num) num)
+            (then
+              (var r Pad (setf q net rs))
+              (if (gt32 (get name len) 0) (then (assign r (setf r name name))))
+              (dbuf_set (field p lib_pads) i r)
+              (assign n (add32 n 1)))))))
+    (return n)))

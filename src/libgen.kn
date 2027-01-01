@@ -1,0 +1,472 @@
+; Fragua — land patterns worked out from the dimensions of a package, after IPC-7351B
+; (surface mount) and IPC-2222 level B (through hole). No network and no library needed.
+;
+; Every gull-wing and chip family comes from the same three equations over the tolerances of
+; the part, joined with those of fabrication F and placement P:
+;
+;   Zmax = Lmin + 2 JT + rss(CL, F, P)     outer span of the pair of lands
+;   Gmin = Smax - 2 JH - rss(CS, F, P)     inner gap between them
+;   Xmax = Wmin + 2 JS + rss(CW, F, P)     width of a land
+;
+; L is the span over the leads, S = L - 2 foot, W the width of a lead, and JT, JH, JS the
+; toe, heel and side fillets that the density level sets.
+
+(import "model.kn")
+
+(import "tok.kn")
+
+(import "partlib.kn")
+
+(import "partbuild.kn")
+
+(const IPC_F F64 0.05)
+
+(const IPC_P F64 0.025)
+
+(const IPC_SILK_W F64 0.12)
+
+(const IPC_SILK_GAP F64 0.20)
+
+(const DENSITY_MOST U32 0)
+
+(const DENSITY_NOMINAL U32 1)
+
+(const DENSITY_LEAST U32 2)
+
+(const GEN_MAX_PINS U32 1000)
+
+; What was asked for; a zero takes the usual value of the family.
+(struct GenSpec
+  (pins U32)
+  (pitch F64)
+  (body F64)
+  (body_len F64)
+  (ep_x F64)
+  (ep_y F64)
+  (rows U32)
+  (cols U32)
+  (spacing F64)
+  (pad F64)
+  (density U32))
+
+; Nominal size and its tolerance.
+(struct Tol
+  (nom F64)
+  (tol F64))
+
+(struct Land
+  (len F64)
+  (centre F64)
+  (width F64))
+
+; Two rows of leads along X.
+(struct Dual
+  (span Tol)
+  (foot Tol)
+  (lead Tol)
+  (pitch F64)
+  (near U32)
+  (far U32)
+  (body_x F64)
+  (body_y F64))
+
+(fn rss3 (params (w a F64) (w b F64) (w c F64)) (ret F64)
+  (body (return (sqrtf64 (addf64 (mulf64 a a) (addf64 (mulf64 b b) (mulf64 c c)))))))
+
+(fn by_density (params (w d U32) (w most F64) (w nominal F64) (w least F64)) (ret F64)
+  (body
+    (if (eq32 d DENSITY_MOST) (then (return most)))
+    (if (eq32 d DENSITY_LEAST) (then (return least)))
+    (return nominal)))
+
+(fn land_solve (params (w l Tol) (w wd Tol) (w foot Tol) (w toe F64) (w heel F64) (w side F64)) (ret Land)
+  (body
+    (let (w cl) (mulf64 2.0 (get l tol)))
+    (let (w cf) (mulf64 2.0 (get foot tol)))
+    (let (w cw) (mulf64 2.0 (get wd tol)))
+    (let (w smax) (subf64 (addf64 (get l nom) (get l tol)) (mulf64 2.0 (subf64 (get foot nom) (get foot tol)))))
+    (let (w z) (addf64 (subf64 (get l nom) (get l tol)) (addf64 (mulf64 2.0 toe) (rss3 cl IPC_F IPC_P))))
+    (let (w g) (subf64 (subf64 smax (mulf64 2.0 heel)) (rss3 (rss3 cl cf cf) IPC_F IPC_P)))
+    (let (w x) (addf64 (subf64 (get wd nom) (get wd tol)) (addf64 (mulf64 2.0 side) (rss3 cw IPC_F IPC_P))))
+    (return (Land (divf64 (subf64 z g) 2.0) (divf64 (addf64 z g) 4.0) x))))
+
+; ---- Pieces -----------------------------------------------------------------
+
+(fn gen_pad (params (inout p Project) (w li U32) (w n U32) (w x F64) (w y F64) (w wd F64) (w ht F64) (w drill F64)) (ret Unit)
+  (body
+    (let (1 t) (dbuf_new U8 8))
+    (buf_push_u32 (inout t) n)
+    (let (w s) (proj_intern_buf (inout p) (read t)))
+    (dbuf_free t)
+    (pb_pad (inout p) li s (StrSpan 0 0) x y wd ht drill LAYER_FCU)))
+
+(fn gen_line (params (inout p Project) (w li U32) (w x1 F64) (w y1 F64) (w x2 F64) (w y2 F64)) (ret Unit)
+  (body (pb_line (inout p) li x1 y1 x2 y2 IPC_SILK_W)))
+
+; Small triangle that points at pin 1.
+(fn gen_mark (params (inout p Project) (w li U32) (w x F64) (w y F64)) (ret Unit)
+  (body
+    (let (w x2) (subf64 x 0.5))
+    (gen_line (inout p) li x y x2 (addf64 y 0.25))
+    (gen_line (inout p) li x2 (addf64 y 0.25) x2 (subf64 y 0.25))
+    (gen_line (inout p) li x2 (subf64 y 0.25) x y)))
+
+(fn gen_rect (params (inout p Project) (w li U32) (w hx F64) (w hy F64)) (ret Unit)
+  (body
+    (let (w mx) (subf64 0.0 hx))
+    (let (w my) (subf64 0.0 hy))
+    (gen_line (inout p) li mx my hx my)
+    (gen_line (inout p) li hx my hx hy)
+    (gen_line (inout p) li hx hy mx hy)
+    (gen_line (inout p) li mx hy mx my)))
+
+; The two edges of the body that no land crosses.
+(fn gen_ends (params (inout p Project) (w li U32) (w hx F64) (w hy F64) (w mark_x F64)) (ret Unit)
+  (body
+    (let (w mx) (subf64 0.0 hx))
+    (let (w my) (subf64 0.0 hy))
+    (gen_line (inout p) li mx hy hx hy)
+    (gen_line (inout p) li mx my hx my)
+    (gen_mark (inout p) li (subf64 mark_x IPC_SILK_GAP) hy)))
+
+; Corner brackets of a body with lands on its four sides.
+(fn gen_corners (params (inout p Project) (w li U32) (w hx F64) (w hy F64)) (ret Unit)
+  (body
+    (let (w arm) (maxf64 0.4 (mulf64 0.25 (minf64 hx hy))))
+    (for (i 0..4)
+      (var sx F64 1.0)
+      (var sy F64 1.0)
+      (if (eq32 (mod32 i 2) 1) (then (assign sx -1.0)))
+      (if (ge32 i 2) (then (assign sy -1.0)))
+      (let (w x) (mulf64 sx hx))
+      (let (w y) (mulf64 sy hy))
+      (gen_line (inout p) li x y (subf64 x (mulf64 sx arm)) y)
+      (gen_line (inout p) li x y x (subf64 y (mulf64 sy arm))))
+    (gen_mark (inout p) li (subf64 (subf64 0.0 hx) IPC_SILK_GAP) (addf64 hy IPC_SILK_GAP))))
+
+; Placement area: lands and body plus the courtyard of the density level.
+(fn gen_yard (params (inout p Project) (w li U32) (w hx F64) (w hy F64) (w density U32)) (ret Unit)
+  (body
+    (let (w b) (boxf_add_box (pb_pad_box (read p) li) (BoxF (subf64 0.0 hx) (subf64 0.0 hy) hx hy true)))
+    (pb_body (inout p) li (boxf_grow b (by_density density 0.50 0.25 0.12)))))
+
+(fn or_def (params (w v F64) (w d F64)) (ret F64)
+  (body
+    (if (lef64 v 0.0) (then (return d)))
+    (return v)))
+
+; Position of lead `i` of a row of `n`, centred.
+(fn row_at (params (w i U32) (w n U32) (w pitch F64)) (ret F64)
+  (body (return (mulf64 pitch (subf64 (cast F64 i) (divf64 (cast F64 (sub32 n 1)) 2.0))))))
+
+; ---- Families ---------------------------------------------------------------
+
+(fn gen_chip (params (inout p Project) (w li U32) (read size (DynBuf U8)) (w d U32)) (ret Bool)
+  (body
+    (var l Tol (Tol 0.0 0.0))
+    (var wd Tol (Tol 0.0 0.0))
+    (var t Tol (Tol 0.0 0.0))
+    (if (buf_eq_str (read size) "0201") (then (assign l (Tol 0.60 0.03)) (assign wd (Tol 0.30 0.03)) (assign t (Tol 0.15 0.05))))
+    (if (buf_eq_str (read size) "0402") (then (assign l (Tol 1.00 0.10)) (assign wd (Tol 0.50 0.10)) (assign t (Tol 0.25 0.10))))
+    (if (buf_eq_str (read size) "0603") (then (assign l (Tol 1.60 0.15)) (assign wd (Tol 0.80 0.15)) (assign t (Tol 0.35 0.15))))
+    (if (buf_eq_str (read size) "0805") (then (assign l (Tol 2.00 0.20)) (assign wd (Tol 1.25 0.20)) (assign t (Tol 0.40 0.20))))
+    (if (buf_eq_str (read size) "1206") (then (assign l (Tol 3.20 0.20)) (assign wd (Tol 1.60 0.20)) (assign t (Tol 0.50 0.20))))
+    (if (buf_eq_str (read size) "1210") (then (assign l (Tol 3.20 0.20)) (assign wd (Tol 2.50 0.20)) (assign t (Tol 0.50 0.20))))
+    (if (buf_eq_str (read size) "2512") (then (assign l (Tol 6.35 0.25)) (assign wd (Tol 3.20 0.20)) (assign t (Tol 0.60 0.25))))
+    (if (eqf64 (get l nom) 0.0) (then (return false)))
+    ; 0201 is too small for the fillets of the larger chips.
+    (let (w tiny) (ltf64 (get l nom) 0.7))
+    (var toe F64 (by_density d 0.55 0.35 0.15))
+    (var heel F64 (by_density d 0.05 0.0 -0.05))
+    (var side F64 (by_density d 0.05 0.03 0.01))
+    (if tiny
+      (then
+        (assign toe (by_density d 0.30 0.20 0.10))
+        (assign heel (by_density d 0.05 0.0 -0.02))
+        (assign side (by_density d 0.05 0.0 -0.02))))
+    (let (w q) (land_solve l wd t toe heel side))
+    (gen_pad (inout p) li 1 (subf64 0.0 (get q centre)) 0.0 (get q len) (get q width) 0.0)
+    (gen_pad (inout p) li 2 (get q centre) 0.0 (get q len) (get q width) 0.0)
+    (let (w hx) (divf64 (get l nom) 2.0))
+    (let (w hy) (divf64 (get wd nom) 2.0))
+    (let (w sy) (addf64 hy IPC_SILK_GAP))
+    (let (w half) (divf64 (get q len) 2.0))
+    (let (w ex) (subf64 (subf64 (get q centre) half) IPC_SILK_GAP))
+    (if (gtf64 ex 0.05)
+      (then
+        (gen_line (inout p) li (subf64 0.0 ex) sy ex sy)
+        (gen_line (inout p) li (subf64 0.0 ex) (subf64 0.0 sy) ex (subf64 0.0 sy))))
+    (gen_mark (inout p) li (subf64 0.0 (addf64 (addf64 (get q centre) half) IPC_SILK_GAP)) 0.0)
+    (gen_yard (inout p) li hx hy d)
+    (return true)))
+
+; Numbers go down the left row and back up the right one.
+(fn gen_dual (params (inout p Project) (w li U32) (w g Dual) (w d U32)) (ret Unit)
+  (body
+    (let (w q) (land_solve (get g span) (get g lead) (get g foot) (by_density d 0.55 0.35 0.15) (by_density d 0.45 0.35 0.25) (by_density d 0.05 0.03 0.01)))
+    (let (w cx) (get q centre))
+    (for (i 0.. (get g near))
+      (gen_pad (inout p) li (add32 i 1) (subf64 0.0 cx) (subf64 0.0 (row_at i (get g near) (get g pitch))) (get q len) (get q width) 0.0))
+    (for (i 0.. (get g far))
+      (gen_pad (inout p) li (add32 (add32 (get g near) i) 1) cx (row_at i (get g far) (get g pitch)) (get q len) (get q width) 0.0))
+    (let (w hx) (divf64 (get g body_x) 2.0))
+    (let (w hy) (divf64 (get g body_y) 2.0))
+    (gen_ends (inout p) li hx hy (subf64 0.0 (addf64 cx (divf64 (get q len) 2.0))))
+    (gen_yard (inout p) li hx hy d)))
+
+; Four rows counted counter-clockwise from the top left corner.
+(fn gen_quad (params (inout p Project) (w li U32) (w per U32) (w pitch F64) (w cx F64) (w cy F64) (w len F64) (w wd F64)) (ret Unit)
+  (body
+    (for (i 0..per)
+      (let (w at) (row_at i per pitch))
+      (gen_pad (inout p) li (add32 i 1) (subf64 0.0 cx) (subf64 0.0 at) len wd 0.0))
+    (for (i 0..per) (gen_pad (inout p) li (add32 (add32 per i) 1) (row_at i per pitch) (subf64 0.0 cy) wd len 0.0))
+    (for (i 0..per) (gen_pad (inout p) li (add32 (add32 (mul32 per 2) i) 1) cx (row_at i per pitch) len wd 0.0))
+    (for (i 0..per) (gen_pad (inout p) li (add32 (add32 (mul32 per 3) i) 1) (subf64 0.0 (row_at i per pitch)) cy wd len 0.0))))
+
+(fn gen_qfp (params (inout p Project) (w li U32) (w s GenSpec)) (ret Unit)
+  (body
+    (let (w per) (div32 (get s pins) 4))
+    (let (w pitch) (or_def (get s pitch) 0.5))
+    (let (w body) (or_def (get s body) (addf64 (mulf64 (cast F64 per) pitch) 1.6)))
+    (let (w d) (get s density))
+    (let (w q) (land_solve (Tol (addf64 body 1.90) 0.20) (Tol (mulf64 pitch 0.42) 0.07) (Tol 0.60 0.15) (by_density d 0.55 0.35 0.15) (by_density d 0.45 0.35 0.25) (by_density d 0.05 0.03 0.01)))
+    (gen_quad (inout p) li per pitch (get q centre) (get q centre) (get q len) (get q width))
+    (let (w h) (divf64 body 2.0))
+    (gen_corners (inout p) li h h)
+    (gen_yard (inout p) li h h d)))
+
+; QFN (four rows) and DFN (two): the land grows straight from the terminal.
+(fn gen_nolead (params (inout p Project) (w li U32) (w s GenSpec) (w sides U32)) (ret Unit)
+  (body
+    (let (w per) (div32 (get s pins) sides))
+    (let (w pitch) (or_def (get s pitch) 0.5))
+    (let (w usual) (addf64 (mulf64 (cast F64 per) pitch) 1.0))
+    (let (w bx) (or_def (get s body) usual))
+    (var by_def F64 bx)
+    (if (eq32 sides 2) (then (assign by_def usual)))
+    (let (w by) (or_def (get s body_len) by_def))
+    (let (w d) (get s density))
+    (let (w toe) (by_density d 0.30 0.20 0.10))
+    (let (w len) (addf64 0.40 (addf64 toe (by_density d 0.10 0.05 0.0))))
+    (let (w wd) (addf64 (minf64 (mulf64 pitch 0.5) 0.35) (mulf64 2.0 (by_density d 0.05 0.0 -0.02))))
+    (let (w hx) (divf64 bx 2.0))
+    (let (w hy) (divf64 by 2.0))
+    (let (w cx) (subf64 (addf64 hx toe) (divf64 len 2.0)))
+    (let (w cy) (subf64 (addf64 hy toe) (divf64 len 2.0)))
+    (if (eq32 sides 4)
+      (then (gen_quad (inout p) li per pitch cx cy len wd))
+      (else
+        (for (i 0..per) (gen_pad (inout p) li (add32 i 1) (subf64 0.0 cx) (subf64 0.0 (row_at i per pitch)) len wd 0.0))
+        (for (i 0..per) (gen_pad (inout p) li (add32 (add32 per i) 1) cx (row_at i per pitch) len wd 0.0))))
+    (if (gtf64 (get s ep_x) 0.0) (then (gen_pad (inout p) li (add32 (get s pins) 1) 0.0 0.0 (get s ep_x) (or_def (get s ep_y) (get s ep_x)) 0.0)))
+    (if (eq32 sides 4)
+      (then (gen_corners (inout p) li hx hy))
+      (else (gen_ends (inout p) li hx hy (subf64 0.0 (addf64 cx (divf64 len 2.0))))))
+    (gen_yard (inout p) li hx hy d)))
+
+; Bumps of a wafer-level package, numbered A1, A2, B1...
+(fn gen_wlp (params (inout p Project) (w li U32) (w s GenSpec) (w cols U32) (w pitch F64) (w pad F64)) (ret Unit)
+  (body
+    (let (w rows) (div32 (get s pins) cols))
+    (let (1 t) (dbuf_new U8 8))
+    (for (r 0..rows)
+      (for (c 0..cols)
+        (dbuf_clear t)
+        (dbuf_push t (cast U8 (add32 65 r)))
+        (buf_push_u32 (inout t) (add32 c 1))
+        (let (w num) (proj_intern_buf (inout p) (read t)))
+        (pb_pad (inout p) li num num (row_at c cols pitch) (subf64 0.0 (row_at r rows pitch)) pad pad 0.0 LAYER_FCU)))
+    (dbuf_free t)
+    (let (w hx) (divf64 (or_def (get s body) (addf64 (mulf64 (cast F64 (sub32 cols 1)) pitch) (addf64 pad 0.25))) 2.0))
+    (let (w hy) (divf64 (or_def (get s body_len) (addf64 (mulf64 (cast F64 (sub32 rows 1)) pitch) (addf64 pad 0.25))) 2.0))
+    (gen_rect (inout p) li hx hy)
+    (let (w left) (maxf64 hx (subf64 (divf64 pad 2.0) (row_at 0 cols pitch))))
+    (gen_mark (inout p) li (subf64 (subf64 0.0 left) IPC_SILK_GAP) (subf64 0.0 (row_at 0 rows pitch)))
+    (gen_yard (inout p) li hx hy (get s density))))
+
+; Land of a through-hole lead that keeps air to its neighbours.
+(fn gen_th_land (params (w drill F64) (w pitch F64) (w d U32)) (ret F64)
+  (body (return (minf64 (addf64 drill (by_density d 0.80 0.60 0.45)) (subf64 pitch 0.10)))))
+
+(fn gen_dip (params (inout p Project) (w li U32) (w s GenSpec)) (ret Unit)
+  (body
+    (let (w per) (div32 (get s pins) 2))
+    (let (w pitch) (or_def (get s pitch) 2.54))
+    (let (w rx) (divf64 (or_def (get s spacing) 7.62) 2.0))
+    (let (w pad) (gen_th_land 0.75 pitch (get s density)))
+    (for (i 0..per) (gen_pad (inout p) li (add32 i 1) (subf64 0.0 rx) (subf64 0.0 (row_at i per pitch)) pad pad 0.75))
+    (for (i 0..per) (gen_pad (inout p) li (add32 (add32 per i) 1) rx (row_at i per pitch) pad pad 0.75))
+    (let (w hx) (maxf64 0.5 (subf64 rx 0.5)))
+    (let (w hy) (divf64 (addf64 (mulf64 pitch (cast F64 per)) 0.5) 2.0))
+    (gen_ends (inout p) li hx hy (subf64 0.0 (addf64 rx (divf64 pad 2.0))))
+    (gen_yard (inout p) li hx hy (get s density))))
+
+; `pins` positions in one or two rows; two rows count across, as usual in 2xN headers.
+(fn gen_header (params (inout p Project) (w li U32) (w s GenSpec) (w rows U32)) (ret Unit)
+  (body
+    (let (w pitch) (or_def (get s pitch) 2.54))
+    (var lead F64 0.64)
+    (if (lef64 pitch 2.10) (then (assign lead 0.50)))
+    (if (lef64 pitch 1.30) (then (assign lead 0.40)))
+    (let (w drill) (addf64 lead 0.20))
+    (let (w pad) (gen_th_land drill pitch (get s density)))
+    (for (i 0.. (get s pins))
+      (for (r 0..rows)
+        (gen_pad (inout p) li (add32 (add32 (mul32 i rows) r) 1) (row_at r rows pitch) (subf64 0.0 (row_at i (get s pins) pitch)) pad pad drill)))
+    (let (w hx) (divf64 (mulf64 pitch (cast F64 rows)) 2.0))
+    (let (w hy) (divf64 (mulf64 pitch (cast F64 (get s pins))) 2.0))
+    (gen_rect (inout p) li hx hy)
+    (gen_mark (inout p) li (subf64 (subf64 0.0 hx) IPC_SILK_GAP) hy)
+    (gen_yard (inout p) li hx hy (get s density))))
+
+; ---- Entry point ------------------------------------------------------------
+
+(fn gen_fail (params (inout p Project) (w li U32) (w msg Str) (inout out (DynBuf U8))) (ret U32)
+  (body
+    (lib_remove_entry (inout p) li)
+    (buf_push_str (inout out) msg)
+    (return FRAGUA_NONE)))
+
+; Generates entry `key`; FRAGUA_NONE, with the reason in `out`, when it cannot.
+(fn libgen_make (params (inout p Project) (w key StrSpan) (read family (DynBuf U8)) (read size (DynBuf U8)) (w s GenSpec) (inout out (DynBuf U8))) (ret U32)
+  (body
+    (let (w li) (pb_begin (inout p) key))
+    (let (w n) (get s pins))
+    (let (w d) (get s density))
+    (if (gt32 n GEN_MAX_PINS) (then (return (gen_fail (inout p) li "too many pins" (inout out)))))
+    (let (1 desc) (dbuf_new U8 64))
+    (defer (dbuf_free desc))
+    (buf_push_buf (inout desc) (read family))
+    (dbuf_push desc ' ')
+    (var done Bool false)
+    (if (buf_eq_str (read family) "chip")
+      (then
+        (if (notb (gen_chip (inout p) li (read size) d)) (then (return (gen_fail (inout p) li "chip sizes are 0201, 0402, 0603, 0805, 1206, 1210 and 2512" (inout out)))))
+        (buf_push_buf (inout desc) (read size))
+        (dbuf_push desc (cast U8 32))
+        (assign done true))
+      (else (if (gt32 n 0) (then (buf_push_u32 (inout desc) n) (dbuf_push desc (cast U8 32))))))
+    (let (w tr) (Tol 2.40 0.20))
+    (let (w tf) (Tol 0.45 0.10))
+    (let (w tw) (Tol 0.40 0.10))
+    (if (orb (buf_eq_str (read family) "sot23") (orb (buf_eq_str (read family) "sot-23") (buf_eq_str (read family) "sot23-3")))
+      (then (gen_dual (inout p) li (Dual tr tf tw 1.90 2 1 1.30 2.90) d) (assign done true)))
+    (if (orb (buf_eq_str (read family) "sot23-5") (buf_eq_str (read family) "sot-23-5"))
+      (then (gen_sot23_5 (inout p) li (Dual tr tf tw 0.95 3 3 1.30 2.90) d) (assign done true)))
+    (if (orb (buf_eq_str (read family) "sot23-6") (buf_eq_str (read family) "sot-23-6"))
+      (then (gen_dual (inout p) li (Dual tr tf tw 0.95 3 3 1.30 2.90) d) (assign done true)))
+    (if (orb (buf_eq_str (read family) "sot223") (buf_eq_str (read family) "sot-223"))
+      (then (gen_tabbed (inout p) li (Dual (Tol 7.00 0.20) (Tol 0.95 0.15) (Tol 0.75 0.10) 2.30 3 1 3.50 6.50) (Tol 3.00 0.10) false d) (assign done true)))
+    (if (orb (buf_eq_str (read family) "sot89") (buf_eq_str (read family) "sot-89"))
+      (then (gen_tabbed (inout p) li (Dual (Tol 4.25 0.20) (Tol 0.90 0.15) (Tol 0.48 0.10) 1.50 3 1 2.50 4.50) (Tol 1.62 0.21) true d) (assign done true)))
+    (let (w half) (div32 n 2))
+    (let (w fh) (cast F64 half))
+    (if (buf_eq_str (read family) "soic")
+      (then
+        (if (orb (lt32 n 4) (eq32 (mod32 n 2) 1)) (then (return (gen_fail (inout p) li "soic needs pins=N, even and at least 4" (inout out)))))
+        (let (w pitch) (or_def (get s pitch) 1.27))
+        (let (w bx) (or_def (get s body) 3.9))
+        (var sp Tol (Tol 6.00 0.20))
+        (if (gtf64 bx 5.5) (then (assign sp (Tol 10.30 0.30))))
+        (gen_dual (inout p) li (Dual sp (Tol 0.83 0.20) (Tol 0.42 0.09) pitch half half bx (or_def (get s body_len) (addf64 (mulf64 pitch fh) 0.6))) d)
+        (assign done true)))
+    (var bw F64 0.0)
+    (if (buf_eq_str (read family) "tssop") (then (assign bw 4.40)))
+    (if (buf_eq_str (read family) "ssop") (then (assign bw 5.30)))
+    (if (buf_eq_str (read family) "msop") (then (assign bw 3.00)))
+    (if (gtf64 bw 0.0)
+      (then
+        (if (orb (lt32 n 4) (eq32 (mod32 n 2) 1)) (then (return (gen_fail (inout p) li "this family needs pins=N, even and at least 4" (inout out)))))
+        (let (w pitch) (or_def (get s pitch) 0.65))
+        (let (w bx) (or_def (get s body) bw))
+        (gen_dual (inout p) li (Dual (Tol (addf64 bx 1.90) 0.20) (Tol 0.60 0.15) (Tol (mulf64 pitch 0.42) 0.07) pitch half half bx (or_def (get s body_len) (addf64 (mulf64 pitch fh) 0.6))) d)
+        (assign done true)))
+    (if (orb (buf_eq_str (read family) "qfp") (buf_eq_str (read family) "lqfp"))
+      (then
+        (if (orb (lt32 n 8) (ne32 (mod32 n 4) 0)) (then (return (gen_fail (inout p) li "qfp needs pins=N, a multiple of 4 and at least 8" (inout out)))))
+        (gen_qfp (inout p) li s)
+        (assign done true)))
+    (if (buf_eq_str (read family) "qfn")
+      (then
+        (if (orb (lt32 n 4) (ne32 (mod32 n 4) 0)) (then (return (gen_fail (inout p) li "qfn needs pins=N, a multiple of 4" (inout out)))))
+        (gen_nolead (inout p) li s 4)
+        (assign done true)))
+    (if (buf_eq_str (read family) "dfn")
+      (then
+        (if (orb (lt32 n 2) (ne32 (mod32 n 2) 0)) (then (return (gen_fail (inout p) li "dfn needs pins=N, an even number" (inout out)))))
+        (gen_nolead (inout p) li s 2)
+        (assign done true)))
+    (if (orb (buf_eq_str (read family) "wlp") (orb (buf_eq_str (read family) "csp") (buf_eq_str (read family) "bga")))
+      (then
+        (var cols U32 (get s cols))
+        (if (eq32 cols 0) (then (assign cols 2)))
+        (if (orb (lt32 n 4) (ne32 (mod32 n cols) 0)) (then (return (gen_fail (inout p) li "wlp needs pins=N, at least 4 and a multiple of cols (2)" (inout out)))))
+        (if (gt32 (div32 n cols) 26) (then (return (gen_fail (inout p) li "wlp has at most 26 rows" (inout out)))))
+        (let (w pitch) (or_def (get s pitch) 0.4))
+        (let (w pad) (or_def (get s pad) (minf64 0.24 (subf64 pitch 0.15))))
+        (if (ltf64 (subf64 pitch pad) 0.126999) (then (return (gen_fail (inout p) li "the lands would be closer than 0.127 mm" (inout out)))))
+        (if (lef64 pad 0.0) (then (return (gen_fail (inout p) li "the pitch leaves no room for the lands" (inout out)))))
+        (gen_wlp (inout p) li s cols pitch pad)
+        (assign done true)))
+    (if (buf_eq_str (read family) "dip")
+      (then
+        (if (orb (lt32 n 4) (eq32 (mod32 n 2) 1)) (then (return (gen_fail (inout p) li "dip needs pins=N, even and at least 4" (inout out)))))
+        (gen_dip (inout p) li s)
+        (assign done true)))
+    (if (orb (buf_eq_str (read family) "header") (buf_eq_str (read family) "pinheader"))
+      (then
+        (var rows U32 (get s rows))
+        (if (eq32 rows 0) (then (assign rows 1)))
+        (if (gt32 rows 2) (then (return (gen_fail (inout p) li "header has rows=1 or rows=2" (inout out)))))
+        (if (eq32 n 0) (then (return (gen_fail (inout p) li "header needs pins=N, the positions of a row" (inout out)))))
+        (gen_header (inout p) li s rows)
+        (assign done true)))
+    (if (notb done) (then (return (gen_fail (inout p) li "the families are chip, sot23, sot23-5, sot23-6, sot223, sot89, soic, tssop, ssop, msop, qfn, dfn, qfp, lqfp, wlp, dip and header" (inout out)))))
+    (if (gen_overlap (read p) li) (then (return (gen_fail (inout p) li "with these dimensions the lands would touch" (inout out)))))
+    (buf_push_str (inout desc) "land, IPC density ")
+    (dbuf_push desc (str_get "MNL" d))
+    (let (w ds) (proj_intern_buf (inout p) (read desc)))
+    (let (w e) (dbuf_get (field p lib_fps) li))
+    (dbuf_set (field p lib_fps) li (setf e ref ds))
+    (return (pb_finish (inout p) li))))
+
+; SOT-23-5: as the six-lead one without the middle lead of the right row.
+(fn gen_sot23_5 (params (inout p Project) (w li U32) (w g Dual) (w d U32)) (ret Unit)
+  (body
+    (gen_dual (inout p) li g d)
+    (let (w n) (dbuf_len (field p lib_pads)))
+    (let (w last) (dbuf_get (field p lib_pads) (sub32 n 1)))
+    (let (w mid) (dbuf_get (field p lib_pads) (sub32 n 2)))
+    (dbuf_set (field p lib_pads) (sub32 n 2) (setf (setf last num (get mid num)) name (get mid name)))
+    (let (w _q) (dbuf_pop (field p lib_pads)))))
+
+; SOT-223 and SOT-89: the far lead is a tab, wider than the others. With `is_two` it is the
+; other end of pin 2.
+(fn gen_tabbed (params (inout p Project) (w li U32) (w g Dual) (w tab Tol) (w is_two Bool) (w d U32)) (ret Unit)
+  (body
+    (gen_dual (inout p) li g d)
+    (let (w q) (land_solve (get g span) tab (get g foot) 0.0 0.0 (by_density d 0.05 0.03 0.01)))
+    (let (w i) (sub32 (dbuf_len (field p lib_pads)) 1))
+    (var pd Pad (dbuf_get (field p lib_pads) i))
+    (if is_two
+      (then
+        (let (w two) (dbuf_get (field p lib_pads) (sub32 i 2)))
+        (assign pd (setf (setf pd num (get two num)) name (get two name)))))
+    (dbuf_set (field p lib_pads) i (setf pd h_nm (mm_to_nm (get q width))))))
+
+; Whether two lands of entry `li` overlap or one has no size.
+(fn gen_overlap (params (read p Project) (w li U32)) (ret Bool)
+  (body
+    (let (w n) (dbuf_len (field p lib_pads)))
+    (for (i 0..n)
+      (let (w a) (dbuf_get (field p lib_pads) i))
+      (if (ne32 (get a fp_idx) li) (then (continue)))
+      (if (orb (lei64 (get a w_nm) 0) (lei64 (get a h_nm) 0)) (then (return true)))
+      (for (j (add32 i 1) .. n)
+        (let (w b) (dbuf_get (field p lib_pads) j))
+        (if (ne32 (get b fp_idx) li) (then (continue)))
+        (let (w dx) (muli64 2 (i64_abs (subi64 (get a ox_nm) (get b ox_nm)))))
+        (let (w dy) (muli64 2 (i64_abs (subi64 (get a oy_nm) (get b oy_nm)))))
+        (if (andb (lti64 dx (addi64 (get a w_nm) (get b w_nm))) (lti64 dy (addi64 (get a h_nm) (get b h_nm)))) (then (return true)))))
+    (return false)))

@@ -1,0 +1,42 @@
+ok outline: 60.00 x 60.00 mm
+ok lib-gen: S23 family=sot23 pads=3 pins=3 density=N
+ok lib-gen: S235 family=sot23-5 pads=5 pins=5 density=N
+ok lib-gen: S223 family=sot223 pads=4 pins=4 density=N
+ok lib-gen: S89 family=sot89 pads=4 pins=3 density=N
+ok lib-gen: R0603 family=chip pads=2 pins=2 density=N
+ok lib-gen: Q16 family=qfn pads=17 pins=17 density=N
+ok lib-gen: S8 family=soic pads=8 pins=8 density=N
+ok lib-gen: H4 family=header pads=4 pins=4 density=N
+ok part: U1 S235
+ok part: U2 S89
+ok part: U3 Q16
+ok net: A (1 pins)
+ok net: B (1 pins)
+ok save: b.fragua
+read back True
+327N/C            U1    -1     A01X+003542Y+004311X0511Y0223R000S0
+327N/C            U1    -2     A01X+003542Y+003937X0511Y0223R000S0
+327N/C            U1    -3     A01X+003542Y+003563X0511Y0223R000S0
+327A              U1    -4     A01X+004332Y+003563X0511Y0223R000S0
+327B              U1    -5     A01X+004332Y+004311X0511Y0223R000S0
+327N/C            U2    -1     A01X+011140Y+012402X0687Y0255R000S0
+327N/C            U2    -2     A01X+011140Y+011811X0687Y0255R000S0
+327N/C            U2    -3     A01X+011140Y+011220X0687Y0255R000S0
+327N/C            U2    -2     A01X+012482Y+011811X0687Y0746R000S0
+327N/C            U3    -1     A01X+015207Y+016043X0256Y0098R000S0
+327N/C            U3    -2     A01X+015207Y+015846X0256Y0098R000S0
+327N/C            U3    -3     A01X+015207Y+015650X0256Y0098R000S0
+327N/C            U3    -4     A01X+015207Y+015453X0256Y0098R000S0
+327N/C            U3    -5     A01X+015453Y+015207X0098Y0256R000S0
+327N/C            U3    -6     A01X+015650Y+015207X0098Y0256R000S0
+327N/C            U3    -7     A01X+015846Y+015207X0098Y0256R000S0
+327N/C            U3    -8     A01X+016043Y+015207X0098Y0256R000S0
+327N/C            U3    -9     A01X+016289Y+015453X0256Y0098R000S0
+327N/C            U3    -10    A01X+016289Y+015650X0256Y0098R000S0
+327N/C            U3    -11    A01X+016289Y+015846X0256Y0098R000S0
+327N/C            U3    -12    A01X+016289Y+016043X0256Y0098R000S0
+327N/C            U3    -13    A01X+016043Y+016289X0098Y0256R000S0
+327N/C            U3    -14    A01X+015846Y+016289X0098Y0256R000S0
+327N/C            U3    -15    A01X+015650Y+016289X0098Y0256R000S0
+327N/C            U3    -16    A01X+015453Y+016289X0098Y0256R000S0
+327N/C            U3    -17    A01X+015748Y+015748X0669Y0669R000S0

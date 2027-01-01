@@ -1,0 +1,47 @@
+ok outline: 40.00 x 30.00 mm
+ok part: U1 key=C2040 pads=57 pins=57 fetched value=RP2040
+ok part: C1 key=C1525 pads=2 pins=2 fetched value=100nF
+ok part: R1 key=C25804 pads=2 pins=2 fetched value=10kΩ
+ok part: J1 key=C165948 pads=18 pins=16 fetched value=TYPE-C-31-M-12
+ok list-lib: 22 entries
+  r_0603  built-in
+  c_0603  built-in
+  led_0603  built-in
+  r_0805  built-in
+  c_0805  built-in
+  r_1206  built-in
+  sot23  built-in
+  soic8  built-in
+  qfn16  built-in
+  header_1x04_2.54mm  built-in
+  header_1x06_2.54mm  built-in
+  screw_term_5mm  built-in
+  esp32_s3_zero  built-in
+  lora_sx1262  built-in
+  C2040  pads=57  in this project
+  C1525  pads=2  in this project
+  C25804  pads=2  in this project
+  C165948  pads=18  in this project
+  C2040  src=lcsc pads=57 pins=57 lcsc=C2040 mpn=RP2040 jlc=Extended Part datasheet=https://atta.szlcsc.com/upload/public/pdf/source/20210621/C2040_96F425825606B7957D87DD32E2512CA9.pdf  RP2040 LQFN-56_L7.0-W7.0-P0.4-EP
+  C1525  src=lcsc pads=2 pins=2 lcsc=C1525 mpn=CL05B104KO5NNNC jlc=Basic Part datasheet=https://item.szlcsc.com/15869.html  CL05B104KO5NNNC 100nF (104) ±10% 16V C0402
+  C25804  src=lcsc pads=2 pins=2 lcsc=C25804 mpn=0603WAF1002T5E jlc=Basic Part datasheet=https://www.mouser.in/datasheet/2/447/PYu_RT_1_to_0_01_RoHS_L_11-1669912.pdf  0603WAF1002T5E 10KΩ (1002) ±1% R0603
+  C165948  src=lcsc pads=18 pins=16 lcsc=C165948 mpn=TYPE-C-31-M-12 jlc=Extended Part datasheet=https://item.szlcsc.com/datasheet/TYPE-C-31-M-12/177331.html?spm=sc.gbn.xds.a___sc.gbn.hd.ss&lcsc_vid=RgMNUVYEQARbV1xTElVcVwIAFFBXVwBfEQdfX1UCRAcxVlNTQFBcUlFXT1hYVTsOAxUeFF5JWA0NAgAHWQIASA%3D%3D  TYPE-C-31-M-12 USB-C_SMD-TYPE-C-31-M-12_1
+ok pack: b.zip (9092 bytes, 17 fab files)
+ok save: b.fragua
+G90
+T1
+X29.100Y21.206
+X34.900Y21.206
+M30
+Designator,Val,Package,Mid X,Mid Y,Rotation,Layer
+U1,RP2040,C2040,20.0000,15.0000,0.00,top
+C1,100nF,C1525,10.0000,10.0000,0.00,top
+R1,10kΩ,C25804,10.0000,20.0000,180.00,bottom
+J1,TYPE-C-31-M-12,C165948,32.0000,20.0000,0.00,top
+Comment,Designator,Footprint,LCSC Part #,Manufacturer,MPN,Quantity
+RP2040,U1,C2040,C2040,Raspberry Pi(树莓派),RP2040,1
+100nF,C1,C1525,C1525,SAMSUNG(三星),CL05B104KO5NNNC,1
+10kΩ,R1,C25804,C25804,UNI-ROYAL(厚声),0603WAF1002T5E,1
+TYPE-C-31-M-12,J1,C165948,C165948,韩国韩荣,TYPE-C-31-M-12,1
+0
+16
