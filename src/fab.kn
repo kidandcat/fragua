@@ -1,11 +1,10 @@
-; Fragua 2.0 fab-ready multilayer manufacturing exporter (100% Pure Kernite):
+; Fragua 3.0 fab-ready multilayer manufacturing exporter (100% Pure Kernite):
 ;   - Dynamic N-layer Gerber RS-274X / X2 (F.Cu, In1.Cu, In2.Cu, ..., B.Cu)
 ;     with real G36*/G37* copper planes, %LPC*% clearance cutouts, keepout voids,
 ;     and 4-spoke thermal reliefs (%LPD*%)
 ;   - F.Mask, B.Mask, F.SilkS, B.SilkS, F.Paste, B.Paste, Edge.Cuts
 ;   - Excellon PTH & NPTH drill files (METRIC, LZ, 000.000)
 ;   - JLCPCB BOM CSV, CPL/Pick-and-Place CSV, Netlist, IPC-D-356, Mechanical DXF R12
-;   - Inline Board SVG (for MCP fragua_screenshot)
 ;   - Standard PKZIP archive writer using std/deflate.kn + IEEE CRC-32
 
 (import "github.com/kidandcat/kernite/std/deflate.kn")
@@ -692,54 +691,6 @@
       (dxf_push_line (inout out) cl (get r min_x) (get r max_y) (get r min_x) (get r min_y)))
     (buf_push_str (inout out) "0\nENDSEC\n0\nEOF\n")))
 
-; ---- Inline Board SVG (for MCP fragua_screenshot) ---------------------------
-
-(fn fab_write_svg (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
-  (body
-    (let (w ow) (get p outline_w_nm))
-    (let (w oh) (get p outline_h_nm))
-    (buf_push_str (inout out) "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-2 -2 ")
-    (buf_push_nm_mm (inout out) (addi64 ow 4000000) 2)
-    (dbuf_push out ' ')
-    (buf_push_nm_mm (inout out) (addi64 oh 4000000) 2)
-    (buf_push_str (inout out) "\" style=\"background:#0b0f17\">\n")
-    (buf_push_str (inout out) "<rect x=\"0\" y=\"0\" width=\"")
-    (buf_push_nm_mm (inout out) ow 2)
-    (buf_push_str (inout out) "\" height=\"")
-    (buf_push_nm_mm (inout out) oh 2)
-    (buf_push_str (inout out) "\" fill=\"#121720\" stroke=\"#d99b4e\" stroke-width=\"0.25\"/>\n")
-    ; Traces
-    (let (w ntr) (dbuf_len (field p traces)))
-    (for (i 0..ntr)
-      (let (w tr) (dbuf_get (field p traces) i))
-      (var col Str "#f59e0b")
-      (if (ne32 (get tr layer) 0) (then (assign col "#38bdf8")))
-      (buf_push_str (inout out) "<line x1=\"")
-      (buf_push_nm_mm (inout out) (get tr x1_nm) 3)
-      (buf_push_str (inout out) "\" y1=\"")
-      (buf_push_nm_mm (inout out) (subi64 oh (get tr y1_nm)) 3)
-      (buf_push_str (inout out) "\" x2=\"")
-      (buf_push_nm_mm (inout out) (get tr x2_nm) 3)
-      (buf_push_str (inout out) "\" y2=\"")
-      (buf_push_nm_mm (inout out) (subi64 oh (get tr y2_nm)) 3)
-      (buf_push_str (inout out) "\" stroke=\"")
-      (buf_push_str (inout out) col)
-      (buf_push_str (inout out) "\" stroke-width=\"")
-      (buf_push_nm_mm (inout out) (get tr width_nm) 3)
-      (buf_push_str (inout out) "\" stroke-linecap=\"round\"/>\n"))
-    ; Vias
-    (let (w nvi) (dbuf_len (field p vias)))
-    (for (i 0..nvi)
-      (let (w v) (dbuf_get (field p vias) i))
-      (buf_push_str (inout out) "<circle cx=\"")
-      (buf_push_nm_mm (inout out) (get v x_nm) 3)
-      (buf_push_str (inout out) "\" cy=\"")
-      (buf_push_nm_mm (inout out) (subi64 oh (get v y_nm)) 3)
-      (buf_push_str (inout out) "\" r=\"")
-      (buf_push_nm_mm (inout out) (divi64 (get v diam_nm) 2) 3)
-      (buf_push_str (inout out) "\" fill=\"#cbd5e1\"/>\n"))
-    (buf_push_str (inout out) "</svg>\n")))
-
 ; ---- BOM CSV, CPL/Pick-and-Place CSV, Netlist, IPC-D-356, README ------------
 
 (fn csv_push_span (params (read p Project) (w sp StrSpan) (inout out (DynBuf U8))) (ret Unit)
@@ -879,7 +830,7 @@
 
 (fn fab_write_readme (params (read p Project) (inout out (DynBuf U8))) (ret Unit)
   (body
-    (buf_push_str (inout out) "Fragua 2.0 Manufacturing Pack (100% Pure Kernite)\nSoftware: Fragua ")
+    (buf_push_str (inout out) "Fragua 3.0 Manufacturing Pack (100% Pure Kernite)\nSoftware: Fragua ")
     (buf_push_str (inout out) FRAGUA_VERSION)
     (buf_push_str (inout out) "\nProject: ")
     (proj_span_push (read p) (get p name) (inout out))

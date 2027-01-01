@@ -1,4 +1,4 @@
-; Fragua 2.0 fine-pitch autorouter: negotiated congestion (PathFinder) on a
+; Fragua 3.0 fine-pitch autorouter: negotiated congestion (PathFinder) on a
 ; configurable fine grid. Used for narrow / dense boards where the 0.50 mm
 ; lattice of router.kn cannot even enter between two pads.
 ;   - Any grid step (typ. 0.05 mm) with true round-corner clearances.

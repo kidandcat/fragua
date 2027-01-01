@@ -16,7 +16,7 @@ What changed and why.
 ## How to verify
 
 - [ ] `make check` and `make test` pass.
-- [ ] End-to-end check on a real board (`route` / `drc` / `pack` / `render-png`).
+- [ ] End-to-end check on a real board (`route` / `drc` / `pack` / `render`).
 
 ## Notes for reviewers
 

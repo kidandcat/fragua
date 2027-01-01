@@ -18,7 +18,7 @@ hit a wall on?
 **Sketch of the solution (optional)**
 
 If you already have an idea: a few sentences on what the DSL command,
-MCP tool, or UI control might look like.
+or MCP tool might look like.
 
 **Out of scope reminder**
 

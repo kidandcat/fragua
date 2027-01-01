@@ -1,10 +1,11 @@
-; Fragua 2.0 — MCP JSON-RPC 2.0 Stdio Server (100% Pure Kernite)
+; Fragua 3.0 — MCP JSON-RPC 2.0 Stdio Server (100% Pure Kernite)
 ; Exposes: fragua_script, fragua_help, fragua_status, fragua_state,
-; fragua_drc, fragua_route, fragua_stitch, fragua_si, fragua_screenshot,
+; fragua_drc, fragua_route, fragua_stitch, fragua_si, fragua_render, fragua_screenshot,
 ; fragua_pack, fragua_save.
 
 (import "github.com/kidandcat/kernite/std/io.kn")
 (import "github.com/kidandcat/kernite/std/json.kn")
+(import "render.kn")
 (import "script.kn")
 
 (fn mcp_push_json_escaped_buf (params (read s (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
@@ -56,6 +57,110 @@
     (if is_error (then (buf_push_str (inout out) ",\"isError\":true")))
     (buf_push_str (inout out) "}}")))
 
+(fn mcp_push_base64 (params (read b (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w abc) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    (let (w n) (dbuf_len b))
+    (var i U32 0)
+    (while (lt32 i n)
+      (let (w left) (sub32 n i))
+      (var v U32 (shl32 (u8_to_u32 (dbuf_get b i)) 16))
+      (if (gt32 left 1) (then (assign v (or32 v (shl32 (u8_to_u32 (dbuf_get b (add32 i 1))) 8)))))
+      (if (gt32 left 2) (then (assign v (or32 v (u8_to_u32 (dbuf_get b (add32 i 2)))))))
+      (dbuf_push out (str_get abc (shr32 v 18)))
+      (dbuf_push out (str_get abc (and32 (shr32 v 12) 63)))
+      (if (gt32 left 1)
+        (then (dbuf_push out (str_get abc (and32 (shr32 v 6) 63))))
+        (else (dbuf_push out '=')))
+      (if (gt32 left 2)
+        (then (dbuf_push out (str_get abc (and32 v 63))))
+        (else (dbuf_push out '=')))
+      (assign i (add32 i 3)))))
+
+; Turns the tool arguments into `key=value` render options. Returns false on the first bad one.
+(fn mcp_render_opts (params (read p Project) (read doc JsonDoc) (w args U32) (inout o RenderOpts) (inout err (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 args FRAGUA_NONE) (then (return true)))
+    (var ok Bool true)
+    (for (k 0..7)
+      (var key Str "view")
+      (if (eq32 k 1) (then (assign key "width")))
+      (if (eq32 k 2) (then (assign key "scale")))
+      (if (eq32 k 3) (then (assign key "crop")))
+      (if (eq32 k 4) (then (assign key "net")))
+      (if (eq32 k 5) (then (assign key "marks")))
+      (if (eq32 k 6) (then (assign key "refs")))
+      (match (json_obj_get_str (read doc) args key)
+        (None)
+        ((Some v)
+          (let (1 tok) (dbuf_new U8 32))
+          (buf_push_str (inout tok) key)
+          (dbuf_push tok '=')
+          (match (json_as_bool (read doc) v)
+            ((Some b) (buf_push_bool (inout tok) b))
+            (None
+              (if (notb (json_str_push (read doc) v (inout tok)))
+                (then (let (w _n) (json_num_push (read doc) v (inout tok)))))))
+          (if (notb (render_parse_opt (read p) (read tok) (StrSpan 0 (dbuf_len tok)) (inout o)))
+            (then
+              (assign ok false)
+              (buf_push_str (inout err) "bad render option: ")
+              (buf_push_buf (inout err) (read tok))))
+          (dbuf_free tok)))
+      (if (notb ok) (then (break))))
+    (return ok)))
+
+; fragua_render returns an MCP image (and writes `path` if given); fragua_screenshot returns SVG text.
+(fn mcp_render (params (inout p Project) (read doc JsonDoc) (w args U32) (w as_text Bool) (read id_raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 msg) (dbuf_new U8 256))
+    (let (1 img) (dbuf_new U8 65536))
+    (let (1 pth) (dbuf_new U8 64))
+    (defer (dbuf_free pth) (dbuf_free img) (dbuf_free msg))
+    (var o RenderOpts (render_opts_default))
+    (if (notb (mcp_render_opts (read p) (read doc) args (inout o) (inout msg)))
+      (then
+        (mcp_wrap_tool_text (read id_raw) (read msg) true (inout out))
+        (return)))
+    (if as_text
+      (then
+        (let (w ok) (render_board (inout p) o true (inout img)))
+        (if (notb ok) (then (buf_push_str (inout img) "view=all needs fragua_render with a path")))
+        (mcp_wrap_tool_text (read id_raw) (read img) (notb ok) (inout out))
+        (return)))
+    (if (ne32 args FRAGUA_NONE)
+      (then
+        (match (json_obj_get_str (read doc) args "path")
+          (None)
+          ((Some pn) (let (w _ok) (json_str_push (read doc) pn (inout pth)))))))
+    (if (gt32 (dbuf_len pth) 0)
+      (then
+        (buf_push_str (inout msg) "wrote ")
+        (if (notb (render_to_file (inout p) o (read pth) (inout msg)))
+          (then
+            (mcp_wrap_tool_text (read id_raw) (read msg) true (inout out))
+            (return)))))
+    ; view=all only goes to files; anything else also comes back as a picture
+    (var has_img Bool false)
+    (if (ne32 (get o view) RD_ALL)
+      (then
+        (assign has_img (render_board (inout p) o false (inout img)))
+        (if (notb has_img) (then (buf_push_str (inout msg) "image too large; lower width or scale")))))
+    (if (notb has_img)
+      (then
+        (let (w is_err) (orb (ne32 (get o view) RD_ALL) (eq32 (dbuf_len pth) 0)))
+        (if (eq32 (dbuf_len msg) 0) (then (buf_push_str (inout msg) "view=all needs a path")))
+        (mcp_wrap_tool_text (read id_raw) (read msg) is_err (inout out))
+        (return)))
+    (if (get o marks) (then (drc_format_detail (read p) (inout msg))))
+    (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
+    (buf_push_buf (inout out) (read id_raw))
+    (buf_push_str (inout out) ",\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"")
+    (mcp_push_base64 (read img) (inout out))
+    (buf_push_str (inout out) "\"},{\"type\":\"text\",\"text\":")
+    (mcp_push_json_escaped_buf (read msg) (inout out))
+    (buf_push_str (inout out) "}]}}")))
+
 (fn mcp_handle_doc (params (inout p Project) (read doc JsonDoc) (inout out (DynBuf U8))) (ret Bool)
   (body
     (dbuf_clear out)
@@ -77,7 +182,7 @@
       (then
         (buf_push_str (inout out) "{\"jsonrpc\":\"2.0\",\"id\":")
         (buf_push_buf (inout out) (read id_raw))
-        (buf_push_str (inout out) ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fragua\",\"version\":\"2.0.0\"}}}")
+        (buf_push_str (inout out) ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fragua\",\"version\":\"3.0.0\"}}}")
         (return true)))
 
     (if (buf_eq_str (read method) "ping")
@@ -100,7 +205,8 @@
         (buf_push_str (inout out) "{\"name\":\"fragua_route\",\"description\":\"Run deterministic N-layer 45-degree A* autorouter, GND/power stitching, and DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_stitch\",\"description\":\"Place thermal and GND stitching vias on copper pours/planes and run DRC.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"grid\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_si\",\"description\":\"Compute closed-form IPC-2141 microstrip/stripline Z0 and signal integrity audit.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
-        (buf_push_str (inout out) "{\"name\":\"fragua_screenshot\",\"description\":\"Render a vector SVG preview of the current multilayer PCB layout.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_render\",\"description\":\"Draw the board as a PNG image: sides, parts, copper layers, DRC errors numbered in place and unjoined nets as dashed lines. Returns the image, and also writes it when path is given (view=all needs path: one file per view).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Optional .png or .svg file to write\"},\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
+        (buf_push_str (inout out) "{\"name\":\"fragua_screenshot\",\"description\":\"Same drawing as fragua_render, returned as SVG text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"view\":{\"type\":\"string\",\"description\":\"top (default), bottom, copper (all layers) or a copper layer name such as In1.Cu\"},\"width\":{\"type\":\"number\",\"description\":\"Image width in px\"},\"scale\":{\"type\":\"number\",\"description\":\"px per mm\"},\"crop\":{\"type\":\"string\",\"description\":\"x0,y0,x1,y1 in mm\"},\"net\":{\"type\":\"string\",\"description\":\"Net to highlight\"},\"marks\":{\"type\":\"boolean\"},\"refs\":{\"type\":\"boolean\"}}}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_pack\",\"description\":\"Export fab-ready ZIP (N-layer Gerbers RS-274X with planes & thermal reliefs, Excellon, DXF, IPC-356, BOM, CPL).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
         (buf_push_str (inout out) "{\"name\":\"fragua_save\",\"description\":\"Save the project JSON (.fragua) to disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}")
         (buf_push_str (inout out) "]}}")
@@ -191,10 +297,9 @@
             (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
             (return true)))
 
-        (if (buf_eq_str (read tname) "fragua_screenshot")
+        (if (orb (buf_eq_str (read tname) "fragua_render") (buf_eq_str (read tname) "fragua_screenshot"))
           (then
-            (fab_write_svg (read p) (inout reply))
-            (mcp_wrap_tool_text (read id_raw) (read reply) false (inout out))
+            (mcp_render (inout p) (read doc) args_node (buf_eq_str (read tname) "fragua_screenshot") (read id_raw) (inout out))
             (return true)))
 
         (if (buf_eq_str (read tname) "fragua_script")

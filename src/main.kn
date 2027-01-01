@@ -1,9 +1,8 @@
-; Fragua 2.0 (100% Pure Kernite) — Unified CLI & MCP Agent Server.
-; Subcommands: help, demo, script, drc, route, pack, render-png, mcp.
+; Fragua 3.0 (100% Pure Kernite) — Unified CLI & MCP Agent Server.
+; Subcommands: help, demo, script, drc, si, route, pack, render, mcp.
 
 (import "github.com/kidandcat/kernite/std/io.kn")
 (import "github.com/kidandcat/kernite/std/fs.kn")
-(import "github.com/kidandcat/kernite/std/ui_sw.kn")
 (import "model.kn")
 (import "library.kn")
 (import "drc.kn")
@@ -12,13 +11,13 @@
 (import "fab.kn")
 (import "script.kn")
 (import "mcp.kn")
-(import "ui_app.kn")
+(import "render.kn")
 
 (fn print_cli_help (params) (ret Unit)
   (body
-    (stdout_write_str "Fragua 2.0 (100% Pure Kernite — Zero GC/RC, Zero External Deps)\n")
+    (stdout_write_str "Fragua 3.0 (100% Pure Kernite — Zero GC/RC, Zero External Deps)\n")
     (stdout_write_str "AI-native PCB design engine: Schematic, Netlist, N-Layer DRC/ERC, 45-deg A* Autorouter,\n")
-    (stdout_write_str "Copper Planes/Thermal Reliefs/Stitching, SI/Z0 Audit, Gerber/Excellon/DXF/IPC-356/ZIP, MCP & std/ui.\n\n")
+    (stdout_write_str "Copper Planes/Thermal Reliefs/Stitching, SI/Z0 Audit, Gerber/Excellon/DXF/IPC-356/ZIP, PNG/SVG renders & MCP.\n\n")
     (stdout_write_str "Usage:\n")
     (stdout_write_str "  fragua help                                 Show CLI usage & script reference\n")
     (stdout_write_str "  fragua demo [out.zip] [out.png]             Build, route, DRC & pack ESP32-S3 LoRa demo\n")
@@ -26,7 +25,9 @@
     (stdout_write_str "  fragua drc <board.fragua|demo>              Run deterministic N-layer DRC + ERC\n  fragua si <board.fragua|demo>               Run closed-form impedance & SI audit\n")
     (stdout_write_str "  fragua route <board.fragua> [out.fragua]    Auto-route board & run DRC\n")
     (stdout_write_str "  fragua pack <board.fragua|demo> <out.zip>   Export fab-ready ZIP (Gerber/Excellon/BOM/CPL)\n")
-    (stdout_write_str "  fragua render-png <board|demo> <out.png>    Render Fragua Desktop UI PNG via std/ui_sw\n")
+    (stdout_write_str "  fragua render <board|demo> <out.png|.svg> [view=top|bottom|copper|<LAYER>|all] [width=<PX>]\n")
+    (stdout_write_str "                [scale=<PX/MM>] [crop=<x0,y0,x1,y1>] [net=<NET>] [marks=on|off] [refs=on|off]\n")
+    (stdout_write_str "                                             Draw the board with its DRC errors & unjoined nets\n")
     (stdout_write_str "  fragua mcp [board.fragua|demo]              Run MCP JSON-RPC 2.0 stdio server\n\n")
     (stdout_write_str (script_usage_text))))
 
@@ -44,21 +45,6 @@
         (let (1 res) (project_from_json (read raw)))
         (dbuf_free raw)
         (return res)))))
-
-(fn render_ui_to_png (params (1 p Project) (read out_path (DynBuf U8)) (w width U32) (w height U32)) (ret Bool)
-  (body
-    (let (1 app) (fragua_ui_init_with_project p (cast I32 width) (cast I32 height)))
-    (defer (fragua_ui_free app))
-    ; Frame 1 computes exact Flexbox canvas dimensions; Frame 2 fits camera & renders final layout
-    (fragua_ui_frame (inout app))
-    (set! app cam_fitted false)
-    (fragua_ui_frame (inout app))
-    (let (1 fb) (ui_sw_fb_new width height))
-    (let (1 png) (dbuf_new U8 65536))
-    (defer (dbuf_free png) (ui_sw_fb_free fb))
-    (ui_sw_render (read (field app ctx)) (inout fb))
-    (ui_sw_encode_png (read fb) (inout png))
-    (return (res_unit_is_ok (fs_write_file_all_buf (read out_path) (read png))))))
 
 (fn main (params) (ret U32)
   (body
@@ -111,47 +97,58 @@
             (match (cli_arg 3)
               ((Err _) (project_free p) (return 1))
               ((Ok png_path)
-                (let (w ok) (render_ui_to_png p (read png_path) 1440 900))
-                (if ok
-                  (then
-                    (stdout_write_str "wrote UI PNG: ")
-                    (stdout_writeln_buf (read png_path))
-                    (dbuf_free png_path)
-                    (if (gt32 errs 0) (then (return 1)))
-                    (return 0))
-                  (else
-                    (stderr_writeln_str "error: failed to write UI PNG")
-                    (dbuf_free png_path)
-                    (return 1))))))
+                (let (1 rep) (dbuf_new U8 128))
+                (let (w ok) (render_to_file (inout p) (render_opts_default) (read png_path) (inout rep)))
+                (if ok (then (stdout_write_str "wrote render: ")))
+                (stdout_write_buf (read rep))
+                (dbuf_free rep)
+                (dbuf_free png_path)
+                (project_free p)
+                (if (orb (notb ok) (gt32 errs 0)) (then (return 1)))
+                (return 0))))
           (else
             (project_free p)
             (if (gt32 errs 0) (then (return 1)))
             (return 0)))))
 
-    (if (cli_arg_eq 1 "render-png")
+    ; `render-png` is the 2.x name of the same command
+    (if (orb (cli_arg_eq 1 "render") (cli_arg_eq 1 "render-png"))
       (then
         (if (lt32 argc 4)
           (then
-            (stderr_writeln_str "usage: fragua render-png <board.fragua|demo> <out.png>")
+            (stderr_writeln_str "usage: fragua render <board.fragua|demo> <out.png|out.svg> [view=top|bottom|copper|<LAYER>|all] [width=] [scale=] [crop=x0,y0,x1,y1] [net=] [marks=on|off] [refs=on|off]")
             (return 1)))
         (let (1 src_path) (dbuf_new U8 128))
-        (let (1 png_path) (dbuf_new U8 128))
-        (defer (dbuf_free png_path) (dbuf_free src_path))
+        (let (1 out_path) (dbuf_new U8 128))
+        (let (1 rep) (dbuf_new U8 256))
+        (defer (dbuf_free rep) (dbuf_free out_path) (dbuf_free src_path))
         (let (w _a) (cli_arg_push 2 (inout src_path)))
-        (let (w _b) (cli_arg_push 3 (inout png_path)))
+        (let (w _b) (cli_arg_push 3 (inout out_path)))
         (match (load_project_arg (read src_path))
           ((Err _)
             (stderr_writeln_str "error: failed to load board")
             (return 1))
           ((Ok p)
-            (if (render_ui_to_png p (read png_path) 1440 900)
+            (var o RenderOpts (render_opts_default))
+            (var bad U32 0)
+            (let (1 tok) (dbuf_new U8 64))
+            (for (k 4..argc)
+              (dbuf_clear tok)
+              (let (w _t) (cli_arg_push k (inout tok)))
+              (if (notb (render_parse_opt (read p) (read tok) (StrSpan 0 (dbuf_len tok)) (inout o)))
+                (then
+                  (stderr_write_str "error: bad render option: ")
+                  (stderr_writeln_buf (read tok))
+                  (assign bad 1)
+                  (break))))
+            (dbuf_free tok)
+            (if (eq32 bad 0)
               (then
-                (stdout_write_str "wrote ")
-                (stdout_writeln_buf (read png_path))
-                (return 0))
-              (else
-                (stderr_writeln_str "error: failed to write PNG")
-                (return 1)))))))
+                (if (render_to_file (inout p) o (read out_path) (inout rep))
+                  (then (stdout_write_str "wrote ") (stdout_write_buf (read rep)))
+                  (else (stderr_write_str "error: ") (stderr_write_buf (read rep)) (assign bad 1)))))
+            (project_free p)
+            (return bad)))))
 
     (if (cli_arg_eq 1 "pack")
       (then

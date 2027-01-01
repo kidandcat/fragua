@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>fragua — AI-native PCB design engine</title>
+  <meta name="description" content="A command-line and MCP engine that lets an AI agent design a PCB: schematic, placement, routing, DRC, renders and a fab-ready zip.">
+  <meta property="og:title" content="fragua — AI-native PCB design engine">
+  <meta property="og:description" content="Schematic, placement, routing, DRC, renders and a fab-ready zip, from a script or an AI agent.">
+  <meta property="og:url" content="https://kidandcat.github.io/fragua/">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230e1116'/%3E%3Crect x='2' y='2' width='12' height='12' rx='2' fill='none' stroke='%23d6905b' stroke-width='1.5'/%3E%3Ccircle cx='5' cy='8' r='1' fill='%23d6905b'/%3E%3Ccircle cx='11' cy='8' r='1' fill='%23d6905b'/%3E%3Cline x1='5' y1='8' x2='11' y2='8' stroke='%23d6905b' stroke-width='0.7'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <style>
+    .page { max-width: 920px; margin: 0 auto; padding: 48px 24px 80px; }
+    .page h1 { font-size: 40px; line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 16px; }
+    .page h2 { margin: 48px 0 12px; }
+    .page img { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 8px; margin: 20px 0; }
+    .page pre { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; overflow-x: auto; font-family: var(--mono); font-size: 14px; }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span>fragua</span></div>
+  <nav class="topbar-links">
+    <a href="#how">how it works</a>
+    <a href="#install">install</a>
+    <a class="github-link" href="blog/">Blog</a>
+    <a class="github-link" href="https://github.com/kidandcat/fragua">GitHub →</a>
+  </nav>
+</header>
+<main class="page">
+  <h1>Your AI agent designs the PCB. You check the pictures.</h1>
+  <p>Fragua is a PCB design engine driven by a small script language or by MCP. It places and routes the board, checks it, draws it, and writes the zip a manufacturer needs. It is one local program: no graphical interface, no account, no other CAD tool behind it.</p>
+  <img src="img/esp32-lora-4l.png" alt="Render of the top side of a 4-layer ESP32 LoRa board">
+
+  <h2 id="how">How it works</h2>
+<pre>outline 50 30 radius=2
+layer 4l
+part U1 qfn16 x=25 y=15 value=MCU
+part R1 r_0603 x=12 y=15 value=10k
+net GND U1.EP R1.1
+net SIG U1.1 R1.2
+pour GND layer=In1.Cu relief=spokes4 stitch=true
+route
+drc
+render board.png view=all
+pack board-fab.zip
+save board.fragua</pre>
+  <p>Renders cover both sides and each copper layer, as PNG or SVG. Rule errors are numbered on the board, and nets that are not joined get a dashed line:</p>
+  <img src="img/marked-errors.png" alt="Render of a board with four unjoined nets marked">
+
+  <h2 id="install">Install</h2>
+  <p>Download a binary for macOS or Linux from the <a href="https://github.com/kidandcat/fragua/releases/latest">latest release</a>, or build it from source as described in the <a href="https://github.com/kidandcat/fragua#build-test--run">README</a>.</p>
+<pre>fragua demo demo-fab.zip demo.png   # build, route, check and draw the sample board
+fragua mcp board.fragua             # MCP server for your agent
+fragua help                         # every command</pre>
+
+  <h2>Older versions</h2>
+  <p>Fragua 1.x was written in Go and had a browser interface. Its code is in the <a href="https://github.com/kidandcat/fragua/tree/legacy/1.x">legacy/1.x</a> branch. Blog posts from before 2027 describe that version.</p>
+</main>
+<footer>
+  <div><a href="https://github.com/kidandcat/fragua">github.com/kidandcat/fragua</a> <span class="dot">·</span> <span>MIT license</span></div>
+</footer>
+</body>
+</html>

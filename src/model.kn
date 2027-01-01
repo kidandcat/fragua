@@ -1,4 +1,4 @@
-; Fragua 2.0 core data model: Schematic, Netlist, Net Classes, Multilayer Stackup
+; Fragua 3.0 core data model: Schematic, Netlist, Net Classes, Multilayer Stackup
 ; (2, 4, and N copper layers), Footprints, Copper Pours/Planes with Thermal Reliefs
 ; & Stitching Policies, Keepouts, Rule Areas, fixed-point nanometre geometry, and JSON.
 ; 100% pure Kernite, zero GC/RC, deterministic linear ownership (0 leaks).
@@ -9,7 +9,7 @@
 
 ; ---- Constants --------------------------------------------------------------
 
-(const FRAGUA_VERSION Str "2.0.0")
+(const FRAGUA_VERSION Str "3.0.0")
 (const FRAGUA_NONE U32 0xFFFFFFFF)
 (const NM_PER_MM I64 1000000)
 
@@ -1084,7 +1084,7 @@
   (body
     (buf_push_str (inout out) "{\"name\":")
     (json_push_escaped_span (read p) (get p name) (inout out))
-    (buf_push_str (inout out) ",\"version\":\"2.0.0\",\"fab_preset\":")
+    (buf_push_str (inout out) ",\"version\":\"3.0.0\",\"fab_preset\":")
     (json_push_escaped_span (read p) (get p fab_preset) (inout out))
     (buf_push_str (inout out) ",\"rules\":{\"min_clearance_nm\":")
     (buf_push_i64 (inout out) (get (field p rules) min_clearance_nm))

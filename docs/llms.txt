@@ -1,0 +1,18 @@
+# fragua
+
+> PCB design engine for AI agents. One native binary with a script language and an
+> MCP stdio server: schematic, placement, routing, DRC/ERC, PNG/SVG renders and
+> fab-ready Gerber + drill + BOM + CPL packs. No graphical interface, no HTTP server.
+
+```sh
+fragua help                                # commands and full script reference
+fragua mcp board.fragua                    # MCP server on stdio
+fragua script design.txt                   # run a script
+fragua drc board.fragua                    # exit code 1 if there are errors
+fragua render board.fragua out.png view=all
+fragua pack board.fragua fab.zip
+```
+
+- [README](https://github.com/kidandcat/fragua/blob/master/README.md)
+- [Releases](https://github.com/kidandcat/fragua/releases/latest)
+- Fragua 1.x (Go, browser interface): branch `legacy/1.x`

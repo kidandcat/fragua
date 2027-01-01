@@ -1,8 +1,8 @@
-; Fragua 2.0 — Agent-Native Command Script Engine (DSL)
+; Fragua 3.0 — Agent-Native Command Script Engine (DSL)
 ; Verbs: outline, layer, part, place, move, rotate, net, pour, auto-pour,
 ; clear-pour, stitch, trace, via, keepout, rule-area, class, fab-rules, hole,
 ; silk-line, clear-route, clear-net, auto-place, route, drc, erc, impedance,
-; si-check, list-lib, status, pack, pack-dxf, save, help. 100% pure Kernite.
+; si-check, list-lib, status, pack, pack-dxf, render, save, help. 100% pure Kernite.
 
 (import "github.com/kidandcat/kernite/std/fs.kn")
 (import "model.kn")
@@ -12,10 +12,11 @@
 (import "fineroute.kn")
 (import "si.kn")
 (import "fab.kn")
+(import "render.kn")
 
 (fn script_usage_text (params) (ret Str)
   (body
-    (return "Fragua 2.0 (100% Kernite) Script Reference:\n  outline <W_mm> <H_mm> [radius=<R>]         Set board outline\n  layer list|2l|4l|add <NAME> [kind] [net=]  Inspect or configure N-layer stackup\n  layer 4l [in1=GND] [in2=+3V3|signal] [prepreg=0.21] [core=1.065]\n                                             4L stackup; in2=signal keeps In2 for tracks\n  part <REF> <KEY> [x= y= rot= value= lcsc= mpn=]\n                                             Add symbol+footprint (see list-lib)\n  part <REF> custom [footprint=<NAME>] [body=<W>x<H>] [kind=ic|r|c|l|led|conn] [side=top|bottom]\n                                             Add an empty part; define its copper with `pad`\n  pad <REF> <NUM> <x> <y> <w> <h> [name=] [role=] [layer=F.Cu|B.Cu|all] [drill=]\n                                             Add one pad (mm, footprint axes) to a custom part\n  place <REF> <X_mm> <Y_mm> [rot=<D>]        Place & pin footprint\n  move <REF> <X_mm> <Y_mm>                   Move footprint\n  rotate <REF> <DEG>                         Rotate footprint\n  net <NAME> <REF.PIN>... [width= clearance= z0= pair= class=]\n                                             Connect pads/pins & configure net rules\n  pour <NET> [layer=B.Cu] [relief=spokes4|solid] [spoke=] [gap=] [stitch=true|false] [pitch=]\n                                             Add copper pour / plane\n  auto-pour [NET]                            Add default GND/net copper pours\n  clear-pour                                 Remove all copper pours\n  stitch [grid=true|false]                   Place thermal + GND stitching vias\n  trace <NET> <x1> <y1> <x2> <y2> [layer=F.Cu] [width=]\n                                             Add manual copper trace segment\n  via <NET> <x> <y> [drill=] [dia=]          Add manual through-hole via\n  keepout <x1> <y1> <x2> <y2> [no_copper=true] [no_place=true] [label=KO] [layers=In1.Cu,B.Cu]\n                                             Add copper/placement keepout zone (all layers by default)\n  rule-area <NAME> <x1> <y1> <x2> <y2> [clearance=] [width=]\n                                             Add regional DRC override area\n  class <NAME> [width=] [clearance=] [impedance=]\n                                             Define named net class\n  fab-rules jlcpcb-2l|jlcpcb-4l              Apply fab manufacturing rules preset\n  rules [clearance=] [edge=] [min-width=] [width=] [drill=] [annular=] [hole=] [body-gap=] [via=] [via-drill=]\n                                             Override individual design rules (mm)\n  hole <X_mm> <Y_mm> <DIAM_mm> [keepout=] [label=H1]\n                                             Add NPTH mounting hole\n  silk-line <x1> <y1> <x2> <y2> [layer=F.Cu] [width=]\n                                             Add custom silkscreen graphic line\n  clear-route | clear-net <NET>              Clear all routing or one net\n  auto-place                                 Legalize unpinned footprints\n  route                                      N-layer 45-deg A* autorouter + stitching\n  route grid=<MM> [passes=<N>]               Fine-pitch negotiated router (0.05 mm typ.); keeps existing copper\n  drc | erc                                  Run deterministic DRC & ERC\n  impedance | si-check                       Closed-form Z0 & signal integrity audit\n  list-lib                                   List built-in footprints\n  status                                     Board summary (stackup, parts, nets, DRC)\n  pack <out.zip>                             Export fab-ready ZIP (N-layer Gerber/Excellon/DXF/IPC-356/BOM/CPL)\n  pack-dxf <out.dxf>                         Export mechanical R12 DXF\n  save <path.fragua>                         Save JSON project file\n  help                                       Show this reference\n")))
+    (return "Fragua 3.0 (100% Kernite) Script Reference:\n  outline <W_mm> <H_mm> [radius=<R>]         Set board outline\n  layer list|2l|4l|add <NAME> [kind] [net=]  Inspect or configure N-layer stackup\n  layer 4l [in1=GND] [in2=+3V3|signal] [prepreg=0.21] [core=1.065]\n                                             4L stackup; in2=signal keeps In2 for tracks\n  part <REF> <KEY> [x= y= rot= value= lcsc= mpn=]\n                                             Add symbol+footprint (see list-lib)\n  part <REF> custom [footprint=<NAME>] [body=<W>x<H>] [kind=ic|r|c|l|led|conn] [side=top|bottom]\n                                             Add an empty part; define its copper with `pad`\n  pad <REF> <NUM> <x> <y> <w> <h> [name=] [role=] [layer=F.Cu|B.Cu|all] [drill=]\n                                             Add one pad (mm, footprint axes) to a custom part\n  place <REF> <X_mm> <Y_mm> [rot=<D>]        Place & pin footprint\n  move <REF> <X_mm> <Y_mm>                   Move footprint\n  rotate <REF> <DEG>                         Rotate footprint\n  net <NAME> <REF.PIN>... [width= clearance= z0= pair= class=]\n                                             Connect pads/pins & configure net rules\n  pour <NET> [layer=B.Cu] [relief=spokes4|solid] [spoke=] [gap=] [stitch=true|false] [pitch=]\n                                             Add copper pour / plane\n  auto-pour [NET]                            Add default GND/net copper pours\n  clear-pour                                 Remove all copper pours\n  stitch [grid=true|false]                   Place thermal + GND stitching vias\n  trace <NET> <x1> <y1> <x2> <y2> [layer=F.Cu] [width=]\n                                             Add manual copper trace segment\n  via <NET> <x> <y> [drill=] [dia=]          Add manual through-hole via\n  keepout <x1> <y1> <x2> <y2> [no_copper=true] [no_place=true] [label=KO] [layers=In1.Cu,B.Cu]\n                                             Add copper/placement keepout zone (all layers by default)\n  rule-area <NAME> <x1> <y1> <x2> <y2> [clearance=] [width=]\n                                             Add regional DRC override area\n  class <NAME> [width=] [clearance=] [impedance=]\n                                             Define named net class\n  fab-rules jlcpcb-2l|jlcpcb-4l              Apply fab manufacturing rules preset\n  rules [clearance=] [edge=] [min-width=] [width=] [drill=] [annular=] [hole=] [body-gap=] [via=] [via-drill=]\n                                             Override individual design rules (mm)\n  hole <X_mm> <Y_mm> <DIAM_mm> [keepout=] [label=H1]\n                                             Add NPTH mounting hole\n  silk-line <x1> <y1> <x2> <y2> [layer=F.Cu] [width=]\n                                             Add custom silkscreen graphic line\n  clear-route | clear-net <NET>              Clear all routing or one net\n  auto-place                                 Legalize unpinned footprints\n  route                                      N-layer 45-deg A* autorouter + stitching\n  route grid=<MM> [passes=<N>]               Fine-pitch negotiated router (0.05 mm typ.); keeps existing copper\n  drc | erc                                  Run deterministic DRC & ERC\n  impedance | si-check                       Closed-form Z0 & signal integrity audit\n  list-lib                                   List built-in footprints\n  status                                     Board summary (stackup, parts, nets, DRC)\n  pack <out.zip>                             Export fab-ready ZIP (N-layer Gerber/Excellon/DXF/IPC-356/BOM/CPL)\n  pack-dxf <out.dxf>                         Export mechanical R12 DXF\n  render <out.png|.svg> [view=top|bottom|copper|<LAYER>|all] [width=<PX>] [scale=<PX/MM>]\n         [crop=<x0,y0,x1,y1>] [net=<NET>] [marks=on|off] [refs=on|off]\n                                             Draw the board with its DRC errors & unjoined nets\n  save <path.fragua>                         Save JSON project file\n  help                                       Show this reference\n")))
 
 (fn script_tokenize (params (read line (DynBuf U8)) (inout toks (DynBuf StrSpan))) (ret Unit)
   (body
@@ -1216,6 +1217,31 @@
         (buf_push_u32 (inout out) (add32 15 (proj_copper_count (read p))))
         (buf_push_str (inout out) " fab files)\n")
         (return true)))
+
+    (if (tok_eq_str (read line) verb "render")
+      (then
+        (if (lt32 nt 2) (then (buf_push_str (inout out) "error render: usage render <out.png|out.svg> [view=] [width=] [scale=] [crop=] [net=] [marks=] [refs=]\n") (return false)))
+        (var o RenderOpts (render_opts_default))
+        (var bad U32 FRAGUA_NONE)
+        (for (k 2..nt)
+          (if (notb (render_parse_opt (read p) (read line) (dbuf_get toks k) (inout o)))
+            (then (assign bad k) (break))))
+        (if (ne32 bad FRAGUA_NONE)
+          (then
+            (buf_push_str (inout out) "error render: bad option ")
+            (buf_push_span (inout out) (read line) (dbuf_get toks bad))
+            (dbuf_push out '\n')
+            (return false)))
+        (let (1 path_b) (dbuf_new U8 128))
+        (let (1 rep) (dbuf_new U8 128))
+        (defer (dbuf_free rep) (dbuf_free path_b))
+        (buf_push_span (inout path_b) (read line) (dbuf_get toks 1))
+        (let (w ok) (render_to_file (inout p) o (read path_b) (inout rep)))
+        (if ok
+          (then (buf_push_str (inout out) "ok render: "))
+          (else (buf_push_str (inout out) "error render: ")))
+        (buf_push_buf (inout out) (read rep))
+        (return ok)))
 
     (if (tok_eq_str (read line) verb "pack-dxf")
       (then

@@ -1,0 +1,1645 @@
+; Fragua board renders: PNG (own software rasterizer) and SVG of the finished board.
+;
+; Copper, mask openings, silk and outline are drawn by reading back the same Gerber
+; text that `pack` writes, so the picture is what the fab receives. Component bodies,
+; references, DRC marks, unjoined nets and the legend are drawn on top.
+;
+; A render is a list of groups (one colour each) of simple shapes in image pixels.
+; The PNG and SVG writers walk the same list. 100% pure Kernite, 0 leaks.
+
+(import "github.com/kidandcat/kernite/std/fs.kn")
+(import "github.com/kidandcat/kernite/std/deflate.kn")
+(import "model.kn")
+(import "drc.kn")
+(import "fab.kn")
+
+; ---- Options ----------------------------------------------------------------
+
+(const RD_TOP U32 0)
+(const RD_BOTTOM U32 1)
+(const RD_COPPER U32 2)
+(const RD_ALL U32 3)
+(const RD_LAYER0 U32 16) ; RD_LAYER0 + n = copper layer n
+
+(const RD_MAX_SIDE F64 16000.0)
+(const RD_MAX_PIXELS F64 100000000.0)
+(const RD_MAX_LEGEND U32 24)
+
+(struct RenderOpts
+  (view U32)
+  (width U32) ; image width in px, 0 = automatic
+  (scale F64) ; px per mm, 0 = automatic
+  (marks Bool)
+  (refs Bool)
+  (net U32) ; net index to highlight, or FRAGUA_NONE
+  (crop Bool)
+  (cx0 F64)
+  (cy0 F64)
+  (cx1 F64)
+  (cy1 F64))
+
+(fn render_opts_default (params) (ret RenderOpts)
+  (body
+    (return (RenderOpts
+        :view RD_TOP
+        :width 0
+        :scale 0.0
+        :marks true
+        :refs true
+        :net FRAGUA_NONE
+        :crop false
+        :cx0 0.0
+        :cy0 0.0
+        :cx1 0.0
+        :cy1 0.0))))
+
+(fn rd_opt_val (params (read line (DynBuf U8)) (w sp StrSpan) (w key Str)) (ret (Opt StrSpan))
+  (body
+    (let (w k) (str_len key))
+    (if (lt32 (get sp len) k) (then (return None)))
+    (for (i 0..k)
+      (if (ne8 (dbuf_get line (add32 (get sp off) i)) (str_get key i)) (then (return None))))
+    (return (Some (StrSpan (add32 (get sp off) k) (sub32 (get sp len) k))))))
+
+(fn rd_opt_bool (params (read line (DynBuf U8)) (w v StrSpan)) (ret (Opt Bool))
+  (body
+    (if (orb (span_eq_str (read line) v "on") (orb (span_eq_str (read line) v "true") (span_eq_str (read line) v "1")))
+      (then (return (Some true))))
+    (if (orb (span_eq_str (read line) v "off") (orb (span_eq_str (read line) v "false") (span_eq_str (read line) v "0")))
+      (then (return (Some false))))
+    (return None)))
+
+(fn rd_opt_mm (params (read line (DynBuf U8)) (w v StrSpan)) (ret (Opt F64))
+  (body
+    (match (span_parse_mm_nm (read line) v)
+      ((Err _) (return None))
+      ((Ok nm) (return (Some (nm_to_mm nm)))))))
+
+; Applies one `key=value` option. Returns false when it is unknown or out of range.
+(fn render_parse_opt (params (read p Project) (read line (DynBuf U8)) (w sp StrSpan) (inout o RenderOpts)) (ret Bool)
+  (body
+    (match (rd_opt_val (read line) sp "view=")
+      (None)
+      ((Some v)
+        (if (span_eq_str (read line) v "top") (then (set! o view RD_TOP) (return true)))
+        (if (span_eq_str (read line) v "bottom") (then (set! o view RD_BOTTOM) (return true)))
+        (if (span_eq_str (read line) v "copper") (then (set! o view RD_COPPER) (return true)))
+        (if (span_eq_str (read line) v "all") (then (set! o view RD_ALL) (return true)))
+        (let (1 nm) (dbuf_new U8 16))
+        (defer (dbuf_free nm))
+        (buf_push_span (inout nm) (read line) v)
+        (let (w l) (proj_find_layer_buf (read p) (read nm)))
+        (if (eq32 l FRAGUA_NONE) (then (return false)))
+        (set! o view (add32 RD_LAYER0 l))
+        (return true)))
+    (match (rd_opt_val (read line) sp "width=")
+      (None)
+      ((Some v)
+        (match (rd_opt_mm (read line) v)
+          (None (return false))
+          ((Some x)
+            (if (orb (ltf64 x 64.0) (gtf64 x RD_MAX_SIDE)) (then (return false)))
+            (set! o width (cast U32 x))
+            (return true)))))
+    (match (rd_opt_val (read line) sp "scale=")
+      (None)
+      ((Some v)
+        (match (rd_opt_mm (read line) v)
+          (None (return false))
+          ((Some x)
+            (if (orb (ltf64 x 0.5) (gtf64 x 1000.0)) (then (return false)))
+            (set! o scale x)
+            (return true)))))
+    (match (rd_opt_val (read line) sp "marks=")
+      (None)
+      ((Some v)
+        (match (rd_opt_bool (read line) v)
+          (None (return false))
+          ((Some b) (set! o marks b) (return true)))))
+    (match (rd_opt_val (read line) sp "refs=")
+      (None)
+      ((Some v)
+        (match (rd_opt_bool (read line) v)
+          (None (return false))
+          ((Some b) (set! o refs b) (return true)))))
+    (match (rd_opt_val (read line) sp "net=")
+      (None)
+      ((Some v)
+        (let (1 nm) (dbuf_new U8 16))
+        (defer (dbuf_free nm))
+        (buf_push_span (inout nm) (read line) v)
+        (let (w ni) (proj_find_net_buf (read p) (read nm)))
+        (if (eq32 ni FRAGUA_NONE) (then (return false)))
+        (set! o net ni)
+        (return true)))
+    (match (rd_opt_val (read line) sp "crop=")
+      (None)
+      ((Some v)
+        (var at U32 (get v off))
+        (let (w end) (add32 (get v off) (get v len)))
+        (for (k 0..4)
+          (var e U32 at)
+          (while (lt32 e end)
+            (if (eq8 (dbuf_get line e) ',') (then (break)))
+            (assign e (add32 e 1)))
+          (match (rd_opt_mm (read line) (StrSpan at (sub32 e at)))
+            (None (return false))
+            ((Some x)
+              (if (eq32 k 0) (then (set! o cx0 x)))
+              (if (eq32 k 1) (then (set! o cy0 x)))
+              (if (eq32 k 2) (then (set! o cx1 x)))
+              (if (eq32 k 3) (then (set! o cy1 x)))))
+          (if (lt32 k 3)
+            (then
+              (if (ge32 e end) (then (return false)))
+              (assign at (add32 e 1)))
+            (else (if (lt32 e end) (then (return false))))))
+        (if (orb (ltf64 (subf64 (get o cx1) (get o cx0)) 0.1) (ltf64 (subf64 (get o cy1) (get o cy0)) 0.1)) (then (return false)))
+        (set! o crop true)
+        (return true)))
+    (return false)))
+
+; ---- Scene ------------------------------------------------------------------
+
+(const RD_LINE U32 0) ; round-capped segment x1,y1 -> x2,y2 of width w (a dot when both ends match)
+(const RD_RECT U32 1) ; centre x1,y1, size x2 x y2
+(const RD_POLY U32 2) ; points off..off+len
+(const RD_TEXT U32 3) ; text off..off+len, top-left x1,y1, unit w; vertical when x2 = 1
+
+(struct RdOp
+  (kind U32)
+  (dark Bool)
+  (x1 F64)
+  (y1 F64)
+  (x2 F64)
+  (y2 F64)
+  (wd F64)
+  (off U32)
+  (len U32))
+
+(struct RdPt
+  (x F64)
+  (y F64))
+
+(struct RdGroup
+  (off U32)
+  (len U32)
+  (clip U32) ; group whose shape limits this one, or FRAGUA_NONE
+  (color U32) ; 0xRRGGBB
+  (alpha F64)
+  (hidden Bool) ; only used as a clip
+  (board Bool)) ; limited to the board window
+
+(struct RdScene linear
+  (ops (DynBuf RdOp))
+  (pts (DynBuf RdPt))
+  (txt (DynBuf U8))
+  (groups (DynBuf RdGroup))
+  (img_w U32)
+  (img_h U32)
+  (bg U32)
+  (s F64)
+  (ox F64)
+  (oy F64)
+  (mirror Bool)
+  (wx0 F64)
+  (wy0 F64)
+  (wx1 F64)
+  (wy1 F64)
+  (u F64))
+
+(fn rd_scene_free (params (1 sc RdScene)) (ret Unit)
+  (body
+    (unpack sc (:ops ops :pts pts :txt txt :groups groups))
+    (dbuf_free ops)
+    (dbuf_free pts)
+    (dbuf_free txt)
+    (dbuf_free groups)))
+
+(fn rd_px (params (read sc RdScene) (w x_nm I64)) (ret F64)
+  (body
+    (let (w v) (mulf64 (nm_to_mm x_nm) (get sc s)))
+    (if (get sc mirror) (then (return (subf64 (get sc ox) v))))
+    (return (addf64 (get sc ox) v))))
+
+(fn rd_py (params (read sc RdScene) (w y_nm I64)) (ret F64)
+  (body
+    (return (subf64 (get sc oy) (mulf64 (nm_to_mm y_nm) (get sc s))))))
+
+(fn rd_group (params (inout sc RdScene) (w color U32) (w alpha F64) (w clip U32) (w hidden Bool) (w board Bool)) (ret U32)
+  (body
+    (let (w id) (dbuf_len (field sc groups)))
+    (dbuf_push (field sc groups) (RdGroup (dbuf_len (field sc ops)) 0 clip color alpha hidden board))
+    (return id)))
+
+(fn rd_add (params (inout sc RdScene) (w op RdOp)) (ret Unit)
+  (body
+    (dbuf_push (field sc ops) op)
+    (let (w gi) (sub32 (dbuf_len (field sc groups)) 1))
+    (let (w g) (dbuf_get (field sc groups) gi))
+    (dbuf_set (field sc groups) gi (RdGroup (get g off) (add32 (get g len) 1) (get g clip) (get g color) (get g alpha) (get g hidden) (get g board)))))
+
+(fn rd_line (params (inout sc RdScene) (w x1 F64) (w y1 F64) (w x2 F64) (w y2 F64) (w width F64)) (ret Unit)
+  (body
+    (rd_add (inout sc) (RdOp RD_LINE true x1 y1 x2 y2 width 0 0))))
+
+(fn rd_rect (params (inout sc RdScene) (w x0 F64) (w y0 F64) (w x1 F64) (w y1 F64)) (ret Unit)
+  (body
+    (rd_add (inout sc) (RdOp RD_RECT true (divf64 (addf64 x0 x1) 2.0) (divf64 (addf64 y0 y1) 2.0) (absf64 (subf64 x1 x0)) (absf64 (subf64 y1 y0)) 0.0 0 0))))
+
+(fn rd_frame (params (inout sc RdScene) (w x0 F64) (w y0 F64) (w x1 F64) (w y1 F64) (w width F64)) (ret Unit)
+  (body
+    (rd_line (inout sc) x0 y0 x1 y0 width)
+    (rd_line (inout sc) x1 y0 x1 y1 width)
+    (rd_line (inout sc) x1 y1 x0 y1 width)
+    (rd_line (inout sc) x0 y1 x0 y0 width)))
+
+(fn rd_circle (params (inout sc RdScene) (w cx F64) (w cy F64) (w r F64) (w width F64)) (ret Unit)
+  (body
+    (var px F64 (addf64 cx r))
+    (var py F64 cy)
+    (for (k 1..33)
+      (let (w a) (mulf64 (cast F64 k) 0.19634954084936207))
+      (let (w nx) (addf64 cx (mulf64 r (cosf64 a))))
+      (let (w ny) (addf64 cy (mulf64 r (sinf64 a))))
+      (rd_line (inout sc) px py nx ny width)
+      (assign px nx)
+      (assign py ny))))
+
+(fn rd_text (params (inout sc RdScene) (w x F64) (w y F64) (w gu F64) (w vert Bool) (read t (DynBuf U8))) (ret Unit)
+  (body
+    (let (w off) (dbuf_len (field sc txt)))
+    (buf_push_buf (inout (field sc txt)) (read t))
+    (var v F64 0.0)
+    (if vert (then (assign v 1.0)))
+    (rd_add (inout sc) (RdOp RD_TEXT true x y v 0.0 gu off (dbuf_len t)))))
+
+; Characters on screen (UTF-8 continuation bytes take no room).
+(fn rd_text_chars (params (read t (DynBuf U8)) (w off U32) (w len U32)) (ret U32)
+  (body
+    (var n U32 0)
+    (for (i 0..len)
+      (if (ne8 (and8 (dbuf_get t (add32 off i)) 0xC0) 0x80) (then (assign n (add32 n 1)))))
+    (return n)))
+
+; ---- Gerber reader (the subset fab.kn writes) -------------------------------
+
+(struct RdAp
+  (is_rect Bool)
+  (wd F64)
+  (h F64))
+
+; End of the (signed) integer that starts at `from`.
+(fn rd_int_end (params (read b (DynBuf U8)) (w from U32)) (ret U32)
+  (body
+    (let (w n) (dbuf_len b))
+    (var at U32 from)
+    (while (lt32 at n)
+      (let (w c) (dbuf_get b at))
+      (if (andb (orb (lt8 c '0') (gt8 c '9')) (ne8 c '-')) (then (break)))
+      (assign at (add32 at 1)))
+    (return at)))
+
+(fn rd_int (params (read b (DynBuf U8)) (w from U32)) (ret I64)
+  (body
+    (let (w e) (rd_int_end (read b) from))
+    (var at U32 from)
+    (var neg Bool false)
+    (var v I64 0)
+    (if (lt32 at e)
+      (then (if (eq8 (dbuf_get b at) '-') (then (assign neg true) (assign at (add32 at 1))))))
+    (while (lt32 at e)
+      (assign v (addi64 (muli64 v 10) (u8_to_i64 (dbuf_get b at))))
+      (assign at (add32 at 1)))
+    (if neg (then (return (subi64 0 v))))
+    (return v)))
+
+(fn u8_to_i64 (params (w c U8)) (ret I64)
+  (body
+    (return (cast I64 (sub8 c '0')))))
+
+; Adds every shape of a Gerber layer to the current group.
+(fn rd_gerber (params (inout sc RdScene) (read g (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 aps) (dbuf_new RdAp 32))
+    (defer (dbuf_free aps))
+    (let (w n) (dbuf_len g))
+    (var at U32 0)
+    (var dark Bool true)
+    (var region Bool false)
+    (var arc Bool false)
+    (var ap U32 0)
+    (var cx I64 0)
+    (var cy I64 0)
+    (var pt0 U32 0)
+    (while (lt32 at n)
+      (var eol U32 at)
+      (while (lt32 eol n)
+        (if (eq8 (dbuf_get g eol) '\n') (then (break)))
+        (assign eol (add32 eol 1)))
+      (let (w ln) (StrSpan at (sub32 eol at)))
+      (let (w next) (add32 eol 1))
+      (if (lt32 (get ln len) 3) (then (assign at next) (continue)))
+      (let (w c0) (dbuf_get g at))
+      (let (w c1) (dbuf_get g (add32 at 1)))
+      (let (w c2) (dbuf_get g (add32 at 2)))
+
+      (if (eq8 c0 '%')
+        (then
+          (if (andb (eq8 c1 'L') (eq8 c2 'P')) (then (assign dark (eq8 (dbuf_get g (add32 at 3)) 'D'))))
+          (if (andb (eq8 c1 'A') (eq8 c2 'D'))
+            (then
+              ; %ADD<nn>C,<d>*%  or  %ADD<nn>R,<w>X<h>*%  (codes are consecutive from 10)
+              (var q U32 (add32 at 4))
+              (assign q (rd_int_end (read g) q))
+              (let (w is_r) (eq8 (dbuf_get g q) 'R'))
+              (assign q (add32 q 2))
+              (var e U32 q)
+              (while (andb (ne8 (dbuf_get g e) '*') (ne8 (dbuf_get g e) 'X')) (assign e (add32 e 1)))
+              (var aw F64 0.0)
+              (var ah F64 0.0)
+              (match (span_parse_mm_nm (read g) (StrSpan q (sub32 e q)))
+                ((Err _))
+                ((Ok v) (assign aw (nm_to_mm v))))
+              (if is_r
+                (then
+                  (assign q (add32 e 1))
+                  (assign e q)
+                  (while (ne8 (dbuf_get g e) '*') (assign e (add32 e 1)))
+                  (match (span_parse_mm_nm (read g) (StrSpan q (sub32 e q)))
+                    ((Err _))
+                    ((Ok v) (assign ah (nm_to_mm v))))))
+              (dbuf_push aps (RdAp is_r (mulf64 aw (get sc s)) (mulf64 ah (get sc s)))))))
+        (else
+          (if (eq8 c0 'G')
+            (then
+              (if (eq8 c1 '3')
+                (then
+                  (if (eq8 c2 '6') (then (assign region true) (assign pt0 (dbuf_len (field sc pts)))))
+                  (if (eq8 c2 '7')
+                    (then
+                      (assign region false)
+                      (rd_add (inout sc) (RdOp RD_POLY dark 0.0 0.0 0.0 0.0 0.0 pt0 (sub32 (dbuf_len (field sc pts)) pt0)))))))
+              (if (andb (eq8 c1 '0') (eq8 c2 '3')) (then (assign arc true)))
+              (if (andb (eq8 c1 '0') (eq8 c2 '1')) (then (assign arc false)))))
+          (if (eq8 c0 'D')
+            (then
+              (var q U32 (add32 at 1))
+              (let (w d) (rd_int (read g) q))
+              (assign q (rd_int_end (read g) q))
+              (if (gei64 d 10) (then (assign ap (sub32 (cast U32 d) 10))))))
+          (if (eq8 c0 'X')
+            (then
+              (var q U32 (add32 at 1))
+              (let (w x) (rd_int (read g) q))
+              (assign q (rd_int_end (read g) q))
+              (assign q (add32 q 1))
+              (let (w y) (rd_int (read g) q))
+              (assign q (rd_int_end (read g) q))
+              (var ci I64 0)
+              (var cj I64 0)
+              (if (eq8 (dbuf_get g q) 'I')
+                (then
+                  (assign q (add32 q 1))
+                  (assign ci (rd_int (read g) q))
+                  (assign q (rd_int_end (read g) q))
+                  (assign q (add32 q 1))
+                  (assign cj (rd_int (read g) q))
+                  (assign q (rd_int_end (read g) q))))
+              (let (w op) (dbuf_get g (add32 q 2)))
+              (let (w fx) (rd_px (read sc) x))
+              (let (w fy) (rd_py (read sc) y))
+              (if region
+                (then
+                  (if (andb arc (eq8 op '1'))
+                    (then
+                      ; fab.kn only writes counter-clockwise quarter arcs
+                      (for (k 1..12)
+                        (let (w a) (mulf64 (cast F64 k) 0.1308996938995747))
+                        (let (w vx) (subf64 0.0 (nm_to_mm ci)))
+                        (let (w vy) (subf64 0.0 (nm_to_mm cj)))
+                        (let (w rx) (subf64 (mulf64 vx (cosf64 a)) (mulf64 vy (sinf64 a))))
+                        (let (w ry) (addf64 (mulf64 vx (sinf64 a)) (mulf64 vy (cosf64 a))))
+                        (let (w ax) (addi64 (addi64 cx ci) (mm_to_nm rx)))
+                        (let (w ay) (addi64 (addi64 cy cj) (mm_to_nm ry)))
+                        (dbuf_push (field sc pts) (RdPt (rd_px (read sc) ax) (rd_py (read sc) ay))))))
+                  (dbuf_push (field sc pts) (RdPt fx fy)))
+                (else
+                  (let (w a) (dbuf_get aps ap))
+                  (if (eq8 op '1')
+                    (then
+                      (rd_add (inout sc) (RdOp RD_LINE dark (rd_px (read sc) cx) (rd_py (read sc) cy) fx fy (get a wd) 0 0))))
+                  (if (eq8 op '3')
+                    (then
+                      (if (get a is_rect)
+                        (then (rd_add (inout sc) (RdOp RD_RECT dark fx fy (get a wd) (get a h) 0.0 0 0)))
+                        (else (rd_add (inout sc) (RdOp RD_LINE dark fx fy fx fy (get a wd) 0 0))))))))
+              (assign cx x)
+              (assign cy y)))))
+      (assign at next))))
+
+; ---- Stroke font ------------------------------------------------------------
+; Each glyph is a list of polylines of "xy" digit pairs on a 4 x 6 grid (descenders to 8).
+
+(fn rd_glyph (params (w c U8)) (ret Str)
+  (body
+    (if (eq8 c 'A') (then (return "0602204246 0444")))
+    (if (eq8 c 'B') (then (return "00063645443303 3342413000")))
+    (if (eq8 c 'C') (then (return "4130100105163645")))
+    (if (eq8 c 'D') (then (return "00062644422000")))
+    (if (eq8 c 'E') (then (return "40000646 0333")))
+    (if (eq8 c 'F') (then (return "400006 0333")))
+    (if (eq8 c 'G') (then (return "41301001051636454323")))
+    (if (eq8 c 'H') (then (return "0006 4046 0343")))
+    (if (eq8 c 'I') (then (return "1030 2026 1636")))
+    (if (eq8 c 'J') (then (return "404536160504")))
+    (if (eq8 c 'K') (then (return "0006 4004 1346")))
+    (if (eq8 c 'L') (then (return "000646")))
+    (if (eq8 c 'M') (then (return "0600234046")))
+    (if (eq8 c 'N') (then (return "06004640")))
+    (if (eq8 c 'O') (then (return "103041453616050110")))
+    (if (eq8 c 'P') (then (return "06003041423303")))
+    (if (eq8 c 'Q') (then (return "103041453616050110 2446")))
+    (if (eq8 c 'R') (then (return "06003041423303 2346")))
+    (if (eq8 c 'S') (then (return "413010010213334445361605")))
+    (if (eq8 c 'T') (then (return "0040 2026")))
+    (if (eq8 c 'U') (then (return "000516364540")))
+    (if (eq8 c 'V') (then (return "002640")))
+    (if (eq8 c 'W') (then (return "0016233640")))
+    (if (eq8 c 'X') (then (return "0046 4006")))
+    (if (eq8 c 'Y') (then (return "002340 2326")))
+    (if (eq8 c 'Z') (then (return "00400646")))
+    (if (eq8 c '0') (then (return "103041453616050110 1432")))
+    (if (eq8 c '1') (then (return "112026 1636")))
+    (if (eq8 c '2') (then (return "01103041420646")))
+    (if (eq8 c '3') (then (return "0110304142334445361605 1333")))
+    (if (eq8 c '4') (then (return "36300444")))
+    (if (eq8 c '5') (then (return "400003334445361605")))
+    (if (eq8 c '6') (then (return "413010010516364544331304")))
+    (if (eq8 c '7') (then (return "004016")))
+    (if (eq8 c '8') (then (return "103041423313020110 1304051636454433")))
+    (if (eq8 c '9') (then (return "051636454130100102133342")))
+    (if (eq8 c 'a') (then (return "1232434616051444")))
+    (if (eq8 c 'b') (then (return "00063645433202")))
+    (if (eq8 c 'c') (then (return "4332120305163645")))
+    (if (eq8 c 'd') (then (return "40461605031242")))
+    (if (eq8 c 'e') (then (return "044443321203051646")))
+    (if (eq8 c 'f') (then (return "40302126 1333")))
+    (if (eq8 c 'g') (then (return "421203051646 42473808")))
+    (if (eq8 c 'h') (then (return "0006 0312324346")))
+    (if (eq8 c 'i') (then (return "2226 2020")))
+    (if (eq8 c 'j') (then (return "22271808 2020")))
+    (if (eq8 c 'k') (then (return "0006 3205 1436")))
+    (if (eq8 c 'l') (then (return "202536")))
+    (if (eq8 c 'm') (then (return "0602 03122326 23324346")))
+    (if (eq8 c 'n') (then (return "0602 0312324346")))
+    (if (eq8 c 'o') (then (return "123243453616050312")))
+    (if (eq8 c 'p') (then (return "08023243453606")))
+    (if (eq8 c 'q') (then (return "48421203051646")))
+    (if (eq8 c 'r') (then (return "0602 042242")))
+    (if (eq8 c 's') (then (return "4212031434453606")))
+    (if (eq8 c 't') (then (return "20253646 0242")))
+    (if (eq8 c 'u') (then (return "02051646 4246")))
+    (if (eq8 c 'v') (then (return "022642")))
+    (if (eq8 c 'w') (then (return "0216243642")))
+    (if (eq8 c 'x') (then (return "0246 4206")))
+    (if (eq8 c 'y') (then (return "0226 4218")))
+    (if (eq8 c 'z') (then (return "02420646")))
+    (if (eq8 c ' ') (then (return "")))
+    (if (eq8 c '-') (then (return "1333")))
+    (if (eq8 c '_') (then (return "0747")))
+    (if (eq8 c '.') (then (return "2626")))
+    (if (eq8 c ',') (then (return "2617")))
+    (if (eq8 c ':') (then (return "2323 2626")))
+    (if (eq8 c ';') (then (return "2323 2617")))
+    (if (eq8 c '/') (then (return "4006")))
+    (if (eq8 c '\\') (then (return "0046")))
+    (if (eq8 c '(') (then (return "30212536")))
+    (if (eq8 c ')') (then (return "10212516")))
+    (if (eq8 c '[') (then (return "30202636")))
+    (if (eq8 c ']') (then (return "10202616")))
+    (if (eq8 c '+') (then (return "0343 2125")))
+    (if (eq8 c '%') (then (return "4006 0101 4545")))
+    (if (eq8 c '#') (then (return "1016 3036 0242 0444")))
+    (if (eq8 c '<') (then (return "410345")))
+    (if (eq8 c '>') (then (return "014305")))
+    (if (eq8 c '=') (then (return "0242 0444")))
+    (if (eq8 c '*') (then (return "0343 1135 3115")))
+    (if (eq8 c '\'') (then (return "2021")))
+    (if (eq8 c '"') (then (return "1011 3031")))
+    (if (eq8 c '`') (then (return "1021")))
+    (if (eq8 c '!') (then (return "2024 2626")))
+    (if (eq8 c '?') (then (return "01103041422324 2626")))
+    (if (eq8 c '|') (then (return "2027")))
+    (if (eq8 c '~') (then (return "04133342")))
+    (if (eq8 c '&') (then (return "460110210405162644")))
+    (if (eq8 c '@') (then (return "34321214344441301001051646")))
+    (return "0040460600")))
+
+; ---- PNG rasterizer ---------------------------------------------------------
+
+(struct RdBox
+  (x0 U32)
+  (y0 U32)
+  (x1 U32) ; exclusive
+  (y1 U32))
+
+(fn rd_clamp (params (w v F64) (w lo U32) (w hi U32)) (ret U32)
+  (body
+    (if (lef64 v (cast F64 lo)) (then (return lo)))
+    (if (gef64 v (cast F64 hi)) (then (return hi)))
+    (return (cast U32 v))))
+
+(fn rd_cov_put (params (inout cov (DynBuf U8)) (w idx U32) (w c F64) (w dark Bool)) (ret Unit)
+  (body
+    (if (lef64 c 0.0) (then (return)))
+    (var v U32 255)
+    (if (ltf64 c 1.0) (then (assign v (cast U32 (addf64 (mulf64 c 255.0) 0.5)))))
+    (let (w old) (u8_to_u32 (dbuf_get cov idx)))
+    (if dark
+      (then (if (gt32 v old) (then (dbuf_set cov idx (cast U8 v)))))
+      (else
+        (let (w keep) (sub32 255 v))
+        (if (lt32 keep old) (then (dbuf_set cov idx (cast U8 keep))))))))
+
+(fn rd_cov_line (params (inout cov (DynBuf U8)) (w iw U32) (w bx RdBox) (w dark Bool) (w x1 F64) (w y1 F64) (w x2 F64) (w y2 F64) (w width F64)) (ret Unit)
+  (body
+    (let (w r) (divf64 width 2.0))
+    (let (w reach) (addf64 r 1.0))
+    (let (w dx) (subf64 x2 x1))
+    (let (w dy) (subf64 y2 y1))
+    (let (w len2) (addf64 (mulf64 dx dx) (mulf64 dy dy)))
+    (let (w ya) (rd_clamp (subf64 (minf64 y1 y2) reach) (get bx y0) (get bx y1)))
+    (let (w yb) (rd_clamp (addf64 (addf64 (maxf64 y1 y2) reach) 1.0) (get bx y0) (get bx y1)))
+    (for (y ya..yb)
+      (let (w py) (addf64 (cast F64 y) 0.5))
+      ; x range of the part of the segment that can reach this row
+      (var t0 F64 0.0)
+      (var t1 F64 1.0)
+      (if (gtf64 (absf64 dy) 0.001)
+        (then
+          (let (w ta) (divf64 (subf64 (subf64 py reach) y1) dy))
+          (let (w tb) (divf64 (subf64 (addf64 py reach) y1) dy))
+          (assign t0 (minf64 1.0 (maxf64 0.0 (minf64 ta tb))))
+          (assign t1 (maxf64 0.0 (minf64 1.0 (maxf64 ta tb))))))
+      (let (w xa) (addf64 x1 (mulf64 dx t0)))
+      (let (w xb) (addf64 x1 (mulf64 dx t1)))
+      (let (w c0) (rd_clamp (subf64 (minf64 xa xb) reach) (get bx x0) (get bx x1)))
+      (let (w c1) (rd_clamp (addf64 (addf64 (maxf64 xa xb) reach) 1.0) (get bx x0) (get bx x1)))
+      (let (w row) (mul32 y iw))
+      (for (x c0..c1)
+        (let (w px) (addf64 (cast F64 x) 0.5))
+        (var t F64 0.0)
+        (if (gtf64 len2 0.000001)
+          (then (assign t (minf64 1.0 (maxf64 0.0 (divf64 (addf64 (mulf64 (subf64 px x1) dx) (mulf64 (subf64 py y1) dy)) len2))))))
+        (let (w ex) (subf64 (subf64 px x1) (mulf64 t dx)))
+        (let (w ey) (subf64 (subf64 py y1) (mulf64 t dy)))
+        (let (w d) (sqrtf64 (addf64 (mulf64 ex ex) (mulf64 ey ey))))
+        (rd_cov_put (inout cov) (add32 row x) (minf64 (subf64 (addf64 r 0.5) d) width) dark)))))
+
+(fn rd_cov_rect (params (inout cov (DynBuf U8)) (w iw U32) (w bx RdBox) (w dark Bool) (w x0 F64) (w y0 F64) (w x1 F64) (w y1 F64)) (ret Unit)
+  (body
+    (let (w ca) (rd_clamp x0 (get bx x0) (get bx x1)))
+    (let (w cb) (rd_clamp (addf64 x1 1.0) (get bx x0) (get bx x1)))
+    (let (w ra) (rd_clamp y0 (get bx y0) (get bx y1)))
+    (let (w rb) (rd_clamp (addf64 y1 1.0) (get bx y0) (get bx y1)))
+    (for (y ra..rb)
+      (let (w cy) (subf64 (minf64 y1 (addf64 (cast F64 y) 1.0)) (maxf64 y0 (cast F64 y))))
+      (if (gtf64 cy 0.0)
+        (then
+          (let (w row) (mul32 y iw))
+          (for (x ca..cb)
+            (let (w cx) (subf64 (minf64 x1 (addf64 (cast F64 x) 1.0)) (maxf64 x0 (cast F64 x))))
+            (if (gtf64 cx 0.0) (then (rd_cov_put (inout cov) (add32 row x) (mulf64 cx cy) dark)))))))))
+
+; Filled polygon (even-odd), four sub-scanlines per row with exact horizontal coverage.
+(fn rd_cov_poly (params (inout cov (DynBuf U8)) (w iw U32) (w bx RdBox) (w dark Bool) (read pts (DynBuf RdPt)) (w off U32) (w len U32)) (ret Unit)
+  (body
+    (if (lt32 len 3) (then (return)))
+    (let (1 xs) (dbuf_new F64 16))
+    (let (1 acc) (dbuf_new F64 iw))
+    (defer (dbuf_free acc) (dbuf_free xs))
+    (for (_x 0..iw) (dbuf_push acc 0.0))
+    (var ymin F64 (get (dbuf_get pts off) y))
+    (var ymax F64 ymin)
+    (for (i 0..len)
+      (let (w q) (dbuf_get pts (add32 off i)))
+      (assign ymin (minf64 ymin (get q y)))
+      (assign ymax (maxf64 ymax (get q y))))
+    (let (w ra) (rd_clamp ymin (get bx y0) (get bx y1)))
+    (let (w rb) (rd_clamp (addf64 ymax 1.0) (get bx y0) (get bx y1)))
+    (for (y ra..rb)
+      (for (sub 0..4)
+        (let (w sy) (addf64 (addf64 (cast F64 y) 0.125) (mulf64 0.25 (cast F64 sub))))
+        (dbuf_clear xs)
+        (for (i 0..len)
+          (let (w a) (dbuf_get pts (add32 off i)))
+          (let (w b) (dbuf_get pts (add32 off (mod32 (add32 i 1) len))))
+          (let (w up) (andb (lef64 (get a y) sy) (gtf64 (get b y) sy)))
+          (let (w dn) (andb (lef64 (get b y) sy) (gtf64 (get a y) sy)))
+          (if (orb up dn)
+            (then
+              (let (w xc) (addf64 (get a x) (divf64 (mulf64 (subf64 sy (get a y)) (subf64 (get b x) (get a x))) (subf64 (get b y) (get a y)))))
+              ; insertion keeps xs sorted
+              (dbuf_push xs xc)
+              (var k U32 (sub32 (dbuf_len xs) 1))
+              (while (gt32 k 0)
+                (let (w prev) (dbuf_get xs (sub32 k 1)))
+                (if (lef64 prev xc) (then (break)))
+                (dbuf_set xs k prev)
+                (dbuf_set xs (sub32 k 1) xc)
+                (assign k (sub32 k 1))))))
+        (let (w nx) (dbuf_len xs))
+        (var k U32 0)
+        (while (lt32 (add32 k 1) nx)
+          (let (w x0) (dbuf_get xs k))
+          (let (w x1) (dbuf_get xs (add32 k 1)))
+          (let (w ca) (rd_clamp x0 (get bx x0) (get bx x1)))
+          (let (w cb) (rd_clamp (addf64 x1 1.0) (get bx x0) (get bx x1)))
+          (for (x ca..cb)
+            (let (w cx) (subf64 (minf64 x1 (addf64 (cast F64 x) 1.0)) (maxf64 x0 (cast F64 x))))
+            (if (gtf64 cx 0.0) (then (dbuf_set acc x (addf64 (dbuf_get acc x) (divf64 cx 4.0))))))
+          (assign k (add32 k 2))))
+      (let (w row) (mul32 y iw))
+      (for (x (get bx x0) (get bx x1))
+        (let (w c) (dbuf_get acc x))
+        (if (gtf64 c 0.0)
+          (then
+            (rd_cov_put (inout cov) (add32 row x) c dark)
+            (dbuf_set acc x 0.0)))))))
+
+(fn rd_cov_text (params (inout cov (DynBuf U8)) (w iw U32) (w bx RdBox) (read txt (DynBuf U8)) (w op RdOp)) (ret Unit)
+  (body
+    (let (w gu) (get op wd))
+    (let (w pen) (maxf64 1.1 (mulf64 gu 0.85)))
+    (let (w vert) (gtf64 (get op x2) 0.5))
+    (var gx F64 0.0)
+    (for (i 0.. (get op len))
+      (let (w c) (dbuf_get txt (add32 (get op off) i)))
+      (if (eq8 (and8 c 0xC0) 0x80) (then (continue)))
+      (let (w gl) (rd_glyph c))
+      (let (w gn) (str_len gl))
+      (var have Bool false)
+      (var px F64 0.0)
+      (var py F64 0.0)
+      (var k U32 0)
+      (while (lt32 (add32 k 1) gn)
+        (let (w a) (str_get gl k))
+        (if (eq8 a ' ')
+          (then (assign have false) (assign k (add32 k 1)) (continue)))
+        (let (w qx) (mulf64 (addf64 gx (cast F64 (sub32 (u8_to_u32 a) 48))) gu))
+        (let (w b) (str_get gl (add32 k 1)))
+        (let (w qy) (mulf64 (cast F64 (sub32 (u8_to_u32 b) 48)) gu))
+        (var sx F64 (addf64 (get op x1) qx))
+        (var sy F64 (addf64 (get op y1) qy))
+        (if vert
+          (then
+            (assign sx (addf64 (get op x1) qy))
+            (assign sy (subf64 (get op y1) qx))))
+        (if have (then (rd_cov_line (inout cov) iw bx true px py sx sy pen)))
+        (assign px sx)
+        (assign py sy)
+        (assign have true)
+        (assign k (add32 k 2)))
+      (assign gx (addf64 gx 6.0)))))
+
+(fn rd_cov_group (params (read sc RdScene) (w gi U32) (w bx RdBox) (inout cov (DynBuf U8))) (ret Unit)
+  (body
+    (let (w g) (dbuf_get (field sc groups) gi))
+    (let (w iw) (get sc img_w))
+    (for (k 0.. (get g len))
+      (let (w op) (dbuf_get (field sc ops) (add32 (get g off) k)))
+      (if (eq32 (get op kind) RD_LINE)
+        (then (rd_cov_line (inout cov) iw bx (get op dark) (get op x1) (get op y1) (get op x2) (get op y2) (get op wd))))
+      (if (eq32 (get op kind) RD_RECT)
+        (then
+          (rd_cov_rect (inout cov) iw bx (get op dark) (subf64 (get op x1) (divf64 (get op x2) 2.0)) (subf64 (get op y1) (divf64 (get op y2) 2.0)) (addf64 (get op x1) (divf64 (get op x2) 2.0)) (addf64 (get op y1) (divf64 (get op y2) 2.0)))))
+      (if (eq32 (get op kind) RD_POLY)
+        (then (rd_cov_poly (inout cov) iw bx (get op dark) (read (field sc pts)) (get op off) (get op len))))
+      (if (eq32 (get op kind) RD_TEXT)
+        (then (rd_cov_text (inout cov) iw bx (read (field sc txt)) op))))))
+
+(fn rd_mix (params (w dst U32) (w src U32) (w a U32)) (ret U32)
+  (body
+    (let (w ia) (sub32 255 a))
+    (return (div32 (add32 (add32 (mul32 dst ia) (mul32 src a)) 127) 255))))
+
+(fn rd_png_be32 (params (inout out (DynBuf U8)) (w v U32)) (ret Unit)
+  (body
+    (dbuf_push out (cast U8 (and32 (shr32 v 24) 0xFF)))
+    (dbuf_push out (cast U8 (and32 (shr32 v 16) 0xFF)))
+    (dbuf_push out (cast U8 (and32 (shr32 v 8) 0xFF)))
+    (dbuf_push out (cast U8 (and32 v 0xFF)))))
+
+(fn rd_png_chunk (params (inout out (DynBuf U8)) (w tag Str) (read data (DynBuf U8))) (ret Unit)
+  (body
+    (rd_png_be32 (inout out) (dbuf_len data))
+    (let (w at) (dbuf_len out))
+    (buf_push_str (inout out) tag)
+    (buf_push_buf (inout out) (read data))
+    (rd_png_be32 (inout out) (gzip_crc32_update 0 (read out) at (add32 4 (dbuf_len data))))))
+
+(fn rd_write_png (params (read sc RdScene) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w iw) (get sc img_w))
+    (let (w ih) (get sc img_h))
+    (let (w total) (mul32 iw ih))
+    ; Scanlines as PNG wants them: one filter byte, then RGB
+    (let (w stride) (add32 (mul32 iw 3) 1))
+    (let (1 raw) (dbuf_new U8 (mul32 stride ih)))
+    (let (1 cov) (dbuf_new U8 total))
+    (let (1 lim) (dbuf_new U8 total))
+    (defer (dbuf_free lim) (dbuf_free cov) (dbuf_free raw))
+    (let (w bg) (get sc bg))
+    (for (_y 0..ih)
+      (dbuf_push raw 0)
+      (for (_x 0..iw)
+        (dbuf_push raw (cast U8 (and32 (shr32 bg 16) 0xFF)))
+        (dbuf_push raw (cast U8 (and32 (shr32 bg 8) 0xFF)))
+        (dbuf_push raw (cast U8 (and32 bg 0xFF)))))
+    (buf_push_repeat (inout cov) 0 total)
+    (buf_push_repeat (inout lim) 0 total)
+    (let (w win) (RdBox (rd_clamp (addf64 (get sc wx0) 0.5) 0 iw) (rd_clamp (addf64 (get sc wy0) 0.5) 0 ih) (rd_clamp (addf64 (get sc wx1) 0.5) 0 iw) (rd_clamp (addf64 (get sc wy1) 0.5) 0 ih)))
+
+    (for (gi 0.. (dbuf_len (field sc groups)))
+      (let (w g) (dbuf_get (field sc groups) gi))
+      (if (orb (get g hidden) (eq32 (get g len) 0)) (then (continue)))
+      (var bx RdBox (RdBox 0 0 iw ih))
+      (if (get g board) (then (assign bx win)))
+      (rd_cov_group (read sc) gi bx (inout cov))
+      (let (w clipped) (ne32 (get g clip) FRAGUA_NONE))
+      (if clipped (then (rd_cov_group (read sc) (get g clip) bx (inout lim))))
+      (let (w al) (cast U32 (addf64 (mulf64 (get g alpha) 255.0) 0.5)))
+      (let (w cr) (and32 (shr32 (get g color) 16) 0xFF))
+      (let (w cg) (and32 (shr32 (get g color) 8) 0xFF))
+      (let (w cb) (and32 (get g color) 0xFF))
+      (for (y (get bx y0) (get bx y1))
+        (let (w row) (mul32 y iw))
+        (let (w rrow) (add32 (mul32 y stride) 1))
+        (for (x (get bx x0) (get bx x1))
+          (let (w i) (add32 row x))
+          (let (w c) (u8_to_u32 (dbuf_get cov i)))
+          (if (ne32 c 0)
+            (then
+              (dbuf_set cov i 0)
+              (var a U32 (div32 (add32 (mul32 c al) 127) 255))
+              (if clipped (then (assign a (div32 (add32 (mul32 a (u8_to_u32 (dbuf_get lim i))) 127) 255))))
+              (if (ne32 a 0)
+                (then
+                  (let (w o) (add32 rrow (mul32 x 3)))
+                  (dbuf_set raw o (cast U8 (rd_mix (u8_to_u32 (dbuf_get raw o)) cr a)))
+                  (dbuf_set raw (add32 o 1) (cast U8 (rd_mix (u8_to_u32 (dbuf_get raw (add32 o 1))) cg a)))
+                  (dbuf_set raw (add32 o 2) (cast U8 (rd_mix (u8_to_u32 (dbuf_get raw (add32 o 2))) cb a)))))))
+          (if clipped (then (dbuf_set lim i 0))))))
+
+    (dbuf_push out 0x89)
+    (buf_push_str (inout out) "PNG\r\n")
+    (dbuf_push out 0x1A)
+    (dbuf_push out '\n')
+    (let (1 hd) (dbuf_new U8 13))
+    (let (1 idat) (dbuf_new U8 65536))
+    (let (1 none) (dbuf_new U8 1))
+    (defer (dbuf_free none) (dbuf_free idat) (dbuf_free hd))
+    (rd_png_be32 (inout hd) iw)
+    (rd_png_be32 (inout hd) ih)
+    (dbuf_push hd 8)
+    (dbuf_push hd 2)
+    (dbuf_push hd 0)
+    (dbuf_push hd 0)
+    (dbuf_push hd 0)
+    (rd_png_chunk (inout out) "IHDR" (read hd))
+    (zlib_compress (read raw) 1 (inout idat))
+    (rd_png_chunk (inout out) "IDAT" (read idat))
+    (rd_png_chunk (inout out) "IEND" (read none))))
+
+; ---- SVG writer -------------------------------------------------------------
+
+(fn rd_f (params (inout out (DynBuf U8)) (w v F64)) (ret Unit)
+  (body
+    (buf_push_nm_mm (inout out) (mm_to_nm v) 2)))
+
+(fn rd_attr (params (inout out (DynBuf U8)) (w name Str) (w v F64)) (ret Unit)
+  (body
+    (dbuf_push out ' ')
+    (buf_push_str (inout out) name)
+    (buf_push_str (inout out) "=\"")
+    (rd_f (inout out) v)
+    (dbuf_push out '"')))
+
+(fn rd_svg_color (params (inout out (DynBuf U8)) (w c U32)) (ret Unit)
+  (body
+    (dbuf_push out '#')
+    (for (k 0..6)
+      (let (w d) (and32 (shr32 c (sub32 20 (mul32 k 4))) 15))
+      (if (lt32 d 10)
+        (then (dbuf_push out (add8 '0' (cast U8 d))))
+        (else (dbuf_push out (add8 'a' (cast U8 (sub32 d 10)))))))))
+
+(fn rd_svg_text (params (inout out (DynBuf U8)) (read t (DynBuf U8)) (w off U32) (w len U32)) (ret Unit)
+  (body
+    (for (i 0..len)
+      (let (w c) (dbuf_get t (add32 off i)))
+      (if (eq8 c '<') (then (buf_push_str (inout out) "&lt;") (continue)))
+      (if (eq8 c '>') (then (buf_push_str (inout out) "&gt;") (continue)))
+      (if (eq8 c '&') (then (buf_push_str (inout out) "&amp;") (continue)))
+      (if (lt8 c ' ') (then (continue)))
+      (dbuf_push out c))))
+
+(fn rd_svg_ops (params (read sc RdScene) (w g RdGroup) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (for (k 0.. (get g len))
+      (let (w op) (dbuf_get (field sc ops) (add32 (get g off) k)))
+      (var tail Str "/>\n")
+      (if (notb (get op dark)) (then (assign tail " fill=\"#000\" stroke=\"#000\"/>\n")))
+      (if (eq32 (get op kind) RD_LINE)
+        (then
+          (if (andb (eqf64 (get op x1) (get op x2)) (eqf64 (get op y1) (get op y2)))
+            (then
+              (buf_push_str (inout out) "<circle")
+              (rd_attr (inout out) "cx" (get op x1))
+              (rd_attr (inout out) "cy" (get op y1))
+              (rd_attr (inout out) "r" (divf64 (get op wd) 2.0)))
+            (else
+              (buf_push_str (inout out) "<line")
+              (rd_attr (inout out) "x1" (get op x1))
+              (rd_attr (inout out) "y1" (get op y1))
+              (rd_attr (inout out) "x2" (get op x2))
+              (rd_attr (inout out) "y2" (get op y2))
+              (rd_attr (inout out) "stroke-width" (get op wd))))
+          (buf_push_str (inout out) tail)))
+      (if (eq32 (get op kind) RD_RECT)
+        (then
+          (buf_push_str (inout out) "<rect")
+          (rd_attr (inout out) "x" (subf64 (get op x1) (divf64 (get op x2) 2.0)))
+          (rd_attr (inout out) "y" (subf64 (get op y1) (divf64 (get op y2) 2.0)))
+          (rd_attr (inout out) "width" (get op x2))
+          (rd_attr (inout out) "height" (get op y2))
+          (buf_push_str (inout out) tail)))
+      (if (eq32 (get op kind) RD_POLY)
+        (then
+          (buf_push_str (inout out) "<polygon points=\"")
+          (for (i 0.. (get op len))
+            (let (w q) (dbuf_get (field sc pts) (add32 (get op off) i)))
+            (if (gt32 i 0) (then (dbuf_push out ' ')))
+            (rd_f (inout out) (get q x))
+            (dbuf_push out ',')
+            (rd_f (inout out) (get q y)))
+          (dbuf_push out '"')
+          (buf_push_str (inout out) tail)))
+      (if (eq32 (get op kind) RD_TEXT)
+        (then
+          (let (w chars) (rd_text_chars (read (field sc txt)) (get op off) (get op len)))
+          (if (eq32 chars 0) (then (continue)))
+          (buf_push_str (inout out) "<text")
+          (if (gtf64 (get op x2) 0.5)
+            (then
+              (buf_push_str (inout out) " transform=\"translate(")
+              (rd_f (inout out) (addf64 (get op x1) (mulf64 6.0 (get op wd))))
+              (dbuf_push out ' ')
+              (rd_f (inout out) (get op y1))
+              (buf_push_str (inout out) ") rotate(-90)\""))
+            (else
+              (rd_attr (inout out) "x" (get op x1))
+              (rd_attr (inout out) "y" (addf64 (get op y1) (mulf64 6.0 (get op wd))))))
+          (rd_attr (inout out) "font-size" (mulf64 (get op wd) 8.5))
+          (rd_attr (inout out) "textLength" (mulf64 (get op wd) (subf64 (mulf64 (cast F64 chars) 6.0) 1.0)))
+          (buf_push_str (inout out) " lengthAdjust=\"spacingAndGlyphs\" stroke=\"none\">")
+          (rd_svg_text (inout out) (read (field sc txt)) (get op off) (get op len))
+          (buf_push_str (inout out) "</text>\n"))))))
+
+(fn rd_svg_has_clear (params (read sc RdScene) (w g RdGroup)) (ret Bool)
+  (body
+    (for (k 0.. (get g len))
+      (if (notb (get (dbuf_get (field sc ops) (add32 (get g off) k)) dark)) (then (return true))))
+    (return false)))
+
+(fn rd_svg_window (params (read sc RdScene) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (rd_attr (inout out) "x" (get sc wx0))
+    (rd_attr (inout out) "y" (get sc wy0))
+    (rd_attr (inout out) "width" (subf64 (get sc wx1) (get sc wx0)))
+    (rd_attr (inout out) "height" (subf64 (get sc wy1) (get sc wy0)))))
+
+(fn rd_write_svg (params (read sc RdScene) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (let (w ng) (dbuf_len (field sc groups)))
+    (buf_push_str (inout out) "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    (buf_push_u32 (inout out) (get sc img_w))
+    (buf_push_str (inout out) "\" height=\"")
+    (buf_push_u32 (inout out) (get sc img_h))
+    (buf_push_str (inout out) "\" viewBox=\"0 0 ")
+    (buf_push_u32 (inout out) (get sc img_w))
+    (dbuf_push out ' ')
+    (buf_push_u32 (inout out) (get sc img_h))
+    (buf_push_str (inout out) "\" font-family=\"Menlo,Consolas,DejaVu Sans Mono,monospace\" stroke-linecap=\"round\" stroke-width=\"0\">\n<defs>\n<clipPath id=\"win\"><rect")
+    (rd_svg_window (read sc) (inout out))
+    (buf_push_str (inout out) "/></clipPath>\n")
+    ; Groups with cut-outs, and groups used to limit others, become masks
+    (let (1 as_mask) (dbuf_new Bool ng))
+    (defer (dbuf_free as_mask))
+    (for (gi 0..ng)
+      (dbuf_push as_mask (rd_svg_has_clear (read sc) (dbuf_get (field sc groups) gi))))
+    (for (gi 0..ng)
+      (let (w c) (get (dbuf_get (field sc groups) gi) clip))
+      (if (ne32 c FRAGUA_NONE) (then (dbuf_set as_mask c true))))
+    (for (gi 0..ng)
+      (if (dbuf_get as_mask gi)
+        (then
+          (buf_push_str (inout out) "<mask id=\"m")
+          (buf_push_u32 (inout out) gi)
+          (buf_push_str (inout out) "\" maskUnits=\"userSpaceOnUse\"")
+          (rd_svg_window (read sc) (inout out))
+          (buf_push_str (inout out) "><g fill=\"#fff\" stroke=\"#fff\">\n")
+          (rd_svg_ops (read sc) (dbuf_get (field sc groups) gi) (inout out))
+          (buf_push_str (inout out) "</g></mask>\n"))))
+    (buf_push_str (inout out) "</defs>\n<rect width=\"100%\" height=\"100%\" fill=\"")
+    (rd_svg_color (inout out) (get sc bg))
+    (buf_push_str (inout out) "\"/>\n")
+    (for (gi 0..ng)
+      (let (w g) (dbuf_get (field sc groups) gi))
+      (if (orb (get g hidden) (eq32 (get g len) 0)) (then (continue)))
+      (buf_push_str (inout out) "<g")
+      (if (get g board) (then (buf_push_str (inout out) " clip-path=\"url(#win)\"")))
+      (if (ne32 (get g clip) FRAGUA_NONE)
+        (then
+          (buf_push_str (inout out) " mask=\"url(#m")
+          (buf_push_u32 (inout out) (get g clip))
+          (buf_push_str (inout out) ")\"")))
+      (rd_attr (inout out) "opacity" (get g alpha))
+      (buf_push_str (inout out) " fill=\"")
+      (rd_svg_color (inout out) (get g color))
+      (buf_push_str (inout out) "\" stroke=\"")
+      (rd_svg_color (inout out) (get g color))
+      (buf_push_str (inout out) "\">\n")
+      (if (dbuf_get as_mask gi)
+        (then
+          (buf_push_str (inout out) "<rect")
+          (rd_svg_window (read sc) (inout out))
+          (buf_push_str (inout out) " mask=\"url(#m")
+          (buf_push_u32 (inout out) gi)
+          (buf_push_str (inout out) ")\"/>\n"))
+        (else (rd_svg_ops (read sc) g (inout out))))
+      (buf_push_str (inout out) "</g>\n"))
+    (buf_push_str (inout out) "</svg>\n")))
+
+; ---- Scene building ---------------------------------------------------------
+
+(fn rd_layer_color (params (read p Project) (w layer U32)) (ret U32)
+  (body
+    (if (eq32 layer 0) (then (return 0xD9534A)))
+    (if (eq32 (add32 layer 1) (proj_copper_count (read p))) (then (return 0x4A80E0)))
+    (let (w k) (mod32 layer 4))
+    (if (eq32 k 1) (then (return 0xC9A63A)))
+    (if (eq32 k 2) (then (return 0x3FB57A)))
+    (if (eq32 k 3) (then (return 0xB06AD9)))
+    (return 0x3FB8C9)))
+
+(fn rd_copper (params (read p Project) (inout sc RdScene) (w layer U32)) (ret Unit)
+  (body
+    (let (1 g) (dbuf_new U8 16384))
+    (defer (dbuf_free g))
+    (fab_write_copper_gerber (read p) layer (inout g))
+    (rd_gerber (inout sc) (read g))))
+
+(fn rd_pads (params (read p Project) (inout sc RdScene) (w layer U32) (w expand_nm I64)) (ret Unit)
+  (body
+    (let (1 g) (dbuf_new U8 8192))
+    (defer (dbuf_free g))
+    (fab_write_pad_layer_gerber (read p) layer "Pads" "Pads" expand_nm false (inout g))
+    (rd_gerber (inout sc) (read g))))
+
+; Board shape as the fab cuts it: the region behind a full pour with no inset.
+(fn rd_board_shape (params (read p Project) (inout sc RdScene)) (ret Unit)
+  (body
+    (let (1 g) (dbuf_new U8 512))
+    (defer (dbuf_free g))
+    (gerber_push_region_board (inout g) (get p outline_w_nm) (get p outline_h_nm) (fab_corner_r (read p)) 0)
+    (rd_gerber (inout sc) (read g))))
+
+(fn rd_board_outline (params (read p Project) (inout sc RdScene) (w width F64)) (ret Unit)
+  (body
+    (let (w a) (dbuf_len (field sc pts)))
+    (let (1 g) (dbuf_new U8 512))
+    (defer (dbuf_free g))
+    (gerber_push_region_board (inout g) (get p outline_w_nm) (get p outline_h_nm) (fab_corner_r (read p)) 0)
+    ; Read the region as points only, then stroke it
+    (let (w before) (dbuf_len (field sc ops)))
+    (rd_gerber (inout sc) (read g))
+    (let (w op) (dbuf_get (field sc ops) before))
+    (let (w n) (get op len))
+    (dbuf_set (field sc ops) before (RdOp RD_LINE true 0.0 0.0 0.0 0.0 0.0 0 0))
+    (for (i 0..n)
+      (let (w q) (dbuf_get (field sc pts) (add32 a i)))
+      (let (w r) (dbuf_get (field sc pts) (add32 a (mod32 (add32 i 1) n))))
+      (rd_line (inout sc) (get q x) (get q y) (get r x) (get r y) width))))
+
+(fn rd_dot_nm (params (inout sc RdScene) (w x I64) (w y I64) (w d I64)) (ret Unit)
+  (body
+    (let (w px) (rd_px (read sc) x))
+    (let (w py) (rd_py (read sc) y))
+    (rd_line (inout sc) px py px py (mulf64 (nm_to_mm d) (get sc s)))))
+
+(fn rd_holes (params (read p Project) (inout sc RdScene)) (ret Unit)
+  (body
+    (for (i 0.. (dbuf_len (field p vias)))
+      (let (w v) (dbuf_get (field p vias) i))
+      (rd_dot_nm (inout sc) (get v x_nm) (get v y_nm) (get v drill_nm)))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (gti64 (get pd drill_nm) 0)
+        (then
+          (let (w c) (pad_world_center (dbuf_get (field p footprints) (get pd fp_idx)) pd))
+          (rd_dot_nm (inout sc) (get c x) (get c y) (get pd drill_nm)))))
+    (for (i 0.. (dbuf_len (field p holes)))
+      (let (w h) (dbuf_get (field p holes) i))
+      (rd_dot_nm (inout sc) (get h x_nm) (get h y_nm) (get h diam_nm)))))
+
+; True when footprint `fp` belongs in this view (side 0 = top, 1 = bottom, 2 = both).
+(fn rd_fp_in_side (params (read p Project) (w fp Footprint) (w side U32)) (ret Bool)
+  (body
+    (if (eq32 side 2) (then (return true)))
+    (let (w on_top) (eq32 (proj_resolve_layer (read p) (get fp layer)) 0))
+    (if (eq32 side 0) (then (return on_top)))
+    (return (notb on_top))))
+
+(fn rd_bodies (params (read p Project) (inout sc RdScene) (w side U32) (w line_w F64)) (ret Unit)
+  (body
+    (for (i 0.. (dbuf_len (field p footprints)))
+      (let (w fp) (dbuf_get (field p footprints) i))
+      (if (rd_fp_in_side (read p) fp side)
+        (then
+          (let (w r) (fp_world_body_rect fp))
+          (let (w x0) (rd_px (read sc) (get r min_x)))
+          (let (w x1) (rd_px (read sc) (get r max_x)))
+          (let (w y0) (rd_py (read sc) (get r min_y)))
+          (let (w y1) (rd_py (read sc) (get r max_y)))
+          (if (gtf64 line_w 0.0)
+            (then (rd_frame (inout sc) x0 y0 x1 y1 line_w))
+            (else (rd_rect (inout sc) x0 y0 x1 y1))))))))
+
+; References centred on their parts, as large as the body allows. `halo` widens them as a backing.
+(fn rd_refs (params (read p Project) (inout sc RdScene) (w side U32) (w plate Bool)) (ret Unit)
+  (body
+    (let (1 t) (dbuf_new U8 16))
+    (defer (dbuf_free t))
+    (for (i 0.. (dbuf_len (field p footprints)))
+      (let (w fp) (dbuf_get (field p footprints) i))
+      (if (notb (rd_fp_in_side (read p) fp side)) (then (continue)))
+      (dbuf_clear t)
+      (proj_span_push (read p) (get fp ref) (inout t))
+      (let (w n) (rd_text_chars (read t) 0 (dbuf_len t)))
+      (if (eq32 n 0) (then (continue)))
+      (let (w r) (fp_world_body_rect fp))
+      (let (w cx) (divf64 (addf64 (rd_px (read sc) (get r min_x)) (rd_px (read sc) (get r max_x))) 2.0))
+      (let (w cy) (divf64 (addf64 (rd_py (read sc) (get r min_y)) (rd_py (read sc) (get r max_y))) 2.0))
+      (let (w bw) (subf64 (mulf64 (nm_to_mm (get r max_x)) (get sc s)) (mulf64 (nm_to_mm (get r min_x)) (get sc s))))
+      (let (w bh) (subf64 (mulf64 (nm_to_mm (get r max_y)) (get sc s)) (mulf64 (nm_to_mm (get r min_y)) (get sc s))))
+      (let (w tw) (subf64 (mulf64 (cast F64 n) 6.0) 2.0))
+      (let (w vert) (gtf64 bh (mulf64 bw 1.3)))
+      (let (w along) (maxf64 bw bh))
+      (let (w across) (minf64 bw bh))
+      (var gu F64 (minf64 (divf64 (mulf64 along 0.84) tw) (divf64 (mulf64 across 0.6) 6.0)))
+      (assign gu (minf64 gu (minf64 (mulf64 (get sc s) 0.3) (mulf64 (get sc u) 2.0))))
+      (if (ltf64 gu 0.75) (then (continue)))
+      (var x F64 (subf64 cx (divf64 (mulf64 tw gu) 2.0)))
+      (var y F64 (subf64 cy (mulf64 3.0 gu)))
+      (if (andb vert (ltf64 across (mulf64 (mulf64 tw gu) 1.15)))
+        (then
+          (assign x (subf64 cx (mulf64 3.0 gu)))
+          (assign y (addf64 cy (divf64 (mulf64 tw gu) 2.0)))
+          (if plate
+            (then (rd_rect (inout sc) (subf64 x (mulf64 1.5 gu)) (addf64 y (mulf64 1.5 gu)) (addf64 x (mulf64 7.5 gu)) (subf64 y (mulf64 (addf64 tw 1.5) gu))))
+            (else (rd_text (inout sc) x y gu true (read t)))))
+        (else
+          (if plate
+            (then (rd_rect (inout sc) (subf64 x (mulf64 1.5 gu)) (subf64 y (mulf64 1.5 gu)) (addf64 x (mulf64 (addf64 tw 1.5) gu)) (addf64 y (mulf64 7.5 gu))))
+            (else (rd_text (inout sc) x y gu false (read t)))))))))
+
+; Tracks, vias and pads of one net (or of every net when `net` is FRAGUA_NONE), without pours.
+(fn rd_net_copper (params (read p Project) (inout sc RdScene) (w net U32) (w layer U32)) (ret Unit)
+  (body
+    (let (w any) (eq32 net FRAGUA_NONE))
+    (var nm StrSpan (StrSpan 0 0))
+    (if (notb any) (then (assign nm (get (dbuf_get (field p nets) net) name))))
+    (for (i 0.. (dbuf_len (field p traces)))
+      (let (w t) (dbuf_get (field p traces) i))
+      (if (andb (orb (eq32 layer FRAGUA_NONE) (eq32 layer (get t layer))) (orb any (proj_span_eq (read p) (get t net) nm)))
+        (then
+          (rd_line (inout sc) (rd_px (read sc) (get t x1_nm)) (rd_py (read sc) (get t y1_nm)) (rd_px (read sc) (get t x2_nm)) (rd_py (read sc) (get t y2_nm)) (mulf64 (nm_to_mm (get t width_nm)) (get sc s))))))
+    (for (i 0.. (dbuf_len (field p vias)))
+      (let (w v) (dbuf_get (field p vias) i))
+      (if (orb any (proj_span_eq (read p) (get v net) nm))
+        (then (rd_dot_nm (inout sc) (get v x_nm) (get v y_nm) (get v diam_nm)))))
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (orb any (proj_span_eq (read p) (get pd net) nm))
+        (then
+          (if (ne32 layer FRAGUA_NONE) (then (if (notb (pad_occupies_layer (read p) pd layer)) (then (continue)))))
+          (let (w fp) (dbuf_get (field p footprints) (get pd fp_idx)))
+          (let (w r) (pad_world_rect fp pd))
+          (if (gti64 (get pd drill_nm) 0)
+            (then
+              (let (w c) (pad_world_center fp pd))
+              (rd_dot_nm (inout sc) (get c x) (get c y) (subi64 (get r max_x) (get r min_x))))
+            (else
+              (rd_rect (inout sc) (rd_px (read sc) (get r min_x)) (rd_py (read sc) (get r min_y)) (rd_px (read sc) (get r max_x)) (rd_py (read sc) (get r max_y))))))))))
+
+; ---- Unjoined nets ----------------------------------------------------------
+
+(struct RdWire
+  (x1_nm I64)
+  (y1_nm I64)
+  (x2_nm I64)
+  (y2_nm I64))
+
+; One straight wire per missing join, between the nearest points of two separate pieces.
+(fn rd_airwires (params (read p Project) (inout wires (DynBuf RdWire))) (ret U32)
+  (body
+    (let (1 nodes) (dbuf_new NetNode 64))
+    (let (1 best) (dbuf_new F64 64))
+    (let (1 from) (dbuf_new U32 64))
+    (defer (dbuf_free from) (dbuf_free best) (dbuf_free nodes))
+    (var open_nets U32 0)
+    (for (ni 0.. (dbuf_len (field p nets)))
+      (drc_net_nodes (read p) (get (dbuf_get (field p nets) ni) name) (inout nodes))
+      (let (w n) (dbuf_len nodes))
+      (if (lt32 n 2) (then (continue)))
+      ; Only pieces that hold a pad count; loose copper needs no wire
+      (var pads U32 0)
+      (while (lt32 pads n)
+        (if (eq32 (get (dbuf_get nodes pads) pad) FRAGUA_NONE) (then (break)))
+        (assign pads (add32 pads 1)))
+      (dbuf_clear best)
+      (dbuf_clear from)
+      (for (i 0..n)
+        (var has_pad Bool false)
+        (for (k 0..pads)
+          (if (eq32 (get (dbuf_get nodes k) root) (get (dbuf_get nodes i) root)) (then (assign has_pad true) (break))))
+        (if has_pad
+          (then (dbuf_push best 1.0e18))
+          (else (dbuf_push best -1.0)))
+        (dbuf_push from 0))
+      (var cur U32 (get (dbuf_get nodes 0) root))
+      (var joins U32 0)
+      (while true
+        ; Absorb piece `cur` (best < 0 marks points already inside)
+        (for (i 0..n)
+          (let (w a) (dbuf_get nodes i))
+          (if (eq32 (get a root) cur)
+            (then
+              (dbuf_set best i -1.0)
+              (for (k 0..n)
+                (if (gtf64 (dbuf_get best k) 0.0)
+                  (then
+                    (let (w b) (dbuf_get nodes k))
+                    (if (ne32 (get b root) cur)
+                      (then
+                        (let (w d) (addf64 0.000001 (dist_pt_pt_mm (nm_to_mm (get a x_nm)) (nm_to_mm (get a y_nm)) (nm_to_mm (get b x_nm)) (nm_to_mm (get b y_nm)))))
+                        (if (ltf64 d (dbuf_get best k))
+                          (then
+                            (dbuf_set best k d)
+                            (dbuf_set from k i)))))))))))
+        (var pick U32 FRAGUA_NONE)
+        (var pd F64 1.0e17)
+        (for (k 0..n)
+          (let (w d) (dbuf_get best k))
+          (if (andb (gtf64 d 0.0) (ltf64 d pd)) (then (assign pd d) (assign pick k))))
+        (if (eq32 pick FRAGUA_NONE) (then (break)))
+        (let (w a) (dbuf_get nodes (dbuf_get from pick)))
+        (let (w b) (dbuf_get nodes pick))
+        (dbuf_push wires (RdWire (get a x_nm) (get a y_nm) (get b x_nm) (get b y_nm)))
+        (assign joins (add32 joins 1))
+        (assign cur (get b root)))
+      (if (gt32 joins 0) (then (assign open_nets (add32 open_nets 1)))))
+    (return open_nets)))
+
+(fn rd_dashes (params (inout sc RdScene) (read wires (DynBuf RdWire)) (w width F64)) (ret Unit)
+  (body
+    (let (w u) (get sc u))
+    (for (i 0.. (dbuf_len wires))
+      (let (w a) (dbuf_get wires i))
+      (let (w x1) (rd_px (read sc) (get a x1_nm)))
+      (let (w y1) (rd_py (read sc) (get a y1_nm)))
+      (let (w x2) (rd_px (read sc) (get a x2_nm)))
+      (let (w y2) (rd_py (read sc) (get a y2_nm)))
+      (let (w len) (dist_pt_pt_mm x1 y1 x2 y2))
+      (let (w step) (mulf64 u 5.0))
+      (var t F64 0.0)
+      (while (ltf64 t len)
+        (let (w e) (minf64 len (addf64 t (mulf64 step 0.55))))
+        (rd_line (inout sc) (addf64 x1 (divf64 (mulf64 (subf64 x2 x1) t) len)) (addf64 y1 (divf64 (mulf64 (subf64 y2 y1) t) len)) (addf64 x1 (divf64 (mulf64 (subf64 x2 x1) e) len)) (addf64 y1 (divf64 (mulf64 (subf64 y2 y1) e) len)) width)
+        (assign t (addf64 t step)))
+      (rd_line (inout sc) x1 y1 x1 y1 (mulf64 width 2.2))
+      (rd_line (inout sc) x2 y2 x2 y2 (mulf64 width 2.2)))))
+
+; ---- DRC marks & legend -----------------------------------------------------
+
+; Board findings in drawing order: errors first, then warnings. ERC findings have no place on the board.
+(fn rd_collect_marks (params (read p Project) (inout ids (DynBuf U32))) (ret Unit)
+  (body
+    (for (pass 0..2)
+      (for (i 0.. (dbuf_len (field p drc_items)))
+        (let (w it) (dbuf_get (field p drc_items) i))
+        (if (lt32 (get it kind) ERC_UNCONNECTED_PIN)
+          (then
+            (let (w is_err) (eq32 (get it severity) SEV_ERROR))
+            (if (orb (andb (eq32 pass 0) is_err) (andb (eq32 pass 1) (notb is_err)))
+              (then (dbuf_push ids i)))))))))
+
+(fn rd_marks (params (read p Project) (inout sc RdScene) (read ids (DynBuf U32)) (w part U32) (w want_err Bool)) (ret Unit)
+  (body
+    ; part 0 = dark halo, 1 = ring, 2 = number
+    (let (1 t) (dbuf_new U8 8))
+    (defer (dbuf_free t))
+    (let (w u) (get sc u))
+    (let (w r) (mulf64 u 6.0))
+    (for (k 0.. (dbuf_len ids))
+      (let (w it) (dbuf_get (field p drc_items) (dbuf_get ids k)))
+      (let (w is_err) (eq32 (get it severity) SEV_ERROR))
+      (if (ne8 (bool_u8 is_err) (bool_u8 want_err)) (then (continue)))
+      (let (w x) (rd_px (read sc) (get it x_nm)))
+      (let (w y) (rd_py (read sc) (get it y_nm)))
+      (if (orb (ltf64 x (subf64 (get sc wx0) r)) (orb (gtf64 x (addf64 (get sc wx1) r)) (orb (ltf64 y (subf64 (get sc wy0) r)) (gtf64 y (addf64 (get sc wy1) r))))) (then (continue)))
+      ; Findings on the same spot share one ring and list their numbers
+      (dbuf_clear t)
+      (buf_push_u32 (inout t) (add32 k 1))
+      (var shown U32 1)
+      (var taken Bool false)
+      (for (q 0.. (dbuf_len ids))
+        (if (eq32 q k) (then (continue)))
+        (let (w ot) (dbuf_get (field p drc_items) (dbuf_get ids q)))
+        (if (gtf64 (dist_pt_pt_mm x y (rd_px (read sc) (get ot x_nm)) (rd_py (read sc) (get ot y_nm))) (mulf64 u 1.5)) (then (continue)))
+        (if (lt32 q k) (then (assign taken true) (break)))
+        (assign shown (add32 shown 1))
+        (if (le32 shown 3)
+          (then
+            (dbuf_push t ',')
+            (buf_push_u32 (inout t) (add32 q 1))))
+        (if (eq32 shown 4) (then (buf_push_str (inout t) "+"))))
+      (if taken (then (continue)))
+      (let (w tw) (mulf64 (subf64 (mulf64 (cast F64 (dbuf_len t)) 6.0) 2.0) u))
+      ; The number sits outside the ring, on whichever side stays in the picture
+      (var tx F64 (addf64 x (mulf64 r 0.9)))
+      (var ty F64 (subf64 (subf64 y (mulf64 r 0.9)) (mulf64 7.0 u)))
+      (if (gtf64 (addf64 (addf64 tx tw) (mulf64 2.0 u)) (get sc wx1)) (then (assign tx (subf64 (subf64 x (mulf64 r 0.9)) tw))))
+      (if (ltf64 ty (addf64 (get sc wy0) (mulf64 2.0 u))) (then (assign ty (addf64 (addf64 y (mulf64 r 0.9)) u))))
+      (if (eq32 part 0)
+        (then
+          (rd_circle (inout sc) x y r (mulf64 u 2.6))
+          (rd_rect (inout sc) (subf64 tx (mulf64 1.5 u)) (subf64 ty (mulf64 1.5 u)) (addf64 (addf64 tx tw) (mulf64 1.5 u)) (addf64 ty (mulf64 7.5 u)))))
+      (if (eq32 part 1) (then (rd_circle (inout sc) x y r (mulf64 u 1.3))))
+      (if (eq32 part 2) (then (rd_text (inout sc) tx ty u false (read t)))))))
+
+(fn bool_u8 (params (w b Bool)) (ret U8)
+  (body
+    (if b (then (return 1)))
+    (return 0)))
+
+(struct RdLegend linear
+  (txt (DynBuf U8))
+  (lines (DynBuf StrSpan))
+  (colors (DynBuf U32)))
+
+; Adds `t` to the legend, wrapped at `cols` characters.
+(fn rd_legend_add (params (inout lg RdLegend) (read t (DynBuf U8)) (w cols U32) (w color U32)) (ret Unit)
+  (body
+    (let (w n) (dbuf_len t))
+    (var i U32 0)
+    (var first Bool true)
+    (while (lt32 i n)
+      (let (w off) (dbuf_len (field lg txt)))
+      (var room U32 cols)
+      (if (notb first)
+        (then
+          (buf_push_str (inout (field lg txt)) "    ")
+          (assign room (sub32 cols 4))))
+      ; Break at the last space that fits
+      (var e U32 n)
+      (if (gt32 (sub32 n i) room)
+        (then
+          (assign e (add32 i room))
+          (var b U32 e)
+          (while (gt32 b (add32 i (div32 room 2)))
+            (if (eq8 (dbuf_get t b) ' ') (then (assign e b) (break)))
+            (assign b (sub32 b 1)))))
+      (buf_push_span (inout (field lg txt)) (read t) (StrSpan i (sub32 e i)))
+      (dbuf_push (field lg lines) (StrSpan off (sub32 (dbuf_len (field lg txt)) off)))
+      (dbuf_push (field lg colors) color)
+      (assign i e)
+      (while (lt32 i n)
+        (if (ne8 (dbuf_get t i) ' ') (then (break)))
+        (assign i (add32 i 1)))
+      (assign first false))))
+
+(fn render_view_name (params (read p Project) (w view U32) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (if (eq32 view RD_TOP) (then (buf_push_str (inout out) "top") (return)))
+    (if (eq32 view RD_BOTTOM) (then (buf_push_str (inout out) "bottom") (return)))
+    (if (eq32 view RD_COPPER) (then (buf_push_str (inout out) "copper") (return)))
+    (proj_layer_name_push (read p) (sub32 view RD_LAYER0) (inout out))))
+
+(fn rd_build_legend (params (read p Project) (w o RenderOpts) (read ids (DynBuf U32)) (w open_nets U32) (w cols U32) (inout lg RdLegend)) (ret Unit)
+  (body
+    (let (1 t) (dbuf_new U8 128))
+    (defer (dbuf_free t))
+    (proj_span_push (read p) (get p name) (inout t))
+    (buf_push_str (inout t) "  |  ")
+    (let (w v) (get o view))
+    (if (eq32 v RD_TOP) (then (buf_push_str (inout t) "top side")))
+    (if (eq32 v RD_BOTTOM) (then (buf_push_str (inout t) "bottom side (seen from below)")))
+    (if (eq32 v RD_COPPER) (then (buf_push_str (inout t) "all copper layers, seen from above")))
+    (if (ge32 v RD_LAYER0)
+      (then
+        (buf_push_str (inout t) "copper layer ")
+        (render_view_name (read p) v (inout t))
+        (buf_push_str (inout t) ", seen from above")))
+    (buf_push_str (inout t) "  |  ")
+    (buf_push_nm_mm (inout t) (get p outline_w_nm) 2)
+    (buf_push_str (inout t) " x ")
+    (buf_push_nm_mm (inout t) (get p outline_h_nm) 2)
+    (buf_push_str (inout t) " mm, ")
+    (buf_push_u32 (inout t) (proj_copper_count (read p)))
+    (buf_push_str (inout t) " layers")
+    (rd_legend_add (inout lg) (read t) cols 0xE6EDF3)
+
+    (if (ne32 (get o net) FRAGUA_NONE)
+      (then
+        (dbuf_clear t)
+        (buf_push_str (inout t) "Highlighted net: ")
+        (proj_span_push (read p) (get (dbuf_get (field p nets) (get o net)) name) (inout t))
+        (rd_legend_add (inout lg) (read t) cols 0xFFE14D)))
+
+    (if (eq32 v RD_COPPER)
+      (then
+        (for (l 0.. (proj_copper_count (read p)))
+          (dbuf_clear t)
+          (buf_push_str (inout t) "= ")
+          (proj_layer_name_push (read p) l (inout t))
+          (rd_legend_add (inout lg) (read t) cols (rd_layer_color (read p) l)))))
+
+    (if (notb (get o marks)) (then (return)))
+    (dbuf_clear t)
+    (buf_push_str (inout t) "DRC: ")
+    (buf_push_u32 (inout t) (get p drc_errors))
+    (buf_push_str (inout t) " errors, ")
+    (buf_push_u32 (inout t) (get p drc_warnings))
+    (buf_push_str (inout t) " warnings  |  ")
+    (if (eq32 open_nets 0)
+      (then (buf_push_str (inout t) "all nets joined"))
+      (else
+        (buf_push_u32 (inout t) open_nets)
+        (buf_push_str (inout t) " nets not fully joined (dashed lines)")))
+    (var col U32 0x56D364)
+    (if (orb (gt32 (get p drc_errors) 0) (gt32 open_nets 0)) (then (assign col 0xFF7B72)))
+    (rd_legend_add (inout lg) (read t) cols col)
+    (let (w n) (dbuf_len ids))
+    (for (k 0..n)
+      (if (ge32 k RD_MAX_LEGEND)
+        (then
+          (dbuf_clear t)
+          (buf_push_str (inout t) "... and ")
+          (buf_push_u32 (inout t) (sub32 n k))
+          (buf_push_str (inout t) " more; `fragua drc` lists them all")
+          (rd_legend_add (inout lg) (read t) cols 0x8B949E)
+          (break)))
+      (let (w it) (dbuf_get (field p drc_items) (dbuf_get ids k)))
+      (dbuf_clear t)
+      (buf_push_u32 (inout t) (add32 k 1))
+      (buf_push_str (inout t) "  ")
+      (buf_push_str (inout t) (drc_kind_str (get it kind)))
+      (if (gt32 (get (get it net) len) 0)
+        (then
+          (buf_push_str (inout t) " [")
+          (proj_span_push (read p) (get it net) (inout t))
+          (dbuf_push t ']')))
+      (buf_push_str (inout t) ": ")
+      (proj_span_push (read p) (get it msg) (inout t))
+      (var c U32 0xFFA657)
+      (if (eq32 (get it severity) SEV_ERROR) (then (assign c 0xFF7B72)))
+      (rd_legend_add (inout lg) (read t) cols c))))
+
+; Renders one view. Runs the DRC first so marks and legend are current.
+; Returns false when the requested size is too large.
+(fn render_board (params (inout p Project) (w o RenderOpts) (w as_svg Bool) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (if (get o marks) (then (let (w _e) (drc_run_all (inout p)))))
+    (let (w view) (get o view))
+    (if (eq32 view RD_ALL) (then (return false)))
+
+    ; Window of the board to show, in mm
+    (var x0 F64 0.0)
+    (var y0 F64 0.0)
+    (var x1 F64 (nm_to_mm (get p outline_w_nm)))
+    (var y1 F64 (nm_to_mm (get p outline_h_nm)))
+    (if (get o crop)
+      (then
+        (assign x0 (get o cx0))
+        (assign y0 (get o cy0))
+        (assign x1 (get o cx1))
+        (assign y1 (get o cy1))))
+    (let (w bw) (subf64 x1 x0))
+    (let (w bh) (subf64 y1 y0))
+    (if (orb (lef64 bw 0.0) (lef64 bh 0.0)) (then (return false)))
+    (var s F64 (get o scale))
+    (var pad F64 24.0)
+    (if (gt32 (get o width) 0)
+      (then
+        (assign pad (maxf64 8.0 (mulf64 (cast F64 (get o width)) 0.02)))
+        (if (lef64 s 0.0) (then (assign s (divf64 (subf64 (cast F64 (get o width)) (mulf64 2.0 pad)) bw)))))
+      (else (if (lef64 s 0.0) (then (assign s (minf64 (divf64 1552.0 bw) (divf64 1400.0 bh)))))))
+    (var fw F64 (addf64 (mulf64 bw s) (mulf64 2.0 pad)))
+    (if (gt32 (get o width) 0)
+      (then (assign fw (maxf64 fw (cast F64 (get o width)))))
+      (else (assign fw (maxf64 fw 900.0))))
+    (if (orb (gtf64 fw RD_MAX_SIDE) (gtf64 (mulf64 bh s) RD_MAX_SIDE)) (then (return false)))
+    (let (w iw) (cast U32 (ceilf64 fw)))
+    (let (w u) (minf64 5.0 (maxf64 1.5 (divf64 fw 800.0))))
+    (let (w cols) (cast U32 (maxf64 24.0 (floorf64 (divf64 (subf64 fw (mulf64 2.0 pad)) (mulf64 6.0 u))))))
+
+    (let (1 wires) (dbuf_new RdWire 16))
+    (let (1 ids) (dbuf_new U32 16))
+    (defer (dbuf_free ids) (dbuf_free wires))
+    (var open_nets U32 0)
+    (if (get o marks)
+      (then
+        (assign open_nets (rd_airwires (read p) (inout wires)))
+        (rd_collect_marks (read p) (inout ids))))
+    (let (1 lg) (RdLegend (dbuf_new U8 512) (dbuf_new StrSpan 16) (dbuf_new U32 16)))
+    (rd_build_legend (read p) o (read ids) open_nets cols (inout lg))
+    (let (w nl) (dbuf_len (field lg lines)))
+
+    (let (w wx0) (divf64 (subf64 fw (mulf64 bw s)) 2.0))
+    (let (w wy1) (addf64 pad (mulf64 bh s)))
+    (let (w fh) (addf64 (addf64 (addf64 wy1 pad) (mulf64 (mulf64 (cast F64 nl) 11.0) u)) (divf64 pad 2.0)))
+    (let (w mirror) (eq32 view RD_BOTTOM))
+    (var ox F64 (subf64 wx0 (mulf64 x0 s)))
+    (if mirror (then (assign ox (addf64 wx0 (mulf64 x1 s)))))
+    (let (1 sc) (RdScene
+        :ops (dbuf_new RdOp 1024)
+        :pts (dbuf_new RdPt 256)
+        :txt (dbuf_new U8 1024)
+        :groups (dbuf_new RdGroup 32)
+        :img_w iw
+        :img_h (cast U32 (ceilf64 fh))
+        :bg 0x0D1117
+        :s s
+        :ox ox
+        :oy (addf64 wy1 (mulf64 y0 s))
+        :mirror mirror
+        :wx0 wx0
+        :wy0 pad
+        :wx1 (addf64 wx0 (mulf64 bw s))
+        :wy1 wy1
+        :u u))
+
+    (let (w none) FRAGUA_NONE)
+    (let (w edge) (maxf64 1.5 (mulf64 u 0.9)))
+    (let (w real) (orb (eq32 view RD_TOP) (eq32 view RD_BOTTOM)))
+    (var side U32 2)
+    (if real
+      (then
+        ; Finished board: solder mask, copper below it, bare pads, silk, parts
+        (assign side view)
+        (var layer U32 0)
+        (if mirror (then (assign layer (sub32 (proj_copper_count (read p)) 1))))
+        (let (w _b) (rd_group (inout sc) 0x0A4A2C 1.0 none false true))
+        (rd_board_shape (read p) (inout sc))
+        (let (w cu) (rd_group (inout sc) 0x1C7A48 1.0 none false true))
+        (rd_copper (read p) (inout sc) layer)
+        (let (w _s) (rd_group (inout sc) 0xE8E8E2 0.9 none false true))
+        (let (1 sg) (dbuf_new U8 4096))
+        (fab_write_silk_gerber (read p) layer (inout sg))
+        (rd_gerber (inout sc) (read sg))
+        (dbuf_free sg)
+        (let (w mk) (rd_group (inout sc) 0x8D7B4B 1.0 none false true))
+        (rd_pads (read p) (inout sc) layer 100000)
+        (let (w au) (rd_group (inout sc) 0xE0B65C 1.0 mk false true))
+        ; Bare copper = copper layer seen through the mask openings
+        (let (w cg) (dbuf_get (field sc groups) cu))
+        (let (w ag) (dbuf_get (field sc groups) au))
+        (dbuf_set (field sc groups) au (RdGroup (get cg off) (get cg len) (get ag clip) (get ag color) (get ag alpha) false true)))
+      (else
+        (let (w _b) (rd_group (inout sc) 0x1B222C 1.0 none false true))
+        (rd_board_shape (read p) (inout sc))
+        (if (eq32 view RD_COPPER)
+          (then
+            (var l U32 (proj_copper_count (read p)))
+            (while (gt32 l 0)
+              (assign l (sub32 l 1))
+              (let (w _c) (rd_group (inout sc) (rd_layer_color (read p) l) 0.16 none false true))
+              (rd_copper (read p) (inout sc) l)
+              (let (w _t) (rd_group (inout sc) (rd_layer_color (read p) l) 0.72 none false true))
+              (rd_net_copper (read p) (inout sc) FRAGUA_NONE l)))
+          (else
+            (let (w l) (sub32 view RD_LAYER0))
+            (let (w _c) (rd_group (inout sc) (rd_layer_color (read p) l) 0.8 none false true))
+            (rd_copper (read p) (inout sc) l)
+            (let (w _p) (rd_group (inout sc) 0xFFFFFF 0.28 none false true))
+            (rd_pads (read p) (inout sc) l 0)))))
+
+    (if (ne32 (get o net) none)
+      (then
+        (var hl U32 none)
+        (if (eq32 view RD_TOP) (then (assign hl 0)))
+        (if mirror (then (assign hl (sub32 (proj_copper_count (read p)) 1))))
+        (if (ge32 view RD_LAYER0) (then (assign hl (sub32 view RD_LAYER0))))
+        (let (w _h) (rd_group (inout sc) 0xFFE14D 0.95 none false true))
+        (rd_net_copper (read p) (inout sc) (get o net) hl)))
+
+    (let (w _h) (rd_group (inout sc) 0x05070A 1.0 none false true))
+    (rd_holes (read p) (inout sc))
+    (if real
+      (then
+        (let (w _bd) (rd_group (inout sc) 0x10141A 0.34 none false true))
+        (rd_bodies (read p) (inout sc) side 0.0))
+      (else
+        (let (w _bd) (rd_group (inout sc) 0xB8C4D0 0.45 none false true))
+        (rd_bodies (read p) (inout sc) side (maxf64 1.0 (mulf64 u 0.5)))))
+    (let (w _e) (rd_group (inout sc) 0xD9B96A 1.0 none false false))
+    (if (get o crop)
+      (then (rd_frame (inout sc) (get sc wx0) (get sc wy0) (get sc wx1) (get sc wy1) edge))
+      (else (rd_board_outline (read p) (inout sc) edge)))
+    (if (get o refs)
+      (then
+        (let (w _rp) (rd_group (inout sc) 0x10141A 0.6 none false true))
+        (rd_refs (read p) (inout sc) side true)
+        (let (w _rt) (rd_group (inout sc) 0xFFFFFF 1.0 none false true))
+        (rd_refs (read p) (inout sc) side false)))
+
+    (if (get o marks)
+      (then
+        (let (w _w0) (rd_group (inout sc) 0x000000 0.7 none false true))
+        (rd_dashes (inout sc) (read wires) (mulf64 u 2.2))
+        (let (w _w1) (rd_group (inout sc) 0xFF5CF4 1.0 none false true))
+        (rd_dashes (inout sc) (read wires) (mulf64 u 1.1))
+        (let (w _m0) (rd_group (inout sc) 0x000000 0.78 none false false))
+        (rd_marks (read p) (inout sc) (read ids) 0 false)
+        (rd_marks (read p) (inout sc) (read ids) 0 true)
+        (let (w _m1) (rd_group (inout sc) 0xFFA657 1.0 none false false))
+        (rd_marks (read p) (inout sc) (read ids) 1 false)
+        (rd_marks (read p) (inout sc) (read ids) 2 false)
+        (let (w _m2) (rd_group (inout sc) 0xFF4D45 1.0 none false false))
+        (rd_marks (read p) (inout sc) (read ids) 1 true)
+        (rd_marks (read p) (inout sc) (read ids) 2 true)))
+
+    (let (1 t) (dbuf_new U8 64))
+    (for (k 0..nl)
+      (let (w _l) (rd_group (inout sc) (dbuf_get (field lg colors) k) 1.0 none false false))
+      (dbuf_clear t)
+      (buf_push_span (inout t) (read (field lg txt)) (dbuf_get (field lg lines) k))
+      (rd_text (inout sc) pad (addf64 (addf64 wy1 pad) (mulf64 (mulf64 (cast F64 k) 11.0) u)) u false (read t)))
+    (dbuf_free t)
+    (unpack lg (:txt lt :lines ll :colors lc))
+    (dbuf_free lt)
+    (dbuf_free ll)
+    (dbuf_free lc)
+
+    (let (w ok) (orb as_svg (lef64 (mulf64 fw fh) RD_MAX_PIXELS)))
+    (if ok
+      (then
+        (if as_svg
+          (then (rd_write_svg (read sc) (inout out)))
+          (else (rd_write_png (read sc) (inout out))))))
+    (rd_scene_free sc)
+    (return ok)))
+
+; Renders to a file (PNG, or SVG when the name ends in .svg). `view=all` writes one file per
+; side and copper layer, adding the view to the name. Written paths go to `report`, one per line.
+(fn render_to_file (params (inout p Project) (w o RenderOpts) (read path (DynBuf U8)) (inout report (DynBuf U8))) (ret Bool)
+  (body
+    (let (w svg) (buf_ends_with_str (read path) ".svg"))
+    (let (1 img) (dbuf_new U8 65536))
+    (defer (dbuf_free img))
+    (if (ne32 (get o view) RD_ALL)
+      (then
+        (if (notb (render_board (inout p) o svg (inout img)))
+          (then
+            (buf_push_str (inout report) "image too large; lower width= or scale=\n")
+            (return false)))
+        (if (notb (res_unit_is_ok (fs_write_file_all_buf (read path) (read img))))
+          (then
+            (buf_push_str (inout report) "cannot write ")
+            (buf_push_buf (inout report) (read path))
+            (dbuf_push report '\n')
+            (return false)))
+        (buf_push_buf (inout report) (read path))
+        (dbuf_push report '\n')
+        (return true)))
+    (var stem U32 (dbuf_len path))
+    (if (orb svg (buf_ends_with_str (read path) ".png")) (then (assign stem (sub32 stem 4))))
+    (let (1 one) (dbuf_new U8 128))
+    (defer (dbuf_free one))
+    (var ok Bool true)
+    (let (w nv) (add32 3 (proj_copper_count (read p))))
+    (for (k 0..nv)
+      (var v U32 k)
+      (if (ge32 k 3) (then (assign v (add32 RD_LAYER0 (sub32 k 3)))))
+      (var oo RenderOpts o)
+      (set! oo view v)
+      (dbuf_clear one)
+      (buf_push_span (inout one) (read path) (StrSpan 0 stem))
+      (dbuf_push one '-')
+      (render_view_name (read p) v (inout one))
+      (if svg (then (buf_push_str (inout one) ".svg")) (else (buf_push_str (inout one) ".png")))
+      (if (notb (render_to_file (inout p) oo (read one) (inout report))) (then (assign ok false) (break))))
+    (return ok)))

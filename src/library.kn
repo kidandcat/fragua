@@ -1,4 +1,4 @@
-; Fragua 2.0 built-in IPC-7351B footprint & schematic symbol library,
+; Fragua 3.0 built-in IPC-7351B footprint & schematic symbol library,
 ; procedural land-pattern generator, and 4-layer ESP32-S3 LoRa Carrier demo board.
 
 (import "model.kn")

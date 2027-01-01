@@ -23,15 +23,12 @@ jobs:
           - label: macos-arm64
             os: macos-latest
             cc: clang -arch arm64
-            ui: true
           - label: macos-x64
             os: macos-latest
             cc: clang -arch x86_64
-            ui: true
           - label: linux-x64
             os: ubuntu-latest
             cc: musl-gcc -static
-            ui: false
     steps:
       - uses: actions/checkout@v5
 
@@ -55,7 +52,6 @@ jobs:
           set -eu
           make clean
           make cli CC="${{ matrix.cc }}"
-          if [ "${{ matrix.ui }}" = "true" ]; then make ui CC="${{ matrix.cc }}"; fi
 
       - name: Smoke test
         if: matrix.label != 'macos-x64'
@@ -67,7 +63,6 @@ jobs:
           stage="fragua-${GITHUB_REF_NAME}-${{ matrix.label }}"
           mkdir "$stage"
           cp build/fragua README.md LICENSE "$stage/"
-          if [ "${{ matrix.ui }}" = "true" ]; then cp build/fragua-ui "$stage/"; fi
           tar -czf "${stage}.tar.gz" "$stage"
           shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
 

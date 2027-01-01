@@ -1,4 +1,4 @@
-; Fragua 2.0 deterministic auto-placer, N-layer 8-direction octilinear (45-deg)
+; Fragua 3.0 deterministic auto-placer, N-layer 8-direction octilinear (45-deg)
 ; A* grid autorouter, and copper-plane thermal/stitching via generator.
 ; Supports 2, 4, and N copper layers, dedicated power/GND planes, keepouts,
 ; exposed thermal pad via arrays, Prim MST, 45-deg chamfering, and RR&R.

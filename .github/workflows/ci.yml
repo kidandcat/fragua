@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master, feat/kernite]
+    branches: [master]
   pull_request:
-    branches: [master, feat/kernite]
+    branches: [master]
 
 permissions:
   contents: read
@@ -33,6 +33,10 @@ jobs:
       - run: make check
       - run: make test
       - run: make cli
-      - name: Desktop UI (macOS only)
-        if: runner.os == 'macOS'
-        run: make ui
+      - name: Render the demo board
+        run: ./build/fragua render demo "$RUNNER_TEMP/demo.png" view=all
+      - uses: actions/upload-artifact@v5
+        with:
+          name: renders-${{ matrix.os }}
+          path: ${{ runner.temp }}/demo-*.png
+          if-no-files-found: error

@@ -1,4 +1,4 @@
-; Fragua 2.0 closed-form characteristic impedance (IPC-2141 microstrip & stripline)
+; Fragua 3.0 closed-form characteristic impedance (IPC-2141 microstrip & stripline)
 ; and Signal Integrity audit (si-check: Z0 deviation, diff-pair skew, via budget).
 ; 100% pure Kernite, zero external deps.
 

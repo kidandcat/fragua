@@ -1,4 +1,4 @@
-; Fragua 2.0 deterministic geometric DRC (multilayer N-layer) & Schematic ERC.
+; Fragua 3.0 deterministic geometric DRC (multilayer N-layer) & Schematic ERC.
 ; Checks clearances (with RuleArea & NetClass overrides), shorts, narrow traces,
 ; drills, annular rings, hole-to-hole, edge clearance, body overlaps, NPTH keepouts,
 ; copper keepouts, unstitched pours, and N-layer Union-Find connectivity (with planes).
@@ -553,8 +553,18 @@
 
 ; Checks whether all pads belonging to `net_sp` are electrically connected across all N layers.
 ; Returns FRAGUA_NONE if fully connected (or < 2 pads), else index of first disconnected pad.
-(fn drc_check_net_connectivity (params (read p Project) (w net_sp StrSpan)) (ret U32)
+; One copper point of a net (pad centre, trace end or via) and the joined piece it belongs to.
+(struct NetNode
+  (x_nm I64)
+  (y_nm I64)
+  (root U32)
+  (pad U32)) ; pad index, or FRAGUA_NONE for traces and vias
+
+; Fills `nodes` with every copper point of the net; points with the same root are joined.
+; Pads come first. Nets with fewer than two pads yield nothing.
+(fn drc_net_nodes (params (read p Project) (w net_sp StrSpan) (inout nodes (DynBuf NetNode))) (ret Unit)
   (body
+    (dbuf_clear nodes)
     (let (1 pad_ids) (dbuf_new U32 16))
     (let (1 tr_ids) (dbuf_new U32 32))
     (let (1 via_ids) (dbuf_new U32 32))
@@ -566,7 +576,7 @@
       (if (proj_span_eq (read p) (get pd net) net_sp)
         (then (dbuf_push pad_ids i))))
     (let (w kp) (dbuf_len pad_ids))
-    (if (lt32 kp 2) (then (return FRAGUA_NONE)))
+    (if (lt32 kp 2) (then (return)))
 
     (let (w ntr) (dbuf_len (field p traces)))
     (for (i 0..ntr)
@@ -681,13 +691,33 @@
         (if (lef64 d (addf64 (addf64 vr (divf64 (nm_to_mm (get v2 diam_nm)) 2.0)) tol))
           (then (uf_union (inout uf) (add32 vbase vi) (add32 vbase vj))))))
 
-    (let (w r0) (uf_find (inout uf) 0))
+    (for (i 0..kp)
+      (let (w pi) (dbuf_get (field p pads) (dbuf_get pad_ids i)))
+      (let (w c) (pad_world_center (dbuf_get (field p footprints) (get pi fp_idx)) pi))
+      (dbuf_push nodes (NetNode (get c x) (get c y) (uf_find (inout uf) i) (dbuf_get pad_ids i))))
+    (for (j 0..kt)
+      (let (w tr) (dbuf_get (field p traces) (dbuf_get tr_ids j)))
+      (let (w r) (uf_find (inout uf) (add32 kp j)))
+      (dbuf_push nodes (NetNode (get tr x1_nm) (get tr y1_nm) r FRAGUA_NONE))
+      (dbuf_push nodes (NetNode (get tr x2_nm) (get tr y2_nm) r FRAGUA_NONE)))
+    (for (vi 0..kv)
+      (let (w v) (dbuf_get (field p vias) (dbuf_get via_ids vi)))
+      (dbuf_push nodes (NetNode (get v x_nm) (get v y_nm) (uf_find (inout uf) (add32 vbase vi)) FRAGUA_NONE)))))
+
+; First pad that is not joined to the first pad of the net, or FRAGUA_NONE.
+(fn drc_check_net_connectivity (params (read p Project) (w net_sp StrSpan)) (ret U32)
+  (body
+    (let (1 nodes) (dbuf_new NetNode 64))
+    (defer (dbuf_free nodes))
+    (drc_net_nodes (read p) net_sp (inout nodes))
+    (let (w n) (dbuf_len nodes))
+    (if (lt32 n 2) (then (return FRAGUA_NONE)))
     (var bad U32 FRAGUA_NONE)
-    (for (i 1..kp)
-      (if (ne32 (uf_find (inout uf) i) r0)
-        (then
-          (assign bad (dbuf_get pad_ids i))
-          (break))))
+    (let (w r0) (get (dbuf_get nodes 0) root))
+    (for (i 1..n)
+      (let (w nd) (dbuf_get nodes i))
+      (if (eq32 (get nd pad) FRAGUA_NONE) (then (break)))
+      (if (ne32 (get nd root) r0) (then (assign bad (get nd pad)) (break))))
     (return bad)))
 
 (fn drc_net_is_routed (params (read p Project) (w net_idx U32)) (ret Bool)

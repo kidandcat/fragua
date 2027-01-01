@@ -1,10 +1,9 @@
-; Fragua 2.0 — Comprehensive Pure Kernite Unit & E2E Test Suite
+; Fragua 3.0 — Comprehensive Pure Kernite Unit & E2E Test Suite
 ; Verifies: N-Layer Model/JSON, DRC negative detection (incl. keepout & hole-to-hole),
 ; 4-Layer 45-deg A* Autorouter + GND/Power Planes + Thermal Reliefs + Stitching Vias,
 ; Gerber RS-274X (G36/G37 + LPC/LPD) / Excellon / DXF / IPC-356 / SVG / BOM / CPL / ZIP,
-; Parity Script DSL, MCP JSON-RPC (incl. SI/stitch/screenshot), 6L stackup, SI/Z0, and std/ui.
+; Parity Script DSL, MCP JSON-RPC (incl. SI/stitch/screenshot), 6L stackup, SI/Z0, and PNG/SVG renders.
 
-(import "github.com/kidandcat/kernite/std/ui_sw.kn")
 (import "../src/model.kn")
 (import "../src/library.kn")
 (import "../src/drc.kn")
@@ -13,7 +12,7 @@
 (import "../src/fab.kn")
 (import "../src/script.kn")
 (import "../src/mcp.kn")
-(import "../src/ui_app.kn")
+(import "../src/render.kn")
 
 ; 1. Core N-layer model & JSON serialization roundtrip (stackup, pours, keepouts, rule areas, classes, silk).
 (fn test_model_and_json_roundtrip (params) (ret Bool)
@@ -167,7 +166,7 @@
     (fab_write_excellon (read p) true (inout drl))
     (fab_write_dxf (read p) (inout dxf))
     (fab_write_ipc356 (read p) (inout ipc))
-    (fab_write_svg (read p) (inout svg))
+    (let (w _svg_ok) (render_board (inout p) (render_opts_default) true (inout svg)))
     (fab_write_bom_csv (read p) (inout bom))
     (fab_write_cpl_csv (read p) (inout cpl))
 
@@ -226,7 +225,7 @@
     ; 1. initialize
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
-    (if (notb (opt_u32_is_some (buf_find_str (read resp) "2.0.0" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "3.0.0" 0))) (then (return false)))
 
     ; 2. tools/list
     (dbuf_clear req)
@@ -255,35 +254,85 @@
     (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_screenshot\",\"arguments\":{}}}")
     (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
     (if (notb (opt_u32_is_some (buf_find_str (read resp) "<svg" 0))) (then (return false)))
+
+    ; 4. fragua_render returns an MCP image; a bad view is an error, not a picture
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_render\",\"arguments\":{\"view\":\"copper\",\"width\":400}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "\"type\":\"image\"" 0))) (then (return false)))
+    (if (notb (opt_u32_is_some (buf_find_str (read resp) "iVBORw0KGgo" 0))) (then (return false)))
+    (dbuf_clear req)
+    (buf_push_str (inout req) "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"fragua_render\",\"arguments\":{\"view\":\"nope\"}}}")
+    (if (notb (mcp_handle_request (inout p) (read req) (inout resp))) (then (return false)))
+    (if (opt_u32_is_some (buf_find_str (read resp) "iVBORw0KGgo" 0)) (then (return false)))
     (return (eq32 (get p drc_errors) 0))))
 
-; 7. Fragua Desktop UI: renders 4L Board, Schematic, & SI/Z0 views, exports valid PNG.
-(fn test_ui_desktop_board_and_schematic_png (params) (ret Bool)
+; 7. Renders: every view of the demo board as PNG with the requested size, SVG, and bad options refused.
+(fn png_dim (params (read b (DynBuf U8)) (w off U32)) (ret U32)
   (body
-    (let (1 app) (fragua_ui_init_demo 960 600))
-    (defer (fragua_ui_free app))
+    (var v U32 0)
+    (for (i 0..4)
+      (assign v (add32 (mul32 v 256) (cast U32 (dbuf_get b (add32 off i))))))
+    (return v)))
 
-    ; Frame 1 + 2: 4L Board view with planes, thermal reliefs, stitch vias & keepout
-    (fragua_ui_frame (inout app))
-    (set! app cam_fitted false)
-    (fragua_ui_frame (inout app))
-    (if (lt32 (fragua_ui_cmd_count (read app)) 300) (then (return false)))
+; Parses one option on the demo layers and returns the view/width it left, or 9999 when refused.
+(fn render_opt_case (params (read p Project) (w text Str) (w want_width Bool)) (ret U32)
+  (body
+    (let (1 t) (buf_from_str text))
+    (defer (dbuf_free t))
+    (var o RenderOpts (render_opts_default))
+    (let (w ok) (render_parse_opt (read p) (read t) (StrSpan 0 (dbuf_len t)) (inout o)))
+    (if (notb ok) (then (return 9999)))
+    (if want_width (then (return (get o width))))
+    (return (get o view))))
 
-    ; Software rasterize Board view & encode PNG
-    (let (1 fb) (ui_sw_fb_new 960 600))
-    (let (1 png) (dbuf_new U8 32768))
-    (defer (dbuf_free png) (ui_sw_fb_free fb))
-    (ui_sw_render (read (field app ctx)) (inout fb))
-    (ui_sw_encode_png (read fb) (inout png))
-    (if (lt32 (dbuf_len png) 2000) (then (return false)))
-    (if (notb (andb (eq8 (dbuf_get png 0) 137) (eq8 (dbuf_get png 1) 80))) (then (return false)))
+(fn test_render_views_and_options (params) (ret Bool)
+  (body
+    (let (1 p) (fragua_build_demo_board))
+    (defer (project_free p))
+    (let (w _rs) (router_auto_route (inout p)))
+    (var ok Bool true)
+    (let (w first_layer) (render_opt_case (read p) "view=F.Cu" false))
+    (for (i 0..7)
+      (var o RenderOpts (render_opts_default))
+      (set! o width 700)
+      (set! o view i)
+      (if (ge32 i 3) (then (set! o view (add32 first_layer (sub32 i 3)))))
+      (let (1 png) (dbuf_new U8 32768))
+      (let (w done) (render_board (inout p) o false (inout png)))
+      (if (orb (notb done) (lt32 (dbuf_len png) 2000))
+        (then (assign ok false))
+        (else
+          (if (notb (andb (eq8 (dbuf_get png 0) 137) (andb (eq8 (dbuf_get png 1) 80) (eq32 (png_dim (read png) 16) 700))))
+            (then (assign ok false)))))
+      (dbuf_free png))
+    (if (eq32 (render_opt_case (read p) "view=In1.Cu" false) 9999) (then (assign ok false)))
+    (if (ne32 (render_opt_case (read p) "width=1234" true) 1234) (then (assign ok false)))
+    (if (ne32 (render_opt_case (read p) "view=In9.Cu" false) 9999) (then (assign ok false)))
+    (if (ne32 (render_opt_case (read p) "width=3" true) 9999) (then (assign ok false)))
+    (if (ne32 (render_opt_case (read p) "net=NOPE" false) 9999) (then (assign ok false)))
+    (if (ne32 (render_opt_case (read p) "crop=1,2,3" false) 9999) (then (assign ok false)))
+    (if (ne32 (render_opt_case (read p) "colour=red" false) 9999) (then (assign ok false)))
+    (return ok)))
 
-    ; Switch to Schematic tab & SI/Z0 inspector tab and render cleanly
-    (set! app active_view 1)
-    (set! app right_tab 2)
-    (fragua_ui_frame (inout app))
-    (ui_sw_render (read (field app ctx)) (inout fb))
-    (return (gt32 (fragua_ui_cmd_count (read app)) 120))))
+; 7b. A net that is not joined is drawn: numbered error, its text, and the count of open nets.
+(fn test_render_marks_errors (params) (ret Bool)
+  (body
+    (let (1 p) (project_new "marks"))
+    (let (1 sc) (buf_from_str "outline 20 10\npart R1 custom kind=r body=1x1\nplace R1 3 5\npad R1 1 0 0 1 1\npart R2 custom kind=r body=1x1\nplace R2 17 5\npad R2 1 0 0 1 1\nnet SIG R1.1 R2.1\ntrace SIG 3 5 9 5 width=0.2\n"))
+    (let (1 log) (dbuf_new U8 256))
+    (let (1 on) (dbuf_new U8 8192))
+    (let (1 off) (dbuf_new U8 8192))
+    (defer (dbuf_free off) (dbuf_free on) (dbuf_free log) (dbuf_free sc) (project_free p))
+    (if (notb (script_run (inout p) (read sc) (inout log))) (then (return false)))
+    (let (w _a) (render_board (inout p) (render_opts_default) true (inout on)))
+    (var o RenderOpts (render_opts_default))
+    (set! o marks false)
+    (let (w _b) (render_board (inout p) o true (inout off)))
+    (let (w shown) (opt_u32_is_some (buf_find_str (read on) "split net SIG at" 0)))
+    (let (w counted) (opt_u32_is_some (buf_find_str (read on) "1 nets not fully joined" 0)))
+    (let (w hidden) (opt_u32_is_some (buf_find_str (read off) "split net SIG at" 0)))
+    (return (andb shown (andb counted (notb hidden))))))
 
 ; 8. Custom 6-layer stackup (F.Cu, In1, In2, In3, In4, B.Cu) routes & exports 21-file ZIP.
 (fn test_multilayer_6l_custom_stackup (params) (ret Bool)

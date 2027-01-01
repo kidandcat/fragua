@@ -1,6 +1,6 @@
 # Security
 
-Fragua runs entirely locally as a native CLI, a stdio MCP JSON-RPC 2.0 server, and a macOS Metal desktop application. It does not open network listening sockets, phone home, or invoke external EDA binaries.
+Fragua runs entirely locally as a native CLI and a stdio MCP JSON-RPC 2.0 server. It does not open network listening sockets, phone home, or invoke external EDA binaries.
 
 ## Reporting a vulnerability
 
