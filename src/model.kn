@@ -3,6 +3,7 @@
 ; & Stitching Policies, Keepouts, Rule Areas, fixed-point nanometre geometry, and JSON.
 ; 100% pure Kernite, zero GC/RC, deterministic linear ownership (0 leaks).
 
+(import "font.kn")
 (import "github.com/kidandcat/kernite/std/result.kn")
 (import "github.com/kidandcat/kernite/std/str.kn")
 (import "github.com/kidandcat/kernite/std/json.kn")
@@ -343,7 +344,11 @@
   (height_src U32) ; HEIGHT_NONE | HEIGHT_ESTIMATED | HEIGHT_REAL
   (edge_side U32) ; board edge a connector mates from: EDGE_NONE | LEFT | RIGHT | TOP | BOTTOM
   (module Bool) ; RF / castellated module: larger air gap around it
-  (model StrSpan)) ; 3D model reference (path, easyeda:UUID or library name)
+  (model StrSpan) ; 3D model reference (path, easyeda:UUID or library name)
+  (kind U32) ; symbol kind the part spawns with (SYM_*)
+  (elevated Bool) ; body sits above its neighbours (module on a header): may overlap one low part
+  (margin RectNm) ; extra keep-clear around the pads: min_x left, min_y bottom, max_x right, max_y top
+  (mfr StrSpan)) ; manufacturer
 
 (const HEIGHT_NONE U32 0)
 (const HEIGHT_ESTIMATED U32 1)
@@ -467,6 +472,15 @@
   (text StrSpan))
 
 ; Closed ring of `cut_pts`: a hole routed through the board.
+; Silkscreen stroke that belongs to a part and moves with it (footprint axes).
+(struct PartSilk
+  (fp_idx U32)
+  (x1 I64)
+  (y1 I64)
+  (x2 I64)
+  (y2 I64)
+  (width I64)) ; negative = the reference designator, |width| tall, at x1,y1; x2 = anchor, y2 = degrees
+
 (struct Cutout
   (first U32)
   (count U32)
@@ -550,7 +564,9 @@
   (via_in_pad (DynBuf ViaInPad))
   (via_in_pad_stranded Bool)
   (lib_fps (DynBuf Footprint)) ; project library: `key` names the entry, `ref` its source
-  (lib_pads (DynBuf Pad)) ; fp_idx indexes lib_fps
+  (lib_pads (DynBuf Pad)) ; fp_idx indexes lib_fps; `net` holds the pin role
+  (lib_silk (DynBuf PartSilk)) ; fp_idx indexes lib_fps
+  (part_silk (DynBuf PartSilk)) ; fp_idx indexes footprints
   (symbols (DynBuf Symbol))
   (pins (DynBuf SchPin))
   (nets (DynBuf Net))
@@ -607,6 +623,8 @@
         :via_in_pad_stranded false
         :lib_fps (dbuf_new Footprint 8)
         :lib_pads (dbuf_new Pad 32)
+        :lib_silk (dbuf_new PartSilk 32)
+        :part_silk (dbuf_new PartSilk 64)
         :symbols (dbuf_new Symbol 32)
         :pins (dbuf_new SchPin 128)
         :nets (dbuf_new Net 64)
@@ -618,7 +636,7 @@
 
 (fn project_free (params (1 p Project)) (ret Unit)
   (body
-    (unpack p (:pool pool :outline_pts opts :cutouts cuts :cut_pts cpts :edges edges :silk_texts stx :via_in_pad vip :lib_fps lfp :lib_pads lpd :stackup st :footprints fps :pads pads :traces traces :vias vias :pours pours :keepouts ko :rule_areas ra :net_classes nc :holes holes :silk_lines sl :symbols syms :pins pins :nets nets :drc_items drc))
+    (unpack p (:pool pool :outline_pts opts :cutouts cuts :cut_pts cpts :edges edges :silk_texts stx :via_in_pad vip :lib_fps lfp :lib_pads lpd :lib_silk lsk :part_silk psk :stackup st :footprints fps :pads pads :traces traces :vias vias :pours pours :keepouts ko :rule_areas ra :net_classes nc :holes holes :silk_lines sl :symbols syms :pins pins :nets nets :drc_items drc))
     (dbuf_free pool)
     (dbuf_free opts)
     (dbuf_free cuts)
@@ -628,6 +646,8 @@
     (dbuf_free vip)
     (dbuf_free lfp)
     (dbuf_free lpd)
+    (dbuf_free lsk)
+    (dbuf_free psk)
     (dbuf_free st)
     (dbuf_free fps)
     (dbuf_free pads)
@@ -790,6 +810,11 @@
     (return (sub32 n 1))))
 
 ; ---- Geometry helpers -------------------------------------------------------
+
+; A point in a part's own axes, in board axes.
+(fn fp_local_to_world (params (w fp Footprint) (w x I64) (w y I64)) (ret PointNm)
+  (body
+    (return (pad_world_center fp (Pad 0 (StrSpan 0 0) (StrSpan 0 0) x y 0 0 0 0 (StrSpan 0 0))))))
 
 (fn pad_world_center (params (w fp Footprint) (w pad Pad)) (ret PointNm)
   (body
@@ -1118,6 +1143,52 @@
     (defer (dbuf_free nb))
     (return (proj_ensure_net_buf (inout p) (read nb)))))
 
+; Takes a part off the board: its pads and artwork go, later indices close up. The
+; schematic symbol stays. Traces, vias and pours are untouched.
+(fn proj_remove_footprint (params (inout p Project) (w fi U32)) (ret Unit)
+  (body
+    (var k U32 0)
+    (for (i 0.. (dbuf_len (field p pads)))
+      (let (w pd) (dbuf_get (field p pads) i))
+      (if (ne32 (get pd fp_idx) fi)
+        (then
+          (var q Pad pd)
+          (if (gt32 (get pd fp_idx) fi) (then (assign q (setf pd fp_idx (sub32 (get pd fp_idx) 1)))))
+          (dbuf_set (field p pads) k q)
+          (assign k (add32 k 1)))))
+    (dbuf_trunc (field p pads) k)
+    (assign k 0)
+    (for (i 0.. (dbuf_len (field p part_silk)))
+      (let (w s) (dbuf_get (field p part_silk) i))
+      (if (ne32 (get s fp_idx) fi)
+        (then
+          (var q PartSilk s)
+          (if (gt32 (get s fp_idx) fi) (then (assign q (setf s fp_idx (sub32 (get s fp_idx) 1)))))
+          (dbuf_set (field p part_silk) k q)
+          (assign k (add32 k 1)))))
+    (dbuf_trunc (field p part_silk) k)
+    (for (i (add32 fi 1) .. (dbuf_len (field p footprints)))
+      (dbuf_set (field p footprints) (sub32 i 1) (dbuf_get (field p footprints) i)))
+    (dbuf_trunc (field p footprints) (sub32 (dbuf_len (field p footprints)) 1))
+    (dbuf_clear (field p drc_items))))
+
+; Removes a symbol and its pins.
+(fn proj_remove_symbol (params (inout p Project) (w si U32)) (ret Unit)
+  (body
+    (var k U32 0)
+    (for (i 0.. (dbuf_len (field p pins)))
+      (let (w pn) (dbuf_get (field p pins) i))
+      (if (ne32 (get pn sym_idx) si)
+        (then
+          (var q SchPin pn)
+          (if (gt32 (get pn sym_idx) si) (then (assign q (setf pn sym_idx (sub32 (get pn sym_idx) 1)))))
+          (dbuf_set (field p pins) k q)
+          (assign k (add32 k 1)))))
+    (dbuf_trunc (field p pins) k)
+    (for (i (add32 si 1) .. (dbuf_len (field p symbols)))
+      (dbuf_set (field p symbols) (sub32 i 1) (dbuf_get (field p symbols) i)))
+    (dbuf_trunc (field p symbols) (sub32 (dbuf_len (field p symbols)) 1))))
+
 (fn proj_connect_buf (params (inout p Project) (read net_name (DynBuf U8)) (read ref (DynBuf U8)) (read pin_tok (DynBuf U8))) (ret Bool)
   (body
     (let (w nidx) (proj_ensure_net_buf (inout p) (read net_name)))
@@ -1380,7 +1451,37 @@
     (jw_i64_opt (inout out) "height_src" (cast I64 (get fp height_src)))
     (jw_i64_opt (inout out) "edge_side" (cast I64 (get fp edge_side)))
     (if (get fp module) (then (jw_bool (inout out) "module" true)))
-    (jw_span_opt (inout out) "model" (read p) (get fp model))))
+    (jw_span_opt (inout out) "model" (read p) (get fp model))
+    (if (ne32 (get fp kind) SYM_IC) (then (jw_i64 (inout out) "kind" (cast I64 (get fp kind)))))
+    (if (get fp elevated) (then (jw_bool (inout out) "elevated" true)))
+    (jw_i64_opt (inout out) "margin_l_nm" (get (get fp margin) min_x))
+    (jw_i64_opt (inout out) "margin_b_nm" (get (get fp margin) min_y))
+    (jw_i64_opt (inout out) "margin_r_nm" (get (get fp margin) max_x))
+    (jw_i64_opt (inout out) "margin_t_nm" (get (get fp margin) max_y))
+    (jw_span_opt (inout out) "manufacturer" (read p) (get fp mfr))))
+
+; "silk":[[x1,y1,x2,y2,width],...] of one part or library entry; nothing when it has none.
+(fn jw_part_silk (params (inout out (DynBuf U8)) (read silk (DynBuf PartSilk)) (w idx U32)) (ret Unit)
+  (body
+    (var first Bool true)
+    (for (i 0.. (dbuf_len silk))
+      (let (w s) (dbuf_get silk i))
+      (if (eq32 (get s fp_idx) idx)
+        (then
+          (if first (then (jw_key (inout out) "silk") (dbuf_push out '[')) (else (dbuf_push out ',')))
+          (assign first false)
+          (dbuf_push out '[')
+          (buf_push_i64 (inout out) (get s x1))
+          (dbuf_push out ',')
+          (buf_push_i64 (inout out) (get s y1))
+          (dbuf_push out ',')
+          (buf_push_i64 (inout out) (get s x2))
+          (dbuf_push out ',')
+          (buf_push_i64 (inout out) (get s y2))
+          (dbuf_push out ',')
+          (buf_push_i64 (inout out) (get s width))
+          (dbuf_push out ']'))))
+    (if (notb first) (then (dbuf_push out ']')))))
 
 (fn jw_points (params (inout out (DynBuf U8)) (read pts (DynBuf PointNm)) (w first U32) (w count U32)) (ret Unit)
   (body
@@ -1459,6 +1560,7 @@
         (for (i 0..nl)
           (if (gt32 i 0) (then (dbuf_push out ',')))
           (jw_footprint_head (inout out) (read p) (dbuf_get (field p lib_fps) i))
+          (jw_part_silk (inout out) (read (field p lib_silk)) i)
           (jw_key (inout out) "pads")
           (dbuf_push out '[')
           (var first Bool true)
@@ -1567,6 +1669,7 @@
       (if (gt32 i 0) (then (dbuf_push out ',')))
       (let (w fp) (dbuf_get (field p footprints) i))
       (jw_footprint_head (inout out) (read p) fp)
+      (jw_part_silk (inout out) (read (field p part_silk)) i)
       (buf_push_str (inout out) ",\"pads\":[")
       (var pfirst Bool true)
       (let (w np) (dbuf_len (field p pads)))
@@ -2143,6 +2246,44 @@
                           (then (dbuf_set (field p pins) m (setf pn net nsp)))))))))))))
       (assign it (json_obj_next (read doc) cur)))))
 
+; mm silk of a 1.x footprint: {kind,start,end,width,...} in nm Points.
+(fn jget_part_silk_v1 (params (read doc JsonDoc) (w fobj U32) (w fi U32) (inout p Project)) (ret Unit)
+  (body
+    (let (w sa) (jget_child (read doc) fobj "silk"))
+    (for (i 0.. (jarr_len (read doc) sa))
+      (let (w so) (jarr_at (read doc) sa i))
+      (let (w wd) (jget_i64_def (read doc) so "width" 0))
+      (if (gti64 wd 0)
+        (then
+          (let (w a) (jget_pt_v1 (read doc) so "start"))
+          (let (w b) (jget_pt_v1 (read doc) so "end"))
+          (dbuf_push (field p part_silk) (PartSilk fi (get a x) (get a y) (get b x) (get b y) wd)))))))
+
+(fn jget_margin_v1 (params (read doc JsonDoc) (w fobj U32)) (ret RectNm)
+  (body
+    (let (w m) (jget_child (read doc) fobj "placement_margin"))
+    (if (eq32 m FRAGUA_NONE) (then (return (RectNm 0 0 0 0))))
+    (if (notb (json_is_obj (read doc) m)) (then (return (RectNm 0 0 0 0))))
+    (return (RectNm
+        (mm_to_nm (jget_f64_def (read doc) m "left_mm" 0.0))
+        (mm_to_nm (jget_f64_def (read doc) m "bottom_mm" 0.0))
+        (mm_to_nm (jget_f64_def (read doc) m "right_mm" 0.0))
+        (mm_to_nm (jget_f64_def (read doc) m "top_mm" 0.0))))))
+
+(fn jget_part_silk (params (read doc JsonDoc) (w fobj U32) (w fi U32) (inout silk (DynBuf PartSilk))) (ret Unit)
+  (body
+    (let (w sa) (jget_child (read doc) fobj "silk"))
+    (for (i 0.. (jarr_len (read doc) sa))
+      (let (w so) (jarr_at (read doc) sa i))
+      (if (eq32 (jarr_len (read doc) so) 5)
+        (then
+          (dbuf_push silk (PartSilk fi
+              (jnum_i64 (read doc) (jarr_at (read doc) so 0))
+              (jnum_i64 (read doc) (jarr_at (read doc) so 1))
+              (jnum_i64 (read doc) (jarr_at (read doc) so 2))
+              (jnum_i64 (read doc) (jarr_at (read doc) so 3))
+              (jnum_i64 (read doc) (jarr_at (read doc) so 4)))))))))
+
 ; Applies a named class (width, clearance, impedance) to a net.
 (fn proj_net_set_class (params (inout p Project) (w ni U32) (w cls StrSpan)) (ret Unit)
   (body
@@ -2169,12 +2310,14 @@
 (fn jget_lib_entry_v1 (params (read doc JsonDoc) (w e U32) (inout p Project)) (ret U32)
   (body
     (let (w li) (dbuf_len (field p lib_fps)))
+    (let (w pad0) (dbuf_len (field p lib_pads)))
     (let (w ksp) (jget_str_intern (read doc) e "key" (inout p)))
     (let (w dsp) (jget_str_intern (read doc) e "description" (inout p)))
     (let (w vsp) (jget_str_intern (read doc) e "default_value" (inout p)))
     (let (w lsp) (jget_str_intern (read doc) e "lcsc_id" (inout p)))
     (let (w msp) (jget_str_intern (read doc) e "mpn" (inout p)))
     (let (w mdl) (jget_str_intern (read doc) e "model" (inout p)))
+    (let (w mfr) (jget_str_intern (read doc) e "manufacturer" (inout p)))
     (let (w pa) (jget_child (read doc) e "pads"))
     (var x0 F64 1000000.0)
     (var y0 F64 1000000.0)
@@ -2221,7 +2364,7 @@
         :mpn msp
         :x_nm 0
         :y_nm 0
-        :rot_deg 0
+        :rot_deg (norm_rot_deg (cast I32 (jget_f64_def (read doc) e "default_rotation_deg" 0.0)))
         :layer 0
         :body_w_nm (mm_to_nm (subf64 x1 x0))
         :body_h_nm (mm_to_nm (subf64 y1 y0))
@@ -2233,8 +2376,133 @@
         :height_src HEIGHT_NONE
         :edge_side (jget_edge_side (read doc) e)
         :module (jget_bool_def (read doc) e "module" false)
-        :model mdl))
+        :model mdl
+        :kind (jget_sym_kind (read doc) e)
+        :elevated (jget_bool_def (read doc) e "elevated" false)
+        :margin (jget_margin_v1 (read doc) e)
+        :mfr mfr))
+    (let (w sa) (jget_child (read doc) e "silk"))
+    (for (j 0.. (jarr_len (read doc) sa))
+      (let (w so) (jarr_at (read doc) sa j))
+      (let (w wd) (jget_f64_def (read doc) so "width_mm" 0.0))
+      (if (gtf64 wd 0.0)
+        (then
+          (dbuf_push (field p lib_silk) (PartSilk li
+              (mm_to_nm (jget_f64_def (read doc) so "x1_mm" 0.0))
+              (mm_to_nm (jget_f64_def (read doc) so "y1_mm" 0.0))
+              (mm_to_nm (jget_f64_def (read doc) so "x2_mm" 0.0))
+              (mm_to_nm (jget_f64_def (read doc) so "y2_mm" 0.0))
+              (mm_to_nm wd)))))
+      (jget_silk_text_mm (read doc) so li (inout p)))
+    (let (w pna) (jget_child (read doc) e "pins"))
+    (for (j 0.. (jarr_len (read doc) pna))
+      (let (w po) (jarr_at (read doc) pna j))
+      (let (w num) (jget_str_intern (read doc) po "number" (inout p)))
+      (let (w nam) (jget_str_intern (read doc) po "name" (inout p)))
+      (let (w role) (role_str (parse_role_v1 (read doc) (jget_child (read doc) po "role"))))
+      (let (w rsp) (proj_intern_str (inout p) role))
+      (for (k pad0.. (dbuf_len (field p lib_pads)))
+        (let (w pd) (dbuf_get (field p lib_pads) k))
+        (if (proj_span_eq (read p) (get pd num) num)
+          (then
+            (var pd2 Pad (setf pd net rsp))
+            (if (gt32 (get nam len) 0) (then (assign pd2 (setf pd2 name nam))))
+            (dbuf_set (field p lib_pads) k pd2)))))
+    (lib_apply_view_v1 (read doc) e li (inout p))
     (return li)))
+
+; Library silk text: strokes, or a live reference designator for "{REF}".
+(fn jget_silk_text_mm (params (read doc JsonDoc) (w so U32) (w li U32) (inout p Project)) (ret Unit)
+  (body
+    (let (w sz) (mm_to_nm (jget_f64_def (read doc) so "size_mm" 0.0)))
+    (let (w tv) (jget_child (read doc) so "text"))
+    (if (orb (lei64 sz 0) (eq32 tv FRAGUA_NONE)) (then (return)))
+    (let (1 tx) (dbuf_new U8 32))
+    (let (1 segs) (dbuf_new FontSeg 32))
+    (defer (dbuf_free segs) (dbuf_free tx))
+    (if (notb (json_str_push (read doc) tv (inout tx))) (then (return)))
+    (let (w x) (mm_to_nm (jget_f64_def (read doc) so "x_mm" 0.0)))
+    (let (w y) (mm_to_nm (jget_f64_def (read doc) so "y_mm" 0.0)))
+    (let (w rot) (norm_rot_deg (cast I32 (jget_f64_def (read doc) so "rotation_deg" 0.0))))
+    (var anchor U32 FONT_ANCHOR_START)
+    (let (w av) (jget_child (read doc) so "anchor"))
+    (if (ne32 av FRAGUA_NONE)
+      (then
+        (if (json_is_str (read doc) av)
+          (then
+            (if (orb (json_str_eq (read doc) av "middle") (json_str_eq (read doc) av "Middle")) (then (assign anchor FONT_ANCHOR_MIDDLE)))
+            (if (orb (json_str_eq (read doc) av "end") (json_str_eq (read doc) av "End")) (then (assign anchor FONT_ANCHOR_END)))))))
+    (if (buf_eq_str (read tx) "{REF}")
+      (then
+        (dbuf_push (field p lib_silk) (PartSilk li x y (cast I64 anchor) (cast I64 rot) (subi64 0 sz)))
+        (return)))
+    (font_text_strokes (read tx) x y sz rot anchor false (inout segs))
+    (for (i 0.. (dbuf_len segs))
+      (let (w s) (dbuf_get segs i))
+      (dbuf_push (field p lib_silk) (PartSilk li (get s x1) (get s y1) (get s x2) (get s y2) (divi64 sz 8))))))
+
+(fn role_str (params (w r U32)) (ret Str)
+  (body
+    (if (eq32 r ROLE_INPUT) (then (return "in")))
+    (if (eq32 r ROLE_OUTPUT) (then (return "out")))
+    (if (eq32 r ROLE_BIDIR) (then (return "bidir")))
+    (if (eq32 r ROLE_POWER_IN) (then (return "power")))
+    (if (eq32 r ROLE_POWER_OUT) (then (return "power_out")))
+    (if (eq32 r ROLE_NC) (then (return "nc")))
+    (return "passive")))
+
+(fn jget_sym_kind (params (read doc JsonDoc) (w e U32)) (ret U32)
+  (body
+    (let (w v) (jget_child (read doc) e "symbol_kind"))
+    (if (eq32 v FRAGUA_NONE) (then (return SYM_IC)))
+    (if (notb (json_is_str (read doc) v)) (then (return SYM_IC)))
+    (if (json_str_eq (read doc) v "resistor") (then (return SYM_RESISTOR)))
+    (if (json_str_eq (read doc) v "capacitor") (then (return SYM_CAPACITOR)))
+    (if (json_str_eq (read doc) v "inductor") (then (return SYM_INDUCTOR)))
+    (if (orb (json_str_eq (read doc) v "led") (json_str_eq (read doc) v "diode")) (then (return SYM_LED)))
+    (return SYM_IC)))
+
+; 1.x entries may carry a view transform (flip, then quarter turns): bake it in.
+(fn lib_apply_view_v1 (params (read doc JsonDoc) (w e U32) (w li U32) (inout p Project)) (ret Unit)
+  (body
+    (let (w t) (jget_child (read doc) e "footprint_view_transform"))
+    (if (eq32 t FRAGUA_NONE) (then (return)))
+    (if (notb (json_is_obj (read doc) t)) (then (return)))
+    (let (w fh) (jget_bool_def (read doc) t "flip_h" false))
+    (let (w fv) (jget_bool_def (read doc) t "flip_v" false))
+    (let (w rot) (norm_rot_deg (cast I32 (jget_f64_def (read doc) t "rotation_deg" 0.0))))
+    (if (notb (orb fh (orb fv (nei32 rot 0)))) (then (return)))
+    (for (i 0.. (dbuf_len (field p lib_pads)))
+      (let (w pd) (dbuf_get (field p lib_pads) i))
+      (if (eq32 (get pd fp_idx) li)
+        (then
+          (let (w q) (view_xform (get pd ox_nm) (get pd oy_nm) fh fv rot))
+          (var pd2 Pad (setf (setf pd ox_nm (get q x)) oy_nm (get q y)))
+          (if (orb (eqi32 rot 90) (eqi32 rot 270)) (then (assign pd2 (setf (setf pd2 w_nm (get pd h_nm)) h_nm (get pd w_nm)))))
+          (dbuf_set (field p lib_pads) i pd2))))
+    (for (i 0.. (dbuf_len (field p lib_silk)))
+      (let (w s) (dbuf_get (field p lib_silk) i))
+      (if (eq32 (get s fp_idx) li)
+        (then
+          (let (w a) (view_xform (get s x1) (get s y1) fh fv rot))
+          (let (w b) (view_xform (get s x2) (get s y2) fh fv rot))
+          (dbuf_set (field p lib_silk) i (PartSilk li (get a x) (get a y) (get b x) (get b y) (get s width))))))
+    (let (w f) (dbuf_get (field p lib_fps) li))
+    (let (w c) (view_xform (get f body_ox_nm) (get f body_oy_nm) fh fv rot))
+    (var f2 Footprint (setf (setf f body_ox_nm (get c x)) body_oy_nm (get c y)))
+    (if (orb (eqi32 rot 90) (eqi32 rot 270)) (then (assign f2 (setf (setf f2 body_w_nm (get f body_h_nm)) body_h_nm (get f body_w_nm)))))
+    (dbuf_set (field p lib_fps) li f2)))
+
+(fn view_xform (params (w x I64) (w y I64) (w fh Bool) (w fv Bool) (w rot I32)) (ret PointNm)
+  (body
+    (var px I64 x)
+    (var py I64 y)
+    (if fh (then (assign px (subi64 0 px))))
+    (if fv (then (assign py (subi64 0 py))))
+    (if (eqi32 rot 90) (then (return (PointNm (subi64 0 py) px))))
+    (if (eqi32 rot 180) (then (return (PointNm (subi64 0 px) (subi64 0 py)))))
+    (if (eqi32 rot 270) (then (return (PointNm py (subi64 0 px)))))
+    (return (PointNm px py))))
 
 ; Native loader for Fragua 1.x .fragua / .json project files (map-keyed footprints,
 ; nested outline/stackup/fab_rules/mount_holes/keepouts/pours/traces/vias).
@@ -2377,6 +2645,8 @@
                   (let (w ffi) (jget_bool_def (read doc) fobj "fiducial" false))
                   (let (w fmo) (jget_bool_def (read doc) fobj "module" false))
                   (let (w fes) (jget_edge_side (read doc) fobj))
+                  (let (w fel) (jget_bool_def (read doc) fobj "elevated" false))
+                  (let (w fmf) (jget_str_intern (read doc) fobj "manufacturer" (inout p)))
 
                   ; Body rect (if present) or fallback computed from pads
                   (var fbw I64 0)
@@ -2468,7 +2738,8 @@
                         (else
                           (assign fbw 2000000)
                           (assign fbh 1500000)))))
-                  (dbuf_push (field p footprints) (Footprint r_sp v_sp k_sp l_sp fmp fx fy frot flay fbw fbh fbox fboy fpin ffi 0 HEIGHT_NONE fes fmo fmd))
+                  (dbuf_push (field p footprints) (Footprint r_sp v_sp k_sp l_sp fmp fx fy frot flay fbw fbh fbox fboy fpin ffi 0 HEIGHT_NONE fes fmo fmd SYM_IC fel (jget_margin_v1 (read doc) fobj) fmf))
+                  (jget_part_silk_v1 (read doc) fobj fp_idx (inout p))
                   (dbuf_push (field p symbols) (Symbol r_sp v_sp k_sp SYM_IC l_sp fmp fx fy))))
               (assign pair_opt (json_obj_next (read doc) cur_pair)))))
 
@@ -2652,6 +2923,7 @@
     (let (w l_sp) (jget_str_intern (read doc) fobj "lcsc" (inout p)))
     (let (w m_sp) (jget_str_intern (read doc) fobj "mpn" (inout p)))
     (let (w md_sp) (jget_str_intern (read doc) fobj "model" (inout p)))
+    (let (w mf_sp) (jget_str_intern (read doc) fobj "manufacturer" (inout p)))
     (return (Footprint
         :ref r_sp
         :value v_sp
@@ -2672,7 +2944,15 @@
         :height_src (cast U32 (jget_i64_def (read doc) fobj "height_src" 0))
         :edge_side (cast U32 (jget_i64_def (read doc) fobj "edge_side" 0))
         :module (jget_bool_def (read doc) fobj "module" false)
-        :model md_sp))))
+        :model md_sp
+        :kind (cast U32 (jget_i64_def (read doc) fobj "kind" 4))
+        :elevated (jget_bool_def (read doc) fobj "elevated" false)
+        :margin (RectNm
+          (jget_i64_def (read doc) fobj "margin_l_nm" 0)
+          (jget_i64_def (read doc) fobj "margin_b_nm" 0)
+          (jget_i64_def (read doc) fobj "margin_r_nm" 0)
+          (jget_i64_def (read doc) fobj "margin_t_nm" 0))
+        :mfr mf_sp))))
 
 (fn jget_pad (params (read doc JsonDoc) (w pobj U32) (w fp_idx U32) (inout p Project)) (ret Pad)
   (body
@@ -2777,6 +3057,7 @@
       (let (w li) (dbuf_len (field p lib_fps)))
       (let (w lf) (jget_footprint (read doc) lo (inout p)))
       (dbuf_push (field p lib_fps) lf)
+      (jget_part_silk (read doc) lo li (inout (field p lib_silk)))
       (let (w pa) (jget_child (read doc) lo "pads"))
       (for (j 0.. (jarr_len (read doc) pa))
         (let (w pd) (jget_pad (read doc) (jarr_at (read doc) pa j) li (inout p)))
@@ -2870,6 +3151,7 @@
                   (let (w fp_idx) (dbuf_len (field p footprints)))
                   (let (w nfp0) (jget_footprint (read doc) fobj (inout p)))
                   (dbuf_push (field p footprints) nfp0)
+                  (jget_part_silk (read doc) fobj fp_idx (inout (field p part_silk)))
                   (match (json_obj_get_str (read doc) fobj "pads")
                     (None)
                     ((Some parr)

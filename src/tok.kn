@@ -1,0 +1,319 @@
+; Fragua — reading one script line: tokens, positional values and key=value options.
+
+(import "model.kn")
+
+; Copies `raw` into `line` with quotes and escapes resolved and fills `toks`. A token keeps
+; its spaces when quoted: `value="10 k"` is one token. `#` or `//` at the start of a token
+; begins a comment. The verb (first token) is lower-cased and `_` reads as `-`.
+(fn tok_prepare (params (read raw (DynBuf U8)) (inout line (DynBuf U8)) (inout toks (DynBuf StrSpan))) (ret Bool)
+  (body
+    (dbuf_clear line)
+    (dbuf_clear toks)
+    (let (w n) (dbuf_len raw))
+    (var i U32 0)
+    (var quoted Bool false)
+    (while (lt32 i n)
+      (while (lt32 i n)
+        (if (notb (is_blank (dbuf_get raw i))) (then (break)))
+        (assign i (add32 i 1)))
+      (if (ge32 i n) (then (break)))
+      (let (w c0) (dbuf_get raw i))
+      (if (eq8 c0 '#') (then (break)))
+      (if (andb (eq8 c0 '/') (lt32 (add32 i 1) n))
+        (then (if (eq8 (dbuf_get raw (add32 i 1)) '/') (then (break)))))
+      (let (w start) (dbuf_len line))
+      (while (lt32 i n)
+        (let (w ch) (dbuf_get raw i))
+        (if (andb (notb quoted) (is_blank ch)) (then (break)))
+        (assign i (add32 i 1))
+        (if (eq8 ch '"') (then (assign quoted (notb quoted)) (continue)))
+        (if (andb quoted (andb (eq8 ch '\\') (lt32 i n)))
+          (then
+            (dbuf_push line (dbuf_get raw i))
+            (assign i (add32 i 1))
+            (continue)))
+        (dbuf_push line ch))
+      (dbuf_push toks (StrSpan start (sub32 (dbuf_len line) start)))
+      (dbuf_push line ' '))
+    (if (gt32 (dbuf_len toks) 0)
+      (then
+        (for (k 0.. (get (dbuf_get toks 0) len))
+          (dbuf_set line k (tok_fold (dbuf_get line k))))))
+    (return (notb quoted))))
+
+(fn is_blank (params (w c U8)) (ret Bool)
+  (body (return (orb (eq8 c ' ') (orb (eq8 c '\t') (eq8 c '\r'))))))
+
+(fn ascii_lower (params (w c U8)) (ret U8)
+  (body
+    (if (andb (ge8 c 'A') (le8 c 'Z')) (then (return (add8 c 32))))
+    (return c)))
+
+; Lower case, with `_` read as `-`.
+(fn tok_fold (params (w c U8)) (ret U8)
+  (body
+    (if (eq8 c '_') (then (return '-')))
+    (return (ascii_lower c))))
+
+(fn tok_eq_str (params (read line (DynBuf U8)) (w sp StrSpan) (w s Str)) (ret Bool)
+  (body
+    (let (w n) (get sp len))
+    (if (ne32 n (str_len s)) (then (return false)))
+    (for (i 0..n)
+      (if (ne8 (dbuf_get line (add32 (get sp off) i)) (str_get s i))
+        (then (return false))))
+    (return true)))
+
+; Same, ignoring case and `_` against `-`, against any of the `|`-separated `names`.
+(fn tok_is (params (read line (DynBuf U8)) (w sp StrSpan) (w names Str)) (ret Bool)
+  (body
+    (let (w n) (str_len names))
+    (var start U32 0)
+    (for (i 0.. (add32 n 1))
+      (var cut Bool (eq32 i n))
+      (if (notb cut) (then (assign cut (eq8 (str_get names i) '|'))))
+      (if cut
+        (then
+          (if (eq32 (sub32 i start) (get sp len))
+            (then
+              (var same Bool true)
+              (for (k 0.. (get sp len))
+                (if (ne8 (tok_fold (dbuf_get line (add32 (get sp off) k))) (tok_fold (str_get names (add32 start k))))
+                  (then (assign same false) (break))))
+              (if same (then (return true)))))
+          (assign start (add32 i 1)))))
+    (return false)))
+
+(fn verb_is (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w names Str)) (ret Bool)
+  (body (return (tok_is (read line) (dbuf_get toks 0) names))))
+
+(fn tok_kv_val (params (read line (DynBuf U8)) (w sp StrSpan) (w prefix Str)) (ret (Opt StrSpan))
+  (body
+    (let (w plen) (str_len prefix))
+    (if (le32 (get sp len) plen) (then (return None)))
+    (for (i 0..plen)
+      (if (ne8 (tok_fold (dbuf_get line (add32 (get sp off) i))) (tok_fold (str_get prefix i)))
+        (then (return None))))
+    (return (Some (StrSpan (add32 (get sp off) plen) (sub32 (get sp len) plen))))))
+
+; Position of `=` inside a token, or FRAGUA_NONE.
+(fn tok_eq_pos (params (read line (DynBuf U8)) (w sp StrSpan)) (ret U32)
+  (body
+    (for (i 1.. (get sp len))
+      (if (eq8 (dbuf_get line (add32 (get sp off) i)) '=') (then (return i))))
+    (return FRAGUA_NONE)))
+
+; The k-th token after the verb that is not key=value; len 0 and off FRAGUA_NONE if absent.
+(fn pos_tok (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w k U32)) (ret StrSpan)
+  (body
+    (var seen U32 0)
+    (for (i 1.. (dbuf_len toks))
+      (let (w t) (dbuf_get toks i))
+      (if (eq32 (tok_eq_pos (read line) t) FRAGUA_NONE)
+        (then
+          (if (eq32 seen k) (then (return t)))
+          (assign seen (add32 seen 1)))))
+    (return (StrSpan FRAGUA_NONE 0))))
+
+(fn pos_count (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan))) (ret U32)
+  (body
+    (var seen U32 0)
+    (for (i 1.. (dbuf_len toks))
+      (if (eq32 (tok_eq_pos (read line) (dbuf_get toks i)) FRAGUA_NONE)
+        (then (assign seen (add32 seen 1)))))
+    (return seen)))
+
+; k-th positional as millimetres; args_ok has already checked it, 0 if absent.
+(fn pos_mm (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w k U32)) (ret I64)
+  (body
+    (let (w t) (pos_tok (read line) (read toks) k))
+    (if (eq32 (get t off) FRAGUA_NONE) (then (return 0)))
+    (match (span_parse_mm_nm (read line) t)
+      ((Ok v) (return v))
+      ((Err _) (return 0)))))
+
+; Last value given for `key=`; off FRAGUA_NONE if absent.
+(fn kv_get (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str)) (ret StrSpan)
+  (body
+    (var r StrSpan (StrSpan FRAGUA_NONE 0))
+    (for (i 1.. (dbuf_len toks))
+      (let (w t) (dbuf_get toks i))
+      (let (w e) (tok_eq_pos (read line) t))
+      (if (eq32 e FRAGUA_NONE) (then (continue)))
+      (if (tok_is (read line) (StrSpan (get t off) e) key)
+        (then (assign r (StrSpan (add32 (get t off) (add32 e 1)) (sub32 (sub32 (get t len) e) 1))))))
+    (return r)))
+
+(fn kv_has (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str)) (ret Bool)
+  (body
+    (let (w v) (kv_get (read line) (read toks) key))
+    (return (ne32 (get v off) FRAGUA_NONE))))
+
+; Numbers are kept in millionths: a millimetre value comes back in nanometres.
+(fn kv_mm (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str) (w def_v I64)) (ret I64)
+  (body
+    (let (w v) (kv_get (read line) (read toks) key))
+    (if (eq32 (get v off) FRAGUA_NONE) (then (return def_v)))
+    (match (span_parse_mm_nm (read line) v)
+      ((Ok x) (return x))
+      ((Err _) (return def_v)))))
+
+(fn kv_int (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str) (w def_v I64)) (ret I64)
+  (body (return (divi64 (kv_mm (read line) (read toks) key (muli64 def_v NM_PER_MM)) NM_PER_MM))))
+
+(fn tok_bool (params (read line (DynBuf U8)) (w v StrSpan) (w def_v Bool)) (ret Bool)
+  (body
+    (if (tok_is (read line) v "true|1|yes|on") (then (return true)))
+    (if (tok_is (read line) v "false|0|no|off") (then (return false)))
+    (return def_v)))
+
+(fn kv_bool (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str) (w def_v Bool)) (ret Bool)
+  (body
+    (let (w v) (kv_get (read line) (read toks) key))
+    (if (eq32 (get v off) FRAGUA_NONE) (then (return def_v)))
+    (return (tok_bool (read line) v def_v))))
+
+; Text of `key=` interned in the project, or `def_v` if absent.
+(fn kv_intern (params (inout p Project) (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w key Str) (w def_v StrSpan)) (ret StrSpan)
+  (body
+    (let (w v) (kv_get (read line) (read toks) key))
+    (if (eq32 (get v off) FRAGUA_NONE) (then (return def_v)))
+    (return (tok_intern (inout p) (read line) v))))
+
+(fn tok_intern (params (inout p Project) (read line (DynBuf U8)) (w v StrSpan)) (ret StrSpan)
+  (body
+    (let (1 b) (dbuf_new U8 32))
+    (if (ne32 (get v off) FRAGUA_NONE) (then (buf_push_span (inout b) (read line) v)))
+    (let (w sp) (proj_intern_buf (inout p) (read b)))
+    (dbuf_free b)
+    (return sp)))
+
+(fn tok_to_buf (params (read line (DynBuf U8)) (w v StrSpan) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (if (ne32 (get v off) FRAGUA_NONE) (then (buf_push_span (inout out) (read line) v)))))
+
+; Copper layer named by a token: top, bottom, f.cu, b.cu or a stackup name, any case.
+(fn tok_layer (params (read p Project) (read line (DynBuf U8)) (w v StrSpan)) (ret U32)
+  (body
+    (if (tok_is (read line) v "top|f.cu") (then (return 0)))
+    (if (tok_is (read line) v "bottom|b.cu") (then (return (proj_bottom_layer (read p)))))
+    (for (i 0.. (dbuf_len (field p stackup)))
+      (let (w nm) (get (dbuf_get (field p stackup) i) name))
+      (if (ne32 (get nm len) (get v len)) (then (continue)))
+      (var same Bool true)
+      (for (k 0.. (get nm len))
+        (if (ne8 (ascii_lower (dbuf_get (field p pool) (add32 (get nm off) k))) (ascii_lower (dbuf_get line (add32 (get v off) k))))
+          (then (assign same false) (break))))
+      (if same (then (return i))))
+    (return FRAGUA_NONE)))
+
+(fn err_begin (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "error ")
+    (buf_push_span (inout out) (read line) (dbuf_get toks 0))
+    (buf_push_str (inout out) ": ")))
+
+(fn err_str (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w msg Str) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (err_begin (read line) (read toks) (inout out))
+    (buf_push_str (inout out) msg)
+    (dbuf_push out '\n')
+    (return false)))
+
+(fn err_tok (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w msg Str) (w t StrSpan) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (err_begin (read line) (read toks) (inout out))
+    (buf_push_str (inout out) msg)
+    (dbuf_push out ' ')
+    (if (ne32 (get t off) FRAGUA_NONE) (then (buf_push_span (inout out) (read line) t)))
+    (dbuf_push out '\n')
+    (return false)))
+
+; Checks a line against its shape before anything is changed.
+;   pos  one letter per positional: s text, n number; `?` makes the rest optional,
+;        a final `*` repeats the last letter any number of times
+;   keys space-separated `name:type` with type s text, n number, b boolean
+(fn args_ok (params (read line (DynBuf U8)) (read toks (DynBuf StrSpan)) (w pos Str) (w keys Str) (w usage Str) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (var pi U32 0)
+    (var optional Bool false)
+    (var last U8 's')
+    (let (w np) (str_len pos))
+    (for (i 1.. (dbuf_len toks))
+      (let (w t) (dbuf_get toks i))
+      (let (w e) (tok_eq_pos (read line) t))
+      (if (eq32 e FRAGUA_NONE)
+        (then
+          (if (lt32 pi np)
+            (then
+              (if (eq8 (str_get pos pi) '?') (then (assign optional true) (assign pi (add32 pi 1))))))
+          (var kind U8 '!')
+          (if (lt32 pi np)
+            (then
+              (assign kind (str_get pos pi))
+              (if (eq8 kind '*')
+                (then (assign kind last) (assign optional true))
+                (else (assign last kind) (assign pi (add32 pi 1))))))
+          (if (eq8 kind '!')
+            (then
+              (let (w _e) (err_tok (read line) (read toks) "unexpected" t (inout out)))
+              (args_usage usage (inout out))
+              (return false)))
+          (if (eq8 kind 'n')
+            (then
+              (match (span_parse_mm_nm (read line) t)
+                ((Ok _))
+                ((Err _)
+                  (let (w _e) (err_tok (read line) (read toks) "bad number" t (inout out)))
+                  (args_usage usage (inout out))
+                  (return false))))))
+        (else
+          (let (w ty) (args_key_type keys (read line) (StrSpan (get t off) e)))
+          (let (w v) (StrSpan (add32 (get t off) (add32 e 1)) (sub32 (sub32 (get t len) e) 1)))
+          (if (eq8 ty '!')
+            (then
+              (let (w _e) (err_tok (read line) (read toks) "unknown option" t (inout out)))
+              (args_usage usage (inout out))
+              (return false)))
+          (var fine Bool true)
+          (if (eq8 ty 'n')
+            (then (match (span_parse_mm_nm (read line) v) ((Ok _)) ((Err _) (assign fine false)))))
+          (if (eq8 ty 'b')
+            (then (assign fine (tok_is (read line) v "true|1|yes|on|false|0|no|off"))))
+          (if (notb fine) (then (return (err_tok (read line) (read toks) "bad value" t (inout out))))))))
+    (if (andb (notb optional) (lt32 pi np))
+      (then
+        (let (w c) (str_get pos pi))
+        (if (andb (ne8 c '?') (ne8 c '*'))
+          (then
+            (let (w _e) (err_str (read line) (read toks) "missing value" (inout out)))
+            (args_usage usage (inout out))
+            (return false)))))
+    (return true)))
+
+(fn args_usage (params (w usage Str) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (buf_push_str (inout out) "  usage: ")
+    (buf_push_str (inout out) usage)
+    (dbuf_push out '\n')))
+
+(fn args_key_type (params (w keys Str) (read line (DynBuf U8)) (w k StrSpan)) (ret U8)
+  (body
+    (let (w n) (str_len keys))
+    (var i U32 0)
+    (while (lt32 i n)
+      (var j U32 i)
+      (var same Bool true)
+      (while (lt32 j n)
+        (if (eq8 (str_get keys j) ':') (then (break)))
+        (let (w d) (sub32 j i))
+        (if (ge32 d (get k len))
+          (then (assign same false))
+          (else
+            (if (ne8 (tok_fold (dbuf_get line (add32 (get k off) d))) (tok_fold (str_get keys j)))
+              (then (assign same false)))))
+        (assign j (add32 j 1)))
+      (if (andb same (eq32 (sub32 j i) (get k len))) (then (return (str_get keys (add32 j 1)))))
+      (assign i (add32 j 3)))
+    (return '!')))

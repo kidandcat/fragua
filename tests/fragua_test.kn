@@ -378,8 +378,8 @@
     (let (1 rep) (dbuf_new U8 1024))
     (defer (dbuf_free rep))
     (let (w _w) (si_format_report (read p) 4 (inout rep)))
-    (return (andb (opt_u32_is_some (buf_find_str (read rep) "pair I2C" 0))
-        (opt_u32_is_some (buf_find_str (read rep) "target 50.0ohm" 0))))))
+    (return (andb (opt_u32_is_some (buf_find_str (read rep) "impedance_deviation" 0))
+        (opt_u32_is_some (buf_find_str (read rep) "target=50.0 ohm" 0))))))
 
 ; 10. QFN-16 exposed GND thermal pad (EP) gets automatic thermal via stitching into In1.Cu GND plane with 0 DRC errors.
 (fn test_thermal_pad_and_stitch_vias (params) (ret Bool)
